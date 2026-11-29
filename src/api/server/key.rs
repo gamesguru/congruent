@@ -194,7 +194,7 @@ async fn get_signing_keys_for(
 		},
 		| Err(e) => return Err(e),
 	};
-	let mut merged_server_key = match services
+	let merged_server_key = match services
 		.server_keys
 		.merged_signing_keys_for(server_name)
 		.await
@@ -233,7 +233,7 @@ async fn get_signing_keys_for(
 				.add_signing_keys(&new_keys, conduwuit_service::server_keys::FetchSource::Direct)
 				.await
 			{
-				| Ok(patched_keys) => {
+				| Ok(_patched_keys) => {
 					// The fetch may have refreshed the stored payload (for example
 					// `valid_until_ts`) without changing the key maps. Re-read it so
 					// the selection below compares against what is actually stored.
@@ -248,20 +248,6 @@ async fn get_signing_keys_for(
 							raw_server_key = Some(raw);
 						}
 					}
-					merged_server_key = match services
-						.server_keys
-						.merged_signing_keys_for(server_name)
-						.await
-					{
-						| Ok(keys) => Some(keys),
-						| Err(e) => {
-							conduwuit::warn!(
-								"merged_signing_keys_for failed for {server_name} after fetch: \
-								 {e}"
-							);
-							Some(patched_keys)
-						},
-					};
 				},
 				| Err(e) => conduwuit::warn!("add_signing_keys failed for {server_name}: {e}"),
 			},
@@ -323,7 +309,7 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 						.and_then(|criteria| criteria.get("include_historical"))
 						.and_then(slipstream::json::Value::as_bool)
 						.unwrap_or(false);
-					(Some(key_id.as_ref()), criteria.minimum_valid_until_ts, include_historical)
+					(Some(key_id), criteria.minimum_valid_until_ts, include_historical)
 				})
 				.collect()
 		};

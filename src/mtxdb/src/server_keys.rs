@@ -49,6 +49,9 @@ struct SignedPayloadCandidate {
 	bodies: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+type SignedKeyBody = (Vec<u8>, Vec<u8>);
+type SignedPayloadRank = (u64, [u8; 32], [u8; 16]);
+
 fn decode_signed_payload(
 	origin: &[u8],
 	node: [u8; 16],
@@ -364,7 +367,7 @@ impl ServerKeysAdapter {
 					.then_with(|| right.digest.cmp(&left.digest))
 			})
 			.map(|candidate| candidate.node);
-		let mut body_best: Vec<((Vec<u8>, Vec<u8>), (u64, [u8; 32], [u8; 16]))> = Vec::new();
+		let mut body_best: Vec<(SignedKeyBody, SignedPayloadRank)> = Vec::new();
 		for candidate in &candidates {
 			for (key_id, body) in &candidate.bodies {
 				if !retained_key_ids.contains(key_id) {

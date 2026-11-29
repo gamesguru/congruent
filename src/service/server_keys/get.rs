@@ -41,6 +41,18 @@ pub(crate) struct EventKeyMetadataCache {
 	records: Arc<HashMap<OwnedServerName, Vec<conduwuit_mtxdb::server_keys::ServerKey>>>,
 }
 
+pub(super) struct RetainedKeyHistory {
+	by_key: HashMap<slipstream::OwnedServerSigningKeyId, Vec<RetainedKeyBody>>,
+}
+
+struct RetainedKeyBody {
+	body: Base64,
+	valid_until_ts: Option<u64>,
+	expired_ts: Option<u64>,
+}
+
+const MAX_CACHED_KEY_HISTORIES: usize = 16;
+
 impl EventKeyMetadataCache {
 	fn get(&self, origin: &ServerName) -> Option<&[conduwuit_mtxdb::server_keys::ServerKey]> {
 		self.records.get(origin).map(Vec::as_slice)
@@ -380,34 +392,100 @@ fn is_key_expired_for_event(
 		},
 	};
 
-	let mut greatest_expired_ts = native.retirement_ts();
-	let payloads = match self.signed_payloads_for_sync(origin) {
-		| Ok(payloads) => payloads,
+	let history = match self.retained_key_history(origin) {
+		| Ok(history) => history,
 		| Err(error) => {
 			warn!(%origin, "Failed to read signing-key history; refusing key: {error}");
 			return true;
 		},
 	};
-	for raw in payloads {
-		let keys: ServerSigningKeys = match raw.deserialize() {
-			| Ok(keys) => keys,
-			| Err(_) => continue,
-		};
-		if keys.server_name != *origin {
-			continue;
-		}
-		if let Some(old_key) = keys.old_verify_keys.get(key_id) {
-			if old_key.key.as_bytes() == native.key.as_slice() {
-				greatest_expired_ts = Some(
-					greatest_expired_ts
-						.unwrap_or_default()
-						.max(old_key.expired_ts.0),
-				);
-			}
-		}
-	}
+	let history_expired_ts = history.by_key.get(key_id).and_then(|bodies| {
+		bodies
+			.iter()
+			.find(|body| body.body.as_bytes() == native.key)
+			.and_then(|body| body.expired_ts)
+	});
+	let greatest_expired_ts = [native.retirement_ts(), history_expired_ts]
+		.into_iter()
+		.flatten()
+		.max();
 
 	greatest_expired_ts.is_some_and(|expired_ts| event_ts.0 > expired_ts)
+}
+
+#[implement(super::Service)]
+fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHistory>> {
+	if let Some(history) = self
+		.key_history
+		.read()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.get(origin)
+		.cloned()
+	{
+		return Ok(history);
+	}
+
+	let mut history = RetainedKeyHistory { by_key: HashMap::new() };
+	for raw in self.signed_payloads_for_sync(origin)? {
+		let keys: ServerSigningKeys = match raw.deserialize() {
+			| Ok(keys) if keys.server_name == *origin => keys,
+			| _ => continue,
+		};
+		for (key_id, key) in keys.verify_keys {
+			merge_retained_key_body(
+				&mut history.by_key,
+				key_id,
+				key.key,
+				Some(keys.valid_until_ts.0),
+				None,
+			);
+		}
+		for (key_id, key) in keys.old_verify_keys {
+			merge_retained_key_body(
+				&mut history.by_key,
+				key_id,
+				key.key,
+				None,
+				Some(key.expired_ts.0),
+			);
+		}
+	}
+	let history = Arc::new(history);
+	let mut cache = self
+		.key_history
+		.write()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	if !cache.contains_key(origin) && cache.len() >= MAX_CACHED_KEY_HISTORIES {
+		if let Some(evict) = cache.keys().next().cloned() {
+			cache.remove(&evict);
+		}
+	}
+	cache.insert(origin.to_owned(), history.clone());
+	Ok(history)
+}
+
+fn merge_retained_key_body(
+	by_key: &mut HashMap<slipstream::OwnedServerSigningKeyId, Vec<RetainedKeyBody>>,
+	key_id: slipstream::OwnedServerSigningKeyId,
+	body: Base64,
+	valid_until_ts: Option<u64>,
+	expired_ts: Option<u64>,
+) {
+	let bodies = by_key.entry(key_id).or_default();
+	if let Some(existing) = bodies.iter_mut().find(|existing| existing.body == body) {
+		existing.valid_until_ts = max_option(existing.valid_until_ts, valid_until_ts);
+		existing.expired_ts = max_option(existing.expired_ts, expired_ts);
+	} else {
+		bodies.push(RetainedKeyBody { body, valid_until_ts, expired_ts });
+	}
+}
+
+fn max_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+	match (left, right) {
+		| (Some(left), Some(right)) => Some(left.max(right)),
+		| (Some(value), None) | (None, Some(value)) => Some(value),
+		| (None, None) => None,
+	}
 }
 
 /// Candidate bodies retained from distinct signed observations. MSC4499
@@ -421,36 +499,25 @@ pub(super) fn retained_event_key_bodies(
 	event_ts: MilliSecondsSinceUnixEpoch,
 	validity_policy: ValidUntilPolicy,
 ) -> Vec<Base64> {
-	let Ok(payloads) = self.signed_payloads_for_sync(origin) else {
+	let Ok(history) = self.retained_key_history(origin) else {
 		return Vec::new();
 	};
-	let mut bodies: Vec<(Base64, Option<u64>)> = Vec::new();
-	for raw in payloads {
-		let keys: ServerSigningKeys = match raw.deserialize() {
-			| Ok(keys) => keys,
-			| Err(_) => continue,
-		};
-		if keys.server_name != origin {
+	let Some(observations) = history.by_key.get(key_id) else {
+		return Vec::new();
+	};
+	let mut bodies = Vec::new();
+	for observation in observations {
+		if observation.valid_until_ts.is_some_and(|valid_until_ts| {
+			validity_policy == ValidUntilPolicy::Enforce && valid_until_ts < event_ts.0
+		}) || observation
+			.expired_ts
+			.is_some_and(|expired_ts| event_ts.0 > expired_ts)
+		{
 			continue;
 		}
-		if let Some(key) = keys.verify_keys.get(key_id) {
-			if validity_policy == ValidUntilPolicy::Enforce && keys.valid_until_ts < event_ts {
-				continue;
-			}
-			retain_body(&mut bodies, key.key.clone(), None);
-		}
-		if let Some(key) = keys.old_verify_keys.get(key_id) {
-			retain_body(&mut bodies, key.key.clone(), Some(key.expired_ts.0));
-		}
+		retain_body(&mut bodies, observation.body.clone(), observation.expired_ts);
 	}
-	bodies
-		.into_iter()
-		.filter_map(|(body, expired_ts)| {
-			expired_ts
-				.is_none_or(|expired_ts| event_ts.0 <= expired_ts)
-				.then_some(body)
-		})
-		.collect()
+	bodies.into_iter().map(|(body, _)| body).collect()
 }
 
 fn retain_body(bodies: &mut Vec<(Base64, Option<u64>)>, body: Base64, expired_ts: Option<u64>) {
@@ -609,7 +676,10 @@ pub async fn get_active_verify_key(
 	}
 
 	if provisional && !notary_only {
-		if let Ok(result) = self.get_active_verify_key_from_origin(origin, key_id).await {
+		if let Ok(result) = self
+			.get_active_verify_key_from_origin(origin, key_id, false)
+			.await
+		{
 			return Ok(result);
 		}
 	}
@@ -624,7 +694,10 @@ pub async fn get_active_verify_key(
 	}
 
 	if !notary_only {
-		if let Ok(result) = self.get_active_verify_key_from_origin(origin, key_id).await {
+		if let Ok(result) = self
+			.get_active_verify_key_from_origin(origin, key_id, false)
+			.await
+		{
 			return Ok(result);
 		}
 	}
@@ -660,7 +733,27 @@ pub async fn refresh_active_verify_key(
 			.get_active_verify_key_from_notaries(origin, key_id)
 			.await;
 	}
-	self.get_active_verify_key_from_origin(origin, key_id).await
+	match self
+		.get_active_verify_key_from_origin(origin, key_id, true)
+		.await
+	{
+		| Ok(key) => Ok(key),
+		| Err(direct_error) => {
+			match self
+				.get_active_verify_key_from_notaries(origin, key_id)
+				.await
+			{
+				| Ok(key) => Ok(key),
+				| Err(notary_error) => {
+					debug_error!(
+						"Direct key rollover refresh failed ({direct_error}); notary fallback \
+						 failed ({notary_error})"
+					);
+					Err(direct_error)
+				},
+			}
+		},
+	}
 }
 
 #[implement(super::Service)]
@@ -708,8 +801,17 @@ async fn get_active_verify_key_from_origin(
 	&self,
 	origin: &ServerName,
 	key_id: &ServerSigningKeyId,
+	force_refresh: bool,
 ) -> Result<VerifyKey> {
-	if let Ok(server_key) = self.server_request(origin).await {
+	let server_key = if force_refresh {
+		self.server_request_rollover_coalesced(origin).await
+	} else {
+		self.server_request(origin).await
+	};
+	if let Ok(server_key) = server_key {
+		let observed: ServerSigningKeys = server_key
+			.deserialize()
+			.map_err(|error| err!(BadServerResponse("Invalid signing-key response: {error}")))?;
 		let mut server_key = match self
 			.add_signing_keys(&server_key, super::FetchSource::Direct)
 			.await
@@ -721,6 +823,9 @@ async fn get_active_verify_key_from_origin(
 			},
 		};
 
+		if let Some(result) = observed.verify_keys.get(key_id) {
+			return Ok(result.clone());
+		}
 		if let Some(result) = server_key.verify_keys.remove(key_id) {
 			return Ok(result);
 		}

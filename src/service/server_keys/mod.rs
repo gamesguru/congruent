@@ -6,7 +6,11 @@ mod sign;
 mod validate;
 mod verify;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::{Arc, RwLock as StdRwLock},
+	time::Duration,
+};
 
 use async_lock::RwLock;
 use conduwuit::{
@@ -58,6 +62,11 @@ pub struct Service {
 	/// Uses MutexMap (same pattern as resolver) — concurrent calls for the
 	/// same server serialize on the mutex; the second caller re-checks cache.
 	fetching: MutexMap<OwnedServerName, ()>,
+	/// Suppresses repeated rollover refreshes after a successful origin fetch.
+	rollover_refresh: RwLock<BTreeMap<OwnedServerName, std::time::Instant>>,
+	/// Parsed key-body and retirement evidence from retained signed payloads.
+	/// Invalidated whenever a new payload is committed for that origin.
+	key_history: StdRwLock<HashMap<OwnedServerName, Arc<get::RetainedKeyHistory>>>,
 	services: Services,
 	db: Data,
 }
@@ -140,6 +149,8 @@ impl crate::Service for Service {
 			minimum_valid,
 			fetch_backoff: RwLock::new(BTreeMap::new()),
 			fetching: MutexMap::new(),
+			rollover_refresh: RwLock::new(BTreeMap::new()),
+			key_history: StdRwLock::new(HashMap::new()),
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
 				sending: args.depend::<sending::Service>("sending"),
@@ -254,6 +265,53 @@ pub async fn server_request_coalesced(
 		| Err(e) => {
 			self.record_backoff(server).await;
 			Err(e)
+		},
+	}
+}
+
+/// Force one coalesced origin refresh after a known-key signature failure.
+/// A short success cooldown prevents repeated invalid requests from causing an
+/// outbound fetch for every request; the cached signed payload is returned
+/// during that window.
+#[implement(Service)]
+pub async fn server_request_rollover_coalesced(
+	&self,
+	server: &ServerName,
+) -> Result<Raw<ServerSigningKeys>> {
+	let _guard = self.fetching.lock(server).await;
+	if self.is_in_backoff(server).await {
+		return Err(err!(Request(NotFound("origin is in fetch backoff"))));
+	}
+	let now = std::time::Instant::now();
+	if self
+		.rollover_refresh
+		.read()
+		.await
+		.get(server)
+		.is_some_and(|last| now.duration_since(*last) < Duration::from_secs(10))
+	{
+		return self.raw_signing_keys_for(server).await;
+	}
+
+	match self.server_request(server).await {
+		| Ok(keys) => {
+			self.clear_backoff(server).await;
+			let mut refreshed = self.rollover_refresh.write().await;
+			refreshed.insert(server.into(), now);
+			while refreshed.len() > MAX_FETCH_BACKOFF_ENTRIES {
+				if let Some(oldest) = refreshed
+					.iter()
+					.min_by_key(|(_, refreshed_at)| **refreshed_at)
+					.map(|(server, _)| server.clone())
+				{
+					refreshed.remove(&oldest);
+				}
+			}
+			Ok(keys)
+		},
+		| Err(error) => {
+			self.record_backoff(server).await;
+			Err(error)
 		},
 	}
 }
@@ -422,7 +480,12 @@ fn add_signing_keys_sync(
 		},
 	};
 
-	let merged = self.db.mtxdb_keys.update(&update).map_err(|error| {
+	let merged = self.db.mtxdb_keys.update(&update);
+	self.key_history
+		.write()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.remove(origin);
+	let merged = merged.map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;
 	// `update_server_keys` stores this verbatim payload in the same transaction
