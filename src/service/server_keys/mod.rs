@@ -473,11 +473,11 @@ fn add_signing_keys_sync(
 				"MSC4499: direct fetch overrode provisional key {key_id} for {origin}"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::ExpiredTsConflict => conduwuit::warn!(
-				"MSC4499: ignored a conflicting expired_ts for {key_id} of {origin}"
+				"MSC4499: conflicting expired_ts for {key_id} of {origin}; keeping the greatest"
 			),
-			| conduwuit_mtxdb::server_keys::KeyIssueKind::FutureExpiredTs => conduwuit::warn!(
-				"Legacy mtxdb reported a future expired_ts for {key_id} of {origin}; preserving \
-				 the origin-signed observation"
+			| conduwuit_mtxdb::server_keys::KeyIssueKind::MalformedTimestamp => conduwuit::warn!(
+				"MSC4499: rejected a timestamp using the reserved u64::MAX value for {key_id} \
+				 of {origin}"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::DigestCapReached => conduwuit::warn!(
 				"MSC4499: refused new key {key_id} for {origin}: digest cap reached"
