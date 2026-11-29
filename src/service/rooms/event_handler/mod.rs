@@ -46,16 +46,6 @@ pub struct Service {
 		(OwnedRoomId, OwnedEventId),
 		(Instant, HashMap<rooms::short::ShortStateKey, OwnedEventId>),
 	>,
-	/// Recently fetched remote state IDs and event bodies, shared before the
-	/// recursive auth checks that may themselves recover state.
-	fetch_state_ids_cache: dashmap::DashMap<
-		(OwnedRoomId, OwnedEventId),
-		(
-			Instant,
-			Vec<OwnedEventId>,
-			Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>,
-		),
-	>,
 	pub federation_handletime: SyncRwLock<HandleTimeMap>,
 	pub bad_room_ratelimiter: SyncRwLock<HashMap<OwnedRoomId, (u32, Instant)>>,
 	pub peer_scorer: dashmap::DashMap<OwnedServerName, PeerStats>,
@@ -119,7 +109,6 @@ impl crate::Service for Service {
 			mutex_federation: RoomMutexMap::new(),
 			fetch_state_mutex: MutexMap::new(),
 			fetch_state_cache: dashmap::DashMap::new(),
-			fetch_state_ids_cache: dashmap::DashMap::new(),
 			federation_handletime: HandleTimeMap::new().into(),
 			bad_room_ratelimiter: HashMap::new().into(),
 			peer_scorer: dashmap::DashMap::new(),

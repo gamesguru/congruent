@@ -19,7 +19,6 @@ use crate::rooms::{pdu_metadata::RejectionCode, short::ShortStateKey};
 const SIGNATURE_VERIFICATION_CONCURRENCY: usize = 64;
 const FETCHED_STATE_SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 const MAX_FETCHED_STATE_SNAPSHOTS: usize = 256;
-const MAX_FETCHED_STATE_ID_RESPONSES: usize = 64;
 
 /// Redact (when verification only matched signatures), re-attach `unsigned`,
 /// and parse one verified event.
@@ -76,10 +75,10 @@ pub(crate) async fn fetch_state<Pdu>(
 where
 	Pdu: Event + Send + Sync,
 {
-	// State at an event ID is immutable. Coalesce the remote state-ID/event
-	// fetch for that anchor, then reuse its processed snapshot for later events
-	// that share the same missing predecessor.
-	let _fetch_guard = self.fetch_state_mutex.lock(event_id).await;
+	// State at an event ID is immutable. Reuse its recently fetched snapshot
+	// for later events that share the same missing predecessor. Do not wait
+	// recursively on an anchor already being recovered: fetched auth events can
+	// themselves request state at that same anchor.
 	let cache_key = (room_id.to_owned(), event_id.to_owned());
 	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
 		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
@@ -93,12 +92,19 @@ where
 	if expired {
 		self.fetch_state_cache.remove(&cache_key);
 	}
-	let fetched_response = self.fetch_state_ids_cache.get(&cache_key).and_then(|cached| {
-		(cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL)
-			.then(|| (cached.1.clone(), cached.2.clone()))
-	});
-	if fetched_response.is_none() {
-		self.fetch_state_ids_cache.remove(&cache_key);
+	let _fetch_guard = match self.fetch_state_mutex.try_lock(event_id) {
+		| Ok(guard) => guard,
+		| Err(_) => {
+			debug!(%event_id, "fetch_state: recovery already in progress for anchor");
+			return Ok(None);
+		},
+	};
+	// Another caller may have completed while this call was waiting for the
+	// short map operation above.
+	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
+		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
+			return Ok(Some(cached.1.clone()));
+		}
 	}
 
 	let mut pool = self.build_server_pool(room_id, origin, 5).await;
@@ -116,10 +122,7 @@ where
 	let (state_pdu_ids, fetched_unknown_events): (
 		Vec<OwnedEventId>,
 		Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>,
-	) = if let Some(response) = fetched_response {
-		response
-	} else {
-		'found: {
+	) = 'found: {
 		while let Some(server) = pool.next_scored(weights) {
 			let req = self.services.sending.send_federation_request(
 				&server,
@@ -302,29 +305,7 @@ where
 			pool.summary()
 		);
 		return Err(last_err);
-		}
 	};
-	self.fetch_state_ids_cache.insert(
-		cache_key.clone(),
-		(
-			Instant::now(),
-			state_pdu_ids.clone(),
-			fetched_unknown_events.clone(),
-		),
-	);
-	if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES
-		&& let Some(evict) = self
-			.fetch_state_ids_cache
-			.iter()
-			.find(|entry| entry.key() != &cache_key)
-			.map(|entry| entry.key().clone())
-	{
-		self.fetch_state_ids_cache.remove(&evict);
-	}
-	// Recursive auth/state validation below can call fetch_state again for
-	// this anchor. Release the singleflight lock now that the immutable remote
-	// response is cached, before doing any work that can recurse.
-	drop(_fetch_guard);
 
 	let room_version_id = self.services.state.get_room_version(room_id).await?;
 	// Reconstruct unknown_events
