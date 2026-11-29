@@ -162,6 +162,45 @@ where
 						| Err(e) => debug!(%anchor, "deeper /state_ids anchor fetch failed: {e}"),
 					}
 				}
+				// A permanently rejected predecessor changes no state, so the state
+				// fetched at it also stands for the state after it. Anchoring there
+				// lets every event naming it share one recovery. The first such
+				// event may not know of the rejection yet; its own fetch below
+				// records it.
+				if state_at_event.is_none() && incoming_pdu.prev_events().count() > 1 {
+					let mut rejected_prevs = Vec::new();
+					for prev in incoming_pdu.prev_events() {
+						if self
+							.services
+							.pdu_metadata
+							.is_event_permanently_rejected(prev)?
+						{
+							rejected_prevs.push(prev);
+						}
+					}
+					if let [rejected_prev] = rejected_prevs[..] {
+						match self
+							.fetch_state(origin, create_event, room_id, rejected_prev, false)
+							.await
+						{
+							| Ok(Some(fetched)) => {
+								state_at_event = self
+									.state_at_incoming_with_fetched_prev(
+										&incoming_pdu,
+										room_id,
+										&room_version_id,
+										rejected_prev,
+										&fetched,
+									)
+									.await?;
+							},
+							| Ok(None) => {},
+							| Err(e) => {
+								debug!(%rejected_prev, "/state_ids at rejected prev_event failed: {e}");
+							},
+						}
+					}
+				}
 				// State after the sole predecessor is exactly the state before this
 				// event. Reuse it when the anchor is that predecessor; otherwise the
 				// deeper anchor only warmed the event/auth stores and we still need a
