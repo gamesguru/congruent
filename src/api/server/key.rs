@@ -4,12 +4,13 @@ use std::{
 	time::{Duration, SystemTime},
 };
 
-use conduwuit::{Result, err, utils::timepoint_from_now};
+use conduwuit::{Error, Result, err, utils::timepoint_from_now};
 use sha2::{Digest, Sha256};
 use slipstream::{
 	MilliSecondsSinceUnixEpoch, Signatures,
 	api::{
 		OutgoingResponse,
+		client::error::ErrorKind,
 		federation::discovery::{
 			OldVerifyKey, ServerSigningKeys, get_remote_server_keys,
 			get_remote_server_keys_batch, get_server_keys,
@@ -131,13 +132,14 @@ fn select_retained_payload(
 	requested_key_ids: &[&slipstream::ServerSigningKeyId],
 	preferred: Option<Raw<ServerSigningKeys>>,
 ) -> Option<Raw<ServerSigningKeys>> {
+	let now = MilliSecondsSinceUnixEpoch::now().0;
 	if let Some(raw) = preferred {
 		if let Ok(keys) = raw.deserialize()
 			&& minimum_valid_until_ts.is_none_or(|minimum| keys.valid_until_ts >= minimum)
-			&& requested_key_ids.iter().all(|key_id| {
-				keys.verify_keys.contains_key(*key_id)
-					|| keys.old_verify_keys.contains_key(*key_id)
-			}) {
+			&& requested_key_ids
+				.iter()
+				.all(|key_id| payload_contains_usable_key(&keys, key_id, now))
+		{
 			return Some(raw);
 		}
 	}
@@ -149,10 +151,10 @@ fn select_retained_payload(
 			if minimum_valid_until_ts.is_some_and(|minimum| keys.valid_until_ts < minimum) {
 				return None;
 			}
-			if requested_key_ids.iter().any(|key_id| {
-				!keys.verify_keys.contains_key(*key_id)
-					&& !keys.old_verify_keys.contains_key(*key_id)
-			}) {
+			if requested_key_ids
+				.iter()
+				.any(|key_id| !payload_contains_usable_key(&keys, key_id, now))
+			{
 				return None;
 			}
 			let digest = signed_payload_digest(&raw)?;
@@ -162,6 +164,18 @@ fn select_retained_payload(
 			valid_a.cmp(valid_b).then_with(|| digest_b.cmp(digest_a))
 		})
 		.map(|(_, _, raw)| raw)
+}
+
+fn payload_contains_usable_key(
+	keys: &ServerSigningKeys,
+	key_id: &slipstream::ServerSigningKeyId,
+	now_ms: u64,
+) -> bool {
+	const FUTURE_EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
+	keys.verify_keys.contains_key(key_id)
+		|| keys.old_verify_keys.get(key_id).is_some_and(|key| {
+			key.expired_ts.0 <= now_ms.saturating_add(FUTURE_EXPIRED_TS_SKEW_MS)
+		})
 }
 
 fn signed_payload_digest(raw: &Raw<ServerSigningKeys>) -> Option<[u8; 32]> {
@@ -206,6 +220,14 @@ fn select_historical_payloads(
 				}
 			}
 			if let Some(key) = keys.old_verify_keys.get(*key_id) {
+				const FUTURE_EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
+				if key.expired_ts.0
+					> MilliSecondsSinceUnixEpoch::now()
+						.0
+						.saturating_add(FUTURE_EXPIRED_TS_SKEW_MS)
+				{
+					continue;
+				}
 				let identity = (key_id_bytes, key.key.as_bytes().to_vec());
 				let rank = (key.expired_ts.0, digest, raw.clone());
 				let replace = retired
@@ -348,6 +370,19 @@ async fn get_signing_keys_for(
 		}
 	}
 
+	// The signed payload history preserves origin signatures, but native key
+	// metadata remains authoritative for quota eviction. Do not resurrect an
+	// explicitly evicted key from an older payload.
+	for key_id in requested_key_ids {
+		if !services
+			.server_keys
+			.verify_key_exists(server_name, key_id)
+			.await
+		{
+			return Err(err!(Request(NotFound("Requested signing key was evicted"))));
+		}
+	}
+
 	select_server_key_response(raw_server_key)
 }
 
@@ -381,29 +416,27 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 	let mut response_keys = Vec::new();
 
 	for (server_name, key_ids) in &body.server_keys {
-		let requests: Vec<(
+		let mut requests: Vec<(
 			Option<&slipstream::ServerSigningKeyId>,
 			Option<MilliSecondsSinceUnixEpoch>,
 			bool,
-		)> = if key_ids.is_empty() {
-			vec![(None, None, false)]
+		)> = Vec::new();
+		if key_ids.is_empty() {
+			requests.push((None, None, false));
 		} else {
-			key_ids
-				.iter()
-				.map(|(key_id, criteria)| {
-					let include_historical = body
-						.json_body
-						.as_ref()
-						.and_then(|json| json.get("server_keys"))
-						.and_then(|servers| servers.get(server_name.as_str()))
-						.and_then(|server| server.get(key_id.as_str()))
-						.and_then(|criteria| criteria.get("include_historical"))
-						.and_then(slipstream::json::Value::as_bool)
-						.unwrap_or(false);
-					(Some(key_id), criteria.minimum_valid_until_ts, include_historical)
-				})
-				.collect()
-		};
+			for (key_id, criteria) in key_ids {
+				let include_historical = parse_include_historical(
+					body.json_body.as_ref(),
+					server_name.as_str(),
+					key_id.as_str(),
+				)?;
+				requests.push((
+					Some(key_id),
+					criteria.minimum_valid_until_ts,
+					include_historical,
+				));
+			}
+		}
 		let mut seen = HashSet::new();
 		for (key_id, minimum_valid_until_ts, include_historical) in requests {
 			let requested_key_ids = key_id.into_iter().collect::<Vec<_>>();
@@ -441,6 +474,45 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 	}
 
 	Ok(get_remote_server_keys_batch::v2::Response { server_keys: response_keys })
+}
+
+fn parse_include_historical(
+	json_body: Option<&slipstream::json::Value>,
+	server_name: &str,
+	key_id: &str,
+) -> Result<bool> {
+	let criteria = json_body
+		.and_then(|json| json.get("server_keys"))
+		.and_then(|servers| servers.get(server_name))
+		.and_then(|server| server.get(key_id));
+	let Some(criteria) = criteria else {
+		return Ok(false);
+	};
+	let read_flag = |name: &str| -> Result<Option<bool>> {
+		criteria
+			.get(name)
+			.map(|value| {
+				value.as_bool().ok_or_else(|| {
+					Error::BadRequest(
+						ErrorKind::InvalidParam,
+						"include_historical must be a boolean",
+					)
+				})
+			})
+			.transpose()
+	};
+	let stable = read_flag("include_historical")?;
+	let unstable = read_flag("tk.nutra.msc4499.include_historical")?;
+	if stable
+		.zip(unstable)
+		.is_some_and(|(stable, unstable)| stable != unstable)
+	{
+		return Err(Error::BadRequest(
+			ErrorKind::InvalidParam,
+			"Conflicting include_historical values",
+		));
+	}
+	Ok(stable.or(unstable).unwrap_or(false))
 }
 
 #[cfg(test)]

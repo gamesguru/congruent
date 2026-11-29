@@ -452,6 +452,16 @@ fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHis
 				);
 			}
 			for (key_id, key) in keys.old_verify_keys {
+				// Ignore malformed retirement timestamps everywhere we consume
+				// retained history, not only when the native index was first built.
+				const FUTURE_EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
+				if key.expired_ts.0
+					> MilliSecondsSinceUnixEpoch::now()
+						.0
+						.saturating_add(FUTURE_EXPIRED_TS_SKEW_MS)
+				{
+					continue;
+				}
 				merge_retained_key_body(
 					&mut history.by_key,
 					key_id,

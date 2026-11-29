@@ -62,9 +62,6 @@ pub struct Service {
 	/// Uses MutexMap (same pattern as resolver) — concurrent calls for the
 	/// same server serialize on the mutex; the second caller re-checks cache.
 	fetching: MutexMap<OwnedServerName, ()>,
-	/// Suppresses repeated rollover refreshes after a successful origin fetch.
-	rollover_refresh:
-		RwLock<BTreeMap<OwnedServerName, (std::time::Instant, Raw<ServerSigningKeys>)>>,
 	/// Parsed key-body and retirement evidence from retained signed payloads.
 	/// Invalidated whenever a new payload is committed for that origin.
 	key_history: StdRwLock<get::KeyHistoryCache>,
@@ -150,7 +147,6 @@ impl crate::Service for Service {
 			minimum_valid,
 			fetch_backoff: RwLock::new(BTreeMap::new()),
 			fetching: MutexMap::new(),
-			rollover_refresh: RwLock::new(BTreeMap::new()),
 			key_history: StdRwLock::new(get::KeyHistoryCache::default()),
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
@@ -270,10 +266,10 @@ pub async fn server_request_coalesced(
 	}
 }
 
-/// Force one coalesced origin refresh after a known-key signature failure.
-/// A short success cooldown prevents repeated invalid requests from causing an
-/// outbound fetch for every request; the cached signed payload is returned
-/// during that window.
+/// Force an origin refresh after a known-key signature failure. Per-origin
+/// locking serializes refreshes, while failure backoff limits repeated failed
+/// requests without allowing a successful refresh to mask a subsequent key
+/// rotation.
 #[implement(Service)]
 pub async fn server_request_rollover_coalesced(
 	&self,
@@ -283,27 +279,10 @@ pub async fn server_request_rollover_coalesced(
 	if self.is_in_backoff(server).await {
 		return Err(err!(Request(NotFound("origin is in fetch backoff"))));
 	}
-	let now = std::time::Instant::now();
-	if let Some((last, keys)) = self.rollover_refresh.read().await.get(server)
-		&& now.duration_since(*last) < Duration::from_secs(10)
-	{
-		return Ok(keys.clone());
-	}
 
 	match self.server_request(server).await {
 		| Ok(keys) => {
 			self.clear_backoff(server).await;
-			let mut refreshed = self.rollover_refresh.write().await;
-			refreshed.insert(server.into(), (now, keys.clone()));
-			while refreshed.len() > MAX_FETCH_BACKOFF_ENTRIES {
-				if let Some(oldest) = refreshed
-					.iter()
-					.min_by_key(|(_, (refreshed_at, _))| *refreshed_at)
-					.map(|(server, _)| server.clone())
-				{
-					refreshed.remove(&oldest);
-				}
-			}
 			Ok(keys)
 		},
 		| Err(error) => {
