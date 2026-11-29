@@ -75,10 +75,9 @@ pub(crate) async fn fetch_state<Pdu>(
 where
 	Pdu: Event + Send + Sync,
 {
-	// State at an event ID is immutable. Reuse its recently fetched snapshot
-	// for later events that share the same missing predecessor. Do not wait
-	// recursively on an anchor already being recovered: fetched auth events can
-	// themselves request state at that same anchor.
+	// State at an event ID is immutable. Coalesce concurrent recovery for the
+	// same anchor, then reuse the completed snapshot for later events that share
+	// that missing predecessor.
 	let cache_key = (room_id.to_owned(), event_id.to_owned());
 	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
 		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
@@ -92,15 +91,9 @@ where
 	if expired {
 		self.fetch_state_cache.remove(&cache_key);
 	}
-	let _fetch_guard = match self.fetch_state_mutex.try_lock(event_id) {
-		| Ok(guard) => guard,
-		| Err(_) => {
-			debug!(%event_id, "fetch_state: recovery already in progress for anchor");
-			return Ok(None);
-		},
-	};
-	// Another caller may have completed while this call was waiting for the
-	// short map operation above.
+	let _fetch_guard = self.fetch_state_mutex.lock(event_id).await;
+	// Another caller may have completed recovery while this call waited for
+	// the per-anchor lock.
 	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
 		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
 			return Ok(Some(cached.1.clone()));
