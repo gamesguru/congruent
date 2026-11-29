@@ -477,7 +477,6 @@ run_one_pattern() {
 	wait "$producer_pid"
 	exit_code=$?
 	_active_producer=""
-	set -e
 	return "$exit_code"
 }
 
