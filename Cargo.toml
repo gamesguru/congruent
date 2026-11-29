@@ -303,7 +303,7 @@ branch = "dev"
 
 [workspace.dependencies.mtxdb]
 git = "https://gitlab.com/wombat-foundation/mtxdb.git"
-branch = "dev"
+branch = "alpha"
 features = ["reconcile"]
 
 [workspace.dependencies.rezzy]
