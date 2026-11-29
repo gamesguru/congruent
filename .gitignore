@@ -33,6 +33,7 @@ modules.xml
 /target
 target-stage
 target/
+vendor/
 
 ### vscode ###
 .vscode/*

@@ -234,16 +234,25 @@ pub(crate) async fn verify_event_at_with_metadata(
 				.await?,
 		| None => self.get_event_keys(&event, room_version).await?,
 	};
-	let room_version = room_version.clone();
-	let (event, keys, result) = self
+	let retry_room_version = room_version.clone();
+	let worker_room_version = room_version.clone();
+	let (event, keys, initial_result) = self
 		.services
 		.server
 		.runtime()
 		.spawn_blocking(move || {
-			let result = slipstream::signatures::verify_event(&keys, &event, &room_version);
+			let result =
+				slipstream::signatures::verify_event(&keys, &event, &worker_room_version);
 			(event, keys, result)
 		})
 		.await?;
+	let result = match initial_result {
+		| Ok(verified) => Ok(verified),
+		| Err(original_error) => self
+			.verify_with_retained_key_bodies(&event, &retry_room_version, &keys)
+			.await
+			.ok_or(original_error),
+	};
 	if let Err(ref e) = result {
 		let event_id = event
 			.get("event_id")
@@ -268,6 +277,77 @@ pub(crate) async fn verify_event_at_with_metadata(
 	}
 
 	result.map_err(Into::into)
+}
+
+#[implement(super::Service)]
+async fn verify_with_retained_key_bodies(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	base_keys: &super::PubKeyMap,
+) -> Option<Verified> {
+	use slipstream::signatures::required_keys;
+
+	let required = required_keys(event, room_version).ok()?;
+	let event_ts = event
+		.get("origin_server_ts")
+		.and_then(slipstream::json::Value::as_i64)
+		.and_then(|ts| u64::try_from(ts).ok())
+		.map(slipstream::MilliSecondsSinceUnixEpoch)?;
+	let validity_policy = super::get::validity_policy_for_version(room_version);
+	let mut candidates = vec![base_keys.clone()];
+	for (origin, key_ids) in required {
+		for key_id in key_ids {
+			let bodies =
+				self.retained_event_key_bodies(&origin, &key_id, event_ts, validity_policy);
+			let mut bodies = bodies;
+			if let Some(current) = base_keys
+				.get(&origin)
+				.and_then(|server_keys| server_keys.get(&key_id))
+				.cloned()
+			{
+				if !bodies.contains(&current) {
+					bodies.push(current);
+				}
+			}
+			if bodies.is_empty() {
+				continue;
+			}
+			let mut expanded = Vec::new();
+			for candidate in &candidates {
+				for body in &bodies {
+					let mut candidate = candidate.clone();
+					candidate
+						.entry(origin.clone())
+						.or_default()
+						.insert(key_id.clone(), body.clone());
+					expanded.push(candidate);
+					if expanded.len() >= 128 {
+						break;
+					}
+				}
+				if expanded.len() >= 128 {
+					break;
+				}
+			}
+			if !expanded.is_empty() {
+				candidates = expanded;
+			}
+		}
+	}
+	let room_version = room_version.clone();
+	let event = event.clone();
+	self.services
+		.server
+		.runtime()
+		.spawn_blocking(move || {
+			candidates.into_iter().find_map(|keys| {
+				slipstream::signatures::verify_event(&keys, &event, &room_version).ok()
+			})
+		})
+		.await
+		.ok()
+		.flatten()
 }
 
 #[implement(super::Service)]

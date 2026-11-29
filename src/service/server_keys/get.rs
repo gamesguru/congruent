@@ -7,7 +7,9 @@ use std::{
 use conduwuit::{Err, Result, debug_error, debug_warn, err, implement, trace, warn};
 use slipstream::{
 	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedServerName, RoomVersionId, ServerName,
-	ServerSigningKeyId, api::federation::discovery::VerifyKey, sswire::Base64,
+	ServerSigningKeyId,
+	api::federation::discovery::{ServerSigningKeys, VerifyKey},
+	sswire::Base64,
 };
 
 use super::{PubKeyMap, PubKeys, extract_key};
@@ -21,7 +23,7 @@ pub(super) enum ValidUntilPolicy {
 	Enforce,
 }
 
-fn validity_policy_for_version(version: &RoomVersionId) -> ValidUntilPolicy {
+pub(super) fn validity_policy_for_version(version: &RoomVersionId) -> ValidUntilPolicy {
 	if matches!(
 		version,
 		RoomVersionId::V1 | RoomVersionId::V2 | RoomVersionId::V3 | RoomVersionId::V4
@@ -369,6 +371,48 @@ async fn is_key_expired_for_event(
 	}
 
 	false
+}
+
+/// Candidate bodies retained from distinct signed observations. MSC4499
+/// collisions bind one key ID to multiple observed bodies; event verification
+/// must decide which body is valid by checking the event signature itself.
+#[implement(super::Service)]
+pub(super) fn retained_event_key_bodies(
+	&self,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	event_ts: MilliSecondsSinceUnixEpoch,
+	validity_policy: ValidUntilPolicy,
+) -> Vec<Base64> {
+	let Ok(payloads) = self.signed_payloads_for_sync(origin) else {
+		return Vec::new();
+	};
+	let mut bodies = Vec::new();
+	for raw in payloads {
+		let keys: ServerSigningKeys = match raw.deserialize() {
+			| Ok(keys) => keys,
+			| Err(_) => continue,
+		};
+		if keys.server_name != origin {
+			continue;
+		}
+		let body = if let Some(key) = keys.verify_keys.get(key_id) {
+			if validity_policy == ValidUntilPolicy::Enforce && keys.valid_until_ts < event_ts {
+				continue;
+			}
+			Some(key.key.clone())
+		} else {
+			keys.old_verify_keys
+				.get(key_id)
+				.and_then(|key| (key.expired_ts > event_ts).then(|| key.key.clone()))
+		};
+		if let Some(body) = body {
+			if !bodies.contains(&body) {
+				bodies.push(body);
+			}
+		}
+	}
+	bodies
 }
 
 #[implement(super::Service)]

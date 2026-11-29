@@ -4,6 +4,7 @@ use std::{
 };
 
 use conduwuit::{Result, err, utils::timepoint_from_now};
+use sha2::{Digest, Sha256};
 use slipstream::{
 	MilliSecondsSinceUnixEpoch, Signatures,
 	api::{
@@ -114,27 +115,46 @@ fn select_server_key_response(
 	raw_server_key: Option<Raw<ServerSigningKeys>>,
 	merged_server_key: Option<ServerSigningKeys>,
 ) -> Result<Raw<ServerSigningKeys>> {
+	// A retained origin payload is already signed over its exact key maps and
+	// validity window. The notary adds its own signature after selection; never
+	// splice native records into this payload and leave the origin signature
+	// attached to bytes the origin did not sign.
+	if let Some(raw) = raw_server_key {
+		return Ok(raw);
+	}
 	if let Some(keys) = merged_server_key {
-		// The native merge re-encodes the key set without the origin's
-		// signatures. When it adds nothing over the stored Notary payload, serve
-		// the original bytes so the origin's self-signature still verifies.
-		if let Some(raw) = &raw_server_key {
-			let unchanged_from_raw = raw.deserialize().is_ok_and(|raw_keys| {
-				keys.verify_keys == raw_keys.verify_keys
-					&& keys.old_verify_keys == raw_keys.old_verify_keys
-					&& keys.valid_until_ts == raw_keys.valid_until_ts
-			});
-			if unchanged_from_raw {
-				return Ok(raw.clone());
-			}
-		}
-
 		Raw::new(&keys).map_err(Into::into)
-	} else if let Some(keys) = raw_server_key {
-		Ok(keys)
 	} else {
 		Err(err!(Request(NotFound("Signing keys not found for server"))))
 	}
+}
+
+fn select_retained_payload(
+	payloads: Vec<Raw<ServerSigningKeys>>,
+	minimum_valid_until_ts: Option<MilliSecondsSinceUnixEpoch>,
+	requested_key_ids: &[&slipstream::ServerSigningKeyId],
+) -> Option<Raw<ServerSigningKeys>> {
+	payloads
+		.into_iter()
+		.filter_map(|raw| {
+			let keys: ServerSigningKeys = raw.deserialize().ok()?;
+			if minimum_valid_until_ts.is_some_and(|minimum| keys.valid_until_ts < minimum) {
+				return None;
+			}
+			if requested_key_ids.iter().any(|key_id| {
+				!keys.verify_keys.contains_key(*key_id)
+					&& !keys.old_verify_keys.contains_key(*key_id)
+			}) {
+				return None;
+			}
+			let value = raw.json().ok()?;
+			let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
+			let canonical = codec::to_string(&canonical);
+			let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+			Some((keys.valid_until_ts, digest, raw))
+		})
+		.max_by_key(|(valid_until_ts, digest, _)| (*valid_until_ts, *digest))
+		.map(|(_, _, raw)| raw)
 }
 
 async fn get_signing_keys_for(
@@ -147,9 +167,21 @@ async fn get_signing_keys_for(
 		return Raw::new(&get_our_signing_keys(services).await).map_err(Into::into);
 	}
 
-	let mut raw_server_key = match services.server_keys.raw_signing_keys_for(server_name).await {
-		| Ok(keys) => Some(keys),
-		| Err(ref e) if e.is_not_found() => None,
+	let mut raw_server_key = match services.server_keys.signed_payloads_for(server_name).await {
+		| Ok(payloads) => {
+			let has_retained = !payloads.is_empty();
+			let selected =
+				select_retained_payload(payloads, minimum_valid_until_ts, requested_key_ids);
+			if selected.is_none() && !has_retained {
+				match services.server_keys.raw_signing_keys_for(server_name).await {
+					| Ok(raw) => Some(raw),
+					| Err(ref error) if error.is_not_found() => None,
+					| Err(error) => return Err(error),
+				}
+			} else {
+				selected
+			}
+		},
 		| Err(e) => return Err(e),
 	};
 	let mut merged_server_key = match services
@@ -195,9 +227,16 @@ async fn get_signing_keys_for(
 					// The fetch may have refreshed the stored payload (for example
 					// `valid_until_ts`) without changing the key maps. Re-read it so
 					// the selection below compares against what is actually stored.
-					if let Ok(raw) = services.server_keys.raw_signing_keys_for(server_name).await
+					if let Ok(payloads) =
+						services.server_keys.signed_payloads_for(server_name).await
 					{
-						raw_server_key = Some(raw);
+						if let Some(raw) = select_retained_payload(
+							payloads,
+							minimum_valid_until_ts,
+							requested_key_ids,
+						) {
+							raw_server_key = Some(raw);
+						}
 					}
 					merged_server_key = match services
 						.server_keys

@@ -364,6 +364,7 @@ fn add_signing_keys_sync(
 		.deserialize()
 		.map_err(|e| err!(BadServerResponse("{e}")))?;
 	let origin = &new_keys.server_name;
+	verify_signed_key_payload(raw_new_keys, &new_keys)?;
 
 	// MSC4499: a single payload must not carry two bodies for one key id.
 	for (key_id, verify_key) in &new_keys.verify_keys {
@@ -424,6 +425,19 @@ fn add_signing_keys_sync(
 	let merged = self.db.mtxdb_keys.update(&update).map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;
+	// The native index keeps one authoritative body per key ID. Preserve every
+	// complete signed observation separately so verification and notary serving
+	// can use the exact bytes that were signed, including colliding bodies.
+	self.db
+		.mtxdb_keys
+		.retain_signed_payload(
+			origin.as_bytes(),
+			raw_new_keys.get().as_bytes(),
+			MilliSecondsSinceUnixEpoch::now().0,
+		)
+		.map_err(|error| {
+			err!(Database("Failed to retain signed key payload for {origin}: {error}"))
+		})?;
 	for issue in &merged.issues {
 		let key_id = String::from_utf8_lossy(&issue.key_id);
 		match issue.kind {
@@ -458,6 +472,25 @@ fn add_signing_keys_sync(
 	out.signatures = new_keys.signatures;
 	out.valid_until_ts = new_keys.valid_until_ts;
 	Ok(out)
+}
+
+fn verify_signed_key_payload(raw: &Raw<ServerSigningKeys>, keys: &ServerSigningKeys) -> Result {
+	let mut public_keys: PublicKeySet = keys
+		.verify_keys
+		.iter()
+		.map(|(key_id, key)| (key_id.clone(), key.key.clone()))
+		.collect();
+	public_keys.extend(
+		keys.old_verify_keys
+			.iter()
+			.map(|(key_id, key)| (key_id.clone(), key.key.clone())),
+	);
+	let key_map: PubKeyMap = [(keys.server_name.clone(), public_keys)].into();
+	let value = raw.json()?;
+	let object: CanonicalJsonObject = slipstream::codec::from_value(&value)?;
+	slipstream::signatures::verify_json(&key_map, object).map_err(|error| {
+		err!(BadServerResponse("Invalid self-signature in key payload: {error}"))
+	})
 }
 
 /// What a keys export wrote. `historical` counts permanent-tier records.
@@ -718,11 +751,63 @@ pub fn raw_signing_keys_for(
 	std::future::ready(self.raw_signing_keys_for_sync(origin))
 }
 
+/// Read all retained verbatim key responses for an origin. The caller may
+/// select a particular signed snapshot without reconstructing its contents.
+#[implement(Service)]
+pub fn signed_payloads_for(
+	&self,
+	origin: &ServerName,
+) -> std::future::Ready<Result<Vec<Raw<ServerSigningKeys>>>> {
+	std::future::ready(self.signed_payloads_for_sync(origin))
+}
+
+#[implement(Service)]
+fn signed_payloads_for_sync(&self, origin: &ServerName) -> Result<Vec<Raw<ServerSigningKeys>>> {
+	let payloads = self
+		.db
+		.mtxdb_keys
+		.read_signed_payloads(origin.as_bytes())
+		.map_err(|error| {
+			err!(Database("Failed to read retained signing-key payloads for {origin}: {error}"))
+		})?;
+	let mut out = Vec::with_capacity(payloads.len());
+	for payload in payloads {
+		let payload = std::str::from_utf8(&payload)
+			.map_err(|error| err!(Database("Invalid retained payload for {origin}: {error}")))?;
+		let raw = Raw::<ServerSigningKeys>::from_json_string(payload.to_owned())
+			.map_err(|error| err!(Database("Invalid retained payload for {origin}: {error}")))?;
+		if raw
+			.deserialize()
+			.is_ok_and(|keys| keys.server_name == origin)
+		{
+			out.push(raw);
+		}
+	}
+	Ok(out)
+}
+
 /// Read the stored raw signing-key payload without reconstructing native keys.
 /// Returns `NotFound` if absent, or a database error for storage failures,
 /// invalid UTF-8, or invalid JSON.
 #[implement(Service)]
 fn raw_signing_keys_for_sync(&self, origin: &ServerName) -> Result<Raw<ServerSigningKeys>> {
+	let best = self
+		.signed_payloads_for_sync(origin)?
+		.into_iter()
+		.filter_map(|raw| {
+			let keys = raw.deserialize().ok()?;
+			let value = raw.json().ok()?;
+			let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
+			let canonical = slipstream::codec::to_string(&canonical);
+			let digest = conduwuit_mtxdb::server_keys::key_digest(canonical.as_bytes());
+			Some((keys.valid_until_ts, digest, raw))
+		})
+		.max_by_key(|(valid_until_ts, digest, _)| (*valid_until_ts, *digest))
+		.map(|(_, _, raw)| raw);
+	if let Some(raw) = best {
+		return Ok(raw);
+	}
+
 	let payload = self
 		.db
 		.mtxdb_keys
@@ -754,6 +839,7 @@ fn merged_signing_keys_for_sync(&self, origin: &ServerName) -> Result<ServerSign
 	if let Ok(raw) = self.raw_signing_keys_for_sync(origin) {
 		if let Ok(stored) = raw.deserialize() {
 			out.signatures = stored.signatures;
+			out.valid_until_ts = stored.valid_until_ts;
 		}
 	}
 	Ok(out)
