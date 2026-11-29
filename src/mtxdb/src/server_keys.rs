@@ -7,7 +7,10 @@
 //! is stored beside the per-origin collections. The shared-collection methods
 //! remain for reading databases written before the native layout.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+	collections::{BTreeSet, HashSet},
+	sync::Arc,
+};
 
 use mtxdb::server_keys as native;
 pub use mtxdb::server_keys::{
@@ -19,10 +22,84 @@ use crate::keys::{derive_id, legacy_server_key_record_id, server_key_record_id};
 
 const ORIGIN_INDEX_DOMAIN: &[u8] = b"server-key-origins-v1";
 const ORIGIN_INDEX_NODE_DOMAIN: &[u8] = b"server-key-origin-index-v1";
+const SIGNED_PAYLOAD_COLLECTION_DOMAIN: &[u8] = b"server-key-signed-payloads-v1";
+const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
+const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
 
 fn origin_index_collection() -> [u8; 16] { derive_id(ORIGIN_INDEX_DOMAIN, b"index") }
 
 fn origin_index_node(origin: &[u8]) -> [u8; 16] { derive_id(ORIGIN_INDEX_NODE_DOMAIN, origin) }
+
+fn signed_payload_collection(origin: &[u8]) -> [u8; 16] {
+	derive_id(SIGNED_PAYLOAD_COLLECTION_DOMAIN, origin)
+}
+
+fn signed_payload_node(origin: &[u8], payload: &[u8]) -> [u8; 16] {
+	let mut identity = Vec::with_capacity(origin.len().saturating_add(32));
+	identity.extend_from_slice(origin);
+	identity.extend_from_slice(&key_digest(payload));
+	derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &identity)
+}
+
+struct SignedPayloadCandidate {
+	node: [u8; 16],
+	payload: Vec<u8>,
+	valid_until_ts: u64,
+	digest: [u8; 32],
+	bodies: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn decode_signed_payload(
+	origin: &[u8],
+	node: [u8; 16],
+	payload: Vec<u8>,
+) -> Result<SignedPayloadCandidate, StorageError> {
+	use slipstream::api::federation::discovery::ServerSigningKeys;
+
+	let keys: ServerSigningKeys = slipstream::codec::from_slice(&payload).map_err(|error| {
+		StorageError::Corrupt(format!("invalid retained signed-key payload: {error}"))
+	})?;
+	if keys.server_name.as_bytes() != origin {
+		return Err(StorageError::Corrupt(
+			"retained signed-key payload has the wrong origin".to_owned(),
+		));
+	}
+	let mut value: slipstream::json::Value =
+		slipstream::codec::from_slice(&payload).map_err(|error| {
+			StorageError::Corrupt(format!("invalid retained signed-key JSON: {error}"))
+		})?;
+	if let slipstream::json::Value::Object(ref mut object) = value {
+		object.remove("signatures");
+		object.remove("unsigned");
+	}
+	let canonical = slipstream::canonical_json::to_canonical_value(&value).map_err(|error| {
+		StorageError::Corrupt(format!("invalid retained signed-key JSON: {error}"))
+	})?;
+	let canonical = slipstream::codec::to_string(&canonical);
+	let digest = key_digest(canonical.as_bytes());
+	let mut bodies = Vec::with_capacity(
+		keys.verify_keys
+			.len()
+			.saturating_add(keys.old_verify_keys.len()),
+	);
+	bodies.extend(
+		keys.verify_keys.iter().map(|(key_id, key)| {
+			(key_id.as_str().as_bytes().to_vec(), key.key.as_bytes().to_vec())
+		}),
+	);
+	bodies.extend(
+		keys.old_verify_keys.iter().map(|(key_id, key)| {
+			(key_id.as_str().as_bytes().to_vec(), key.key.as_bytes().to_vec())
+		}),
+	);
+	Ok(SignedPayloadCandidate {
+		node,
+		payload,
+		valid_until_ts: keys.valid_until_ts.0,
+		digest,
+		bodies,
+	})
+}
 
 /// Logical class of a server's signing-key payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,10 +274,26 @@ impl ServerKeysAdapter {
 
 	/// Every distinct retained origin-signed payload, in stable record order.
 	pub fn read_signed_payloads(&self, origin: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
-		native::read_signed_payloads(
+		let mut payloads: BTreeSet<Vec<u8>> = BTreeSet::new();
+		let collection = signed_payload_collection(origin);
+		let retained = self.store.scan(ShardType::ServerInfo, &collection)?;
+		if !retained.is_empty() {
+			for (_, bytes) in retained {
+				let (stored_origin, payload) = decode_server_key(&bytes)?;
+				if stored_origin != origin {
+					return Err(StorageError::Corrupt(
+						"signed-key payload stored in wrong origin collection".to_owned(),
+					));
+				}
+				payloads.insert(payload.to_vec());
+			}
+			return Ok(payloads.into_iter().collect());
+		}
+		payloads.extend(native::read_signed_payloads(
 			self.store.database().pool(ShardType::ServerInfo).as_ref(),
 			origin,
-		)
+		)?);
+		Ok(payloads.into_iter().collect())
 	}
 
 	/// Merge one observation batch through mtxdb's MSC4499 binding rules.
@@ -211,8 +304,111 @@ impl ServerKeysAdapter {
 	/// has committed. Storage errors from either write propagate.
 	pub fn update(&self, update: &KeyUpdate<'_>) -> Result<KeyMerge, StorageError> {
 		let merged = native::update_server_keys(self.store.database(), update)?;
+		if let Some(payload) = update.notary {
+			self.retain_signed_payload(update.origin, payload)?;
+		}
 		self.record_origin(update.origin)?;
 		Ok(merged)
+	}
+
+	/// Retain one selected signed snapshot for each still-retained key body.
+	/// Repeated refreshes with the same body replace older snapshots according
+	/// to the current-payload ordering rule. A current best snapshot is pinned
+	/// even when it contains no key retained by the native index.
+	fn retain_signed_payload(&self, origin: &[u8], payload: &[u8]) -> Result<(), StorageError> {
+		let collection = signed_payload_collection(origin);
+		let _write_lock = self.store.write_lock(ShardType::ServerInfo, collection);
+		let native_keys = self.read_keys(origin)?;
+		let retained_key_ids: HashSet<Vec<u8>> = native_keys
+			.into_iter()
+			.filter(|key| !key.is_evicted())
+			.map(|key| key.key_id)
+			.collect();
+
+		let mut candidates = Vec::new();
+		for payload in native::read_signed_payloads(
+			self.store.database().pool(ShardType::ServerInfo).as_ref(),
+			origin,
+		)? {
+			let node = signed_payload_node(origin, &payload);
+			candidates.push(decode_signed_payload(origin, node, payload)?);
+		}
+		for (node, bytes) in self.store.scan(ShardType::ServerInfo, &collection)? {
+			let (stored_origin, stored_payload) = decode_server_key(&bytes)?;
+			if stored_origin != origin {
+				return Err(StorageError::Corrupt(
+					"signed-key payload stored in wrong origin collection".to_owned(),
+				));
+			}
+			if !candidates.iter().any(|candidate| candidate.node == node) {
+				candidates.push(decode_signed_payload(origin, node, stored_payload.to_vec())?);
+			}
+		}
+
+		let node = signed_payload_node(origin, payload);
+		if let Some(existing) = candidates.iter().find(|candidate| candidate.node == node) {
+			if existing.payload != payload {
+				return Err(StorageError::Collision(
+					"signed-key payload digest collision".to_owned(),
+				));
+			}
+		} else {
+			candidates.push(decode_signed_payload(origin, node, payload.to_vec())?);
+		}
+
+		let current_best = candidates
+			.iter()
+			.max_by(|left, right| {
+				left.valid_until_ts
+					.cmp(&right.valid_until_ts)
+					.then_with(|| right.digest.cmp(&left.digest))
+			})
+			.map(|candidate| candidate.node);
+		let mut body_best: Vec<((Vec<u8>, Vec<u8>), (u64, [u8; 32], [u8; 16]))> = Vec::new();
+		for candidate in &candidates {
+			for (key_id, body) in &candidate.bodies {
+				if !retained_key_ids.contains(key_id) {
+					continue;
+				}
+				let identity = (key_id.clone(), body.clone());
+				let rank = (candidate.valid_until_ts, candidate.digest, candidate.node);
+				if let Some((_, selected)) =
+					body_best.iter_mut().find(|(known, _)| *known == identity)
+				{
+					if rank.0 > selected.0 || (rank.0 == selected.0 && rank.1 < selected.1) {
+						*selected = rank;
+					}
+				} else {
+					body_best.push((identity, rank));
+				}
+			}
+		}
+		let mut keep: HashSet<[u8; 16]> = body_best
+			.into_iter()
+			.map(|(_, (_, _, node))| node)
+			.collect();
+		if let Some(current_best) = current_best {
+			keep.insert(current_best);
+		}
+		if keep.len() > MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+			return Err(StorageError::Internal(format!(
+				"retained signed-key evidence for {origin:?} exceeds the per-origin payload \
+				 limit"
+			)));
+		}
+
+		let tx = self.store.begin_transaction();
+		let value = encode_server_key(origin, payload)?;
+		tx.put(ShardType::ServerInfo, collection, node, &value)?;
+		for candidate in candidates {
+			if keep.contains(&candidate.node) {
+				let value = encode_server_key(origin, &candidate.payload)?;
+				tx.put(ShardType::ServerInfo, collection, candidate.node, &value)?;
+			} else {
+				tx.remove(ShardType::ServerInfo, collection, candidate.node)?;
+			}
+		}
+		tx.commit()
 	}
 
 	/// Persist an origin in the index used by the export path, which cannot

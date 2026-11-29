@@ -170,8 +170,7 @@ pub(crate) async fn get_event_keys_with_metadata(
 		};
 		for key_id in key_ids {
 			if pubkeys.contains_key(key_id)
-				&& self
-					.is_key_expired_for_event(origin, key_id, event_ts)
+				&& self.is_key_expired_for_event(origin, key_id, event_ts)
 			{
 				pubkeys.remove(key_id);
 			}
@@ -266,9 +265,7 @@ where
 
 	for key_id in key_ids {
 		if let Ok(verify_key) = self.get_verify_key(origin, key_id).await {
-			if self
-				.is_key_expired_for_event(origin, key_id, origin_server_ts)
-			{
+			if self.is_key_expired_for_event(origin, key_id, origin_server_ts) {
 				debug_warn!(
 					%origin, %key_id,
 					"Rejecting expired key for event verification \
@@ -403,8 +400,8 @@ fn is_key_expired_for_event(
 			if old_key.key.as_bytes() == native.key.as_slice() {
 				greatest_expired_ts = Some(
 					greatest_expired_ts
-							.unwrap_or_default()
-							.max(old_key.expired_ts.0),
+						.unwrap_or_default()
+						.max(old_key.expired_ts.0),
 				);
 			}
 		}

@@ -323,11 +323,7 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 						.and_then(|criteria| criteria.get("include_historical"))
 						.and_then(slipstream::json::Value::as_bool)
 						.unwrap_or(false);
-					(
-						Some(key_id.as_ref()),
-						criteria.minimum_valid_until_ts,
-						include_historical,
-					)
+					(Some(key_id.as_ref()), criteria.minimum_valid_until_ts, include_historical)
 				})
 				.collect()
 		};
@@ -346,7 +342,8 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 				payloads.push(server_key);
 			}
 			if include_historical {
-				if let Ok(retained) = services.server_keys.signed_payloads_for(server_name).await {
+				if let Ok(retained) = services.server_keys.signed_payloads_for(server_name).await
+				{
 					for payload in retained {
 						let keys: ServerSigningKeys = match payload.deserialize() {
 							| Ok(keys) => keys,
@@ -356,8 +353,7 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 							|| !requested_key_ids.iter().all(|key_id| {
 								keys.verify_keys.contains_key(*key_id)
 									|| keys.old_verify_keys.contains_key(*key_id)
-							})
-						{
+							}) {
 							continue;
 						}
 						payloads.push(payload);
@@ -373,7 +369,8 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 				}
 				match sign_signing_keys(&services, &payload).await {
 					| Ok(signed_key) => response_keys.push(signed_key),
-					| Err(e) => conduwuit::warn!("Failed to sign server keys for {server_name}: {e}"),
+					| Err(e) =>
+						conduwuit::warn!("Failed to sign server keys for {server_name}: {e}"),
 				}
 			}
 		}

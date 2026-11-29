@@ -15,6 +15,7 @@ ignored = ["log"]
 conduwuit-core.workspace = true
 log.workspace = true
 mtxdb.workspace = true
+mtx-slipstream.workspace = true
 rezzy.workspace = true
 
 [lints]
