@@ -79,7 +79,7 @@ where
 	// State at an event ID is immutable. Coalesce the remote state-ID/event
 	// fetch for that anchor, then reuse its processed snapshot for later events
 	// that share the same missing predecessor.
-	let _fetch_guard = self.fetch_state_mutex.lock(event_id).await;
+	let fetch_guard = self.fetch_state_mutex.lock(event_id).await;
 	let cache_key = (room_id.to_owned(), event_id.to_owned());
 	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
 		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
@@ -326,7 +326,7 @@ where
 	// Recursive auth/state validation below can call fetch_state again for
 	// this anchor. Release the singleflight lock now that the immutable remote
 	// response is cached, before doing any work that can recurse.
-	drop(_fetch_guard);
+	drop(fetch_guard);
 
 	let room_version_id = self.services.state.get_room_version(room_id).await?;
 	// Reconstruct unknown_events

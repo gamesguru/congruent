@@ -42,16 +42,10 @@ pub struct Service {
 	/// Coalesces recovery attempts for the same state snapshot anchor.
 	fetch_state_mutex: MutexMap<OwnedEventId, ()>,
 	/// Recently fetched immutable state snapshots, keyed by room and anchor.
-	fetch_state_cache: dashmap::DashMap<
-		(OwnedRoomId, OwnedEventId),
-		(Instant, HashMap<rooms::short::ShortStateKey, OwnedEventId>),
-	>,
+	fetch_state_cache: dashmap::DashMap<StateCacheKey, StateSnapshot>,
 	/// Recently fetched remote state IDs and event bodies, shared before the
 	/// recursive auth checks that may themselves recover state.
-	fetch_state_ids_cache: dashmap::DashMap<
-		(OwnedRoomId, OwnedEventId),
-		(Instant, Vec<OwnedEventId>, Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>),
-	>,
+	fetch_state_ids_cache: dashmap::DashMap<StateCacheKey, StateIdsResponse>,
 	pub federation_handletime: SyncRwLock<HandleTimeMap>,
 	pub bad_room_ratelimiter: SyncRwLock<HashMap<OwnedRoomId, (u32, Instant)>>,
 	pub peer_scorer: dashmap::DashMap<OwnedServerName, PeerStats>,
@@ -107,6 +101,10 @@ impl Clone for Services {
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
 type HandleTimeMap = HashMap<OwnedRoomId, (OwnedEventId, Instant)>;
+type StateCacheKey = (OwnedRoomId, OwnedEventId);
+type StateSnapshot = (Instant, HashMap<rooms::short::ShortStateKey, OwnedEventId>);
+type StateIdsResponse =
+	(Instant, Vec<OwnedEventId>, Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>);
 
 #[async_trait]
 impl crate::Service for Service {
