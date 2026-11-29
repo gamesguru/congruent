@@ -3,7 +3,10 @@
 //! This module keeps Congruent's room-scoped API while storing ordering in
 //! mtxdb's shared topological and stream indexes.
 
-use std::sync::Arc;
+use std::{
+	collections::{HashMap, HashSet},
+	sync::Arc,
+};
 
 use mtxdb::{
 	ShardType,
@@ -22,6 +25,7 @@ use crate::{
 };
 
 const INDEX_NAME: &str = "event-timeline-v2";
+const PAGE_SIZE: usize = 1024;
 
 /// Compatibility name for the ordered-index head record.
 pub const TIMELINE_HEAD_ID: NodeId = ORDERED_HEAD_ID;
@@ -182,30 +186,93 @@ impl TimelineAdapter {
 	) -> Result<TimelinePage, StorageError> {
 		let (topo, stream) = self.indexes();
 		let scope = room_scope_id(room_id);
-		let page = topo.page(&scope, cursor, forward, limit)?;
-		let stream_page = stream.page(&scope, None, true, usize::MAX)?;
-		let stream_orderings: std::collections::HashMap<_, _> = stream_page
-			.entries
-			.into_iter()
-			.map(|key| (key.event_node_id, key.stream_ordering))
-			.collect();
+		let page = topo.page(&scope, cursor, forward, limit.min(PAGE_SIZE))?;
+		let wanted: HashSet<_> = page.entries.iter().map(|key| key.event_node_id).collect();
+		let stream_orderings = Self::stream_orderings_for(&stream, &scope, &wanted)?;
+		let entries = self.resolve_entries(page.entries, &stream_orderings)?;
+		Ok(TimelinePage { entries, next_cursor: page.next_cursor })
+	}
+
+	/// Read every room entry using bounded index pages. Used only by recovery
+	/// paths that need a complete timeline scan.
+	pub fn all_room_entries(&self, room_id: &[u8]) -> Result<Vec<TimelineEntry>, StorageError> {
+		let (topo, stream) = self.indexes();
+		let scope = room_scope_id(room_id);
+		let mut stream_cursor = None;
+		let mut stream_orderings = HashMap::new();
+		loop {
+			let page = stream.page(&scope, stream_cursor.as_ref(), true, PAGE_SIZE)?;
+			stream_orderings.extend(
+				page.entries
+					.into_iter()
+					.map(|key| (key.event_node_id, key.stream_ordering)),
+			);
+			stream_cursor = page.next_cursor;
+			if stream_cursor.is_none() {
+				break;
+			}
+		}
+
+		let mut entries = Vec::new();
+		let mut topo_cursor = None;
+		loop {
+			let page = topo.page(&scope, topo_cursor.as_ref(), true, PAGE_SIZE)?;
+			if page.entries.is_empty() {
+				break;
+			}
+			entries.extend(self.resolve_entries(page.entries, &stream_orderings)?);
+			topo_cursor = page.next_cursor;
+			if topo_cursor.is_none() {
+				break;
+			}
+		}
+		Ok(entries)
+	}
+
+	fn stream_orderings_for(
+		stream: &mtxdb::event_timeline::EventStreamIndex<
+			'_,
+			mtxdb::packfile::storage::PackfileStorage,
+		>,
+		scope: &[u8; 16],
+		wanted: &HashSet<[u8; 16]>,
+	) -> Result<HashMap<[u8; 16], i64>, StorageError> {
+		let mut found = HashMap::with_capacity(wanted.len());
+		let mut cursor = None;
+		while found.len() < wanted.len() {
+			let page = stream.page(scope, cursor.as_ref(), true, PAGE_SIZE)?;
+			for key in page.entries {
+				if wanted.contains(&key.event_node_id) {
+					found.insert(key.event_node_id, key.stream_ordering);
+				}
+			}
+			cursor = page.next_cursor;
+			if cursor.is_none() {
+				break;
+			}
+		}
+		Ok(found)
+	}
+
+	fn resolve_entries(
+		&self,
+		keys: Vec<mtxdb::event_timeline::EventTopoKey>,
+		stream_orderings: &HashMap<[u8; 16], i64>,
+	) -> Result<Vec<TimelineEntry>, StorageError> {
 		let events = EventAdapter::new(Arc::clone(&self.store));
-		let entries = page
-			.entries
-			.into_iter()
+		keys.into_iter()
 			.map(|key| {
 				let event_ref = events
 					.locate_event_by_node(&key.event_node_id)?
 					.map_or([0; 32], |(event_id, _)| event_id_ref(&event_id));
 				let mut entry = TimelineEntry::from_mtxdb(key, event_ref);
 				entry.stream_ordering = stream_orderings
-					.get(&key.event_node_id)
+					.get(&entry.node_id)
 					.copied()
 					.unwrap_or_default();
 				Ok(entry)
 			})
-			.collect::<Result<_, StorageError>>()?;
-		Ok(TimelinePage { entries, next_cursor: page.next_cursor })
+			.collect()
 	}
 
 	pub fn latest_entry(&self, room_id: &[u8]) -> Result<Option<TimelineEntry>, StorageError> {

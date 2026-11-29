@@ -365,11 +365,8 @@ impl Data {
 		}
 
 		if all_event_ids.is_empty() {
-			if let Ok(page) =
-				self.mtxdb_timeline
-					.page_room(room_id.as_bytes(), None, true, usize::MAX)
-			{
-				for entry in page.entries {
+			if let Ok(entries) = self.mtxdb_timeline.all_room_entries(room_id.as_bytes()) {
+				for entry in entries {
 					let count = PduCount::from_signed(entry.stream_ordering);
 					if let Ok(Some((event_id_bytes, _))) =
 						self.mtxdb_events.locate_event_by_node(&entry.node_id)

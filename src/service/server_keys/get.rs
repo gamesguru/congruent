@@ -676,32 +676,63 @@ pub async fn get_active_verify_key(
 	origin: &ServerName,
 	key_id: &ServerSigningKeyId,
 ) -> Result<VerifyKey> {
+	if self.services.globals.server_is_ours(origin) {
+		return self
+			.active_verify_keys_for(origin)
+			.await
+			.remove(key_id)
+			.ok_or_else(|| err!(Request(NotFound("Local active signing-key not found"))));
+	}
+
 	let notary_first = self.services.server.config.query_trusted_key_servers_first;
 	let notary_only = self.services.server.config.only_query_trusted_key_servers;
 	let provisional = self.is_provisional_key(origin, key_id);
+	let live_direct = if notary_only {
+		None
+	} else {
+		self.live_direct_signed_payload_for(origin).await?
+	};
+	let live_direct_keys = live_direct
+		.as_ref()
+		.map(|raw| {
+			raw.deserialize().map_err(|error| {
+				err!(BadServerResponse("Invalid direct signing-key payload: {error}"))
+			})
+		})
+		.transpose()?;
+	let has_unexpired_direct = live_direct_keys
+		.as_ref()
+		.is_some_and(|keys| keys.valid_until_ts >= MilliSecondsSinceUnixEpoch::now());
 
-	if let Ok(cached) = self.merged_signing_keys_for(origin).await {
-		// Only trust the cache while the response is still valid; otherwise
-		// re-query so a key the origin has since retired is not accepted.
-		if !provisional && cached.valid_until_ts >= self.minimum_valid_ts() {
-			if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
-				trace!("Found active key in cache");
-				return Ok(result);
+	if notary_only {
+		if let Ok(cached) = self.merged_signing_keys_for(origin).await {
+			if cached.valid_until_ts >= self.minimum_valid_ts() {
+				if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
+					trace!("Found active key in trusted-notary cache");
+					return Ok(result);
+				}
+			}
+			if cached.old_verify_keys.contains_key(key_id)
+				&& !self
+					.active_verify_keys_for(origin)
+					.await
+					.contains_key(key_id)
+			{
+				return Err!(Request(Forbidden("Signing key {key_id} of {origin} is retired")));
+			}
+		} else if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
+			return Ok(result);
+		}
+	} else if let Some(live) = live_direct_keys {
+		if live.server_name == *origin && live.valid_until_ts >= MilliSecondsSinceUnixEpoch::now()
+		{
+			if let Some(key) = live.verify_keys.get(key_id) {
+				return Ok(key.clone());
+			}
+			if live.old_verify_keys.contains_key(key_id) {
+				return Err!(Request(Forbidden("Signing key {key_id} of {origin} is retired")));
 			}
 		}
-
-		// A cached binding says this key is retired: fail fast rather than
-		// triggering outbound fetches for every request signed with it.
-		if cached.old_verify_keys.contains_key(key_id)
-			&& !self
-				.active_verify_keys_for(origin)
-				.await
-				.contains_key(key_id)
-		{
-			return Err!(Request(Forbidden("Signing key {key_id} of {origin} is retired")));
-		}
-	} else if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
-		return Ok(result);
 	}
 
 	if provisional && !notary_only {
@@ -713,7 +744,7 @@ pub async fn get_active_verify_key(
 		}
 	}
 
-	if notary_first {
+	if notary_first && (notary_only || !has_unexpired_direct) {
 		if let Ok(result) = self
 			.get_active_verify_key_from_notaries(origin, key_id)
 			.await
@@ -731,7 +762,7 @@ pub async fn get_active_verify_key(
 		}
 	}
 
-	if !notary_first {
+	if !notary_first && (notary_only || !has_unexpired_direct) {
 		if let Ok(result) = self
 			.get_active_verify_key_from_notaries(origin, key_id)
 			.await
@@ -768,7 +799,11 @@ pub async fn refresh_active_verify_key(
 	{
 		| Ok(key) => Ok(key),
 		| Err(direct_error) => {
-			if self.has_unexpired_direct_payload(origin, key_id) {
+			let live_direct = self.live_direct_signed_payload_for(origin).await?;
+			let has_unexpired_direct = live_direct
+				.and_then(|raw| raw.deserialize().ok())
+				.is_some_and(|keys| keys.valid_until_ts >= MilliSecondsSinceUnixEpoch::now());
+			if has_unexpired_direct {
 				return Err(direct_error);
 			}
 			match self

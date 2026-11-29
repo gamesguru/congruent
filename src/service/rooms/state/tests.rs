@@ -1670,16 +1670,40 @@ async fn test_keys_export_carries_every_kind_and_payload() {
 
 	let (_guard, _server, services) = setup_test_services().await;
 	let origin: slipstream::OwnedServerName = "keys.example.org".try_into().unwrap();
+	// Use the service's signing key as A so the payload carries the public key
+	// under the key ID that sign_json writes into its origin signature.
+	let (a_key_id, a_key) = services.server_keys.active_verify_key();
+	let a_key_id = a_key_id.clone();
+	let a_key = a_key.clone();
 	let payload = |ids: &[(&str, u8)]| {
 		let mut keys =
 			ServerSigningKeys::new(origin.clone(), MilliSecondsSinceUnixEpoch(4_102_444_800_000));
 		for (id, byte) in ids {
 			keys.verify_keys.insert(
-				format!("ed25519:{id}").try_into().unwrap(),
-				VerifyKey::new(Base64::new(vec![*byte; 32])),
+				if *id == "A" {
+					a_key_id.clone()
+				} else {
+					format!("ed25519:{id}").try_into().unwrap()
+				},
+				if *id == "A" {
+					a_key.clone()
+				} else {
+					VerifyKey::new(Base64::new(vec![*byte; 32]))
+				},
 			);
 		}
-		Raw::new(&keys).unwrap()
+		// add_signing_keys validates the origin signature before retaining a
+		// payload. Sign these fixture payloads as the origin so this export test
+		// exercises storage/export rather than bypassing admission validation.
+		let value = slipstream::codec::to_value(&keys);
+		let mut object: CanonicalJsonObject = slipstream::codec::from_value(&value).unwrap();
+		slipstream::signatures::sign_json(
+			origin.as_str(),
+			services.server_keys.keypair(),
+			&mut object,
+		)
+		.unwrap();
+		Raw::from_value(&object)
 	};
 
 	// A direct fetch binds key A permanently (historical + corroborated); a
@@ -1731,9 +1755,12 @@ async fn test_keys_export_carries_every_kind_and_payload() {
 	}
 
 	assert_eq!(keys.len(), 2, "one record per key");
-	let a = &keys["ed25519:A"];
+	let a = &keys[a_key_id.as_str()];
 	assert_eq!(a["kind"].as_str(), Some("permanent"));
-	assert_eq!(STANDARD.decode(a["key"].as_str().unwrap()).unwrap(), vec![0x11; 32]);
+	assert_eq!(
+		STANDARD.decode(a["key"].as_str().unwrap()).unwrap(),
+		a_key.key.as_bytes().to_vec()
+	);
 	assert_eq!(a["corroborated"].as_bool(), Some(true));
 	let b = &keys["ed25519:B"];
 	assert_eq!(b["kind"].as_str(), Some("provisional"));

@@ -313,26 +313,6 @@ pub async fn server_request_rollover_coalesced(
 	}
 }
 
-#[implement(Service)]
-fn has_unexpired_direct_payload(&self, origin: &ServerName, key_id: &ServerSigningKeyId) -> bool {
-	let now = MilliSecondsSinceUnixEpoch::now().0;
-	self.db
-		.mtxdb_keys
-		.read_signed_payload_records(origin.as_bytes())
-		.is_ok_and(|records| {
-			records.into_iter().any(|record| {
-				record.sighting == conduwuit_mtxdb::server_keys::KeySighting::Direct
-					&& record.valid_until_ts >= now
-					&& record.observations.iter().any(|observation| {
-						observation.key_id == key_id.as_str().as_bytes()
-							&& observation
-								.valid_until_ts
-								.is_some_and(|valid_until| valid_until >= now)
-					})
-			})
-		})
-}
-
 /// MSC4499 "Corroboration tier" retired-key eviction ordering: given the
 /// full retired-key set for a remote server and the subset of those key IDs
 /// we've independently corroborated (previously observed active), returns
@@ -830,6 +810,71 @@ pub fn signed_payloads_for(
 	std::future::ready(self.signed_payloads_for_sync(origin))
 }
 
+/// Read the most recently observed direct signed response without rebuilding
+/// it from the native key index. Equal observation timestamps use the
+/// canonical payload digest as a stable tie-break.
+#[implement(Service)]
+pub fn live_direct_signed_payload_for(
+	&self,
+	origin: &ServerName,
+) -> std::future::Ready<Result<Option<Raw<ServerSigningKeys>>>> {
+	std::future::ready(self.live_direct_signed_payload_for_sync(origin))
+}
+
+#[implement(Service)]
+fn live_direct_signed_payload_for_sync(
+	&self,
+	origin: &ServerName,
+) -> Result<Option<Raw<ServerSigningKeys>>> {
+	let records = self
+		.db
+		.mtxdb_keys
+		.read_signed_payload_records(origin.as_bytes())
+		.map_err(|error| {
+			err!(Database("Failed to read retained signing-key metadata for {origin}: {error}"))
+		})?;
+	let mut best: Option<(u64, [u8; 32], Raw<ServerSigningKeys>)> = None;
+	for record in records {
+		if record.sighting != conduwuit_mtxdb::server_keys::KeySighting::Direct {
+			continue;
+		}
+		let Some(seen_ms) = record.direct_seen_ms else {
+			continue;
+		};
+		let payload = std::str::from_utf8(&record.payload)
+			.map_err(|error| err!(Database("Invalid retained payload for {origin}: {error}")))?;
+		let raw = Raw::<ServerSigningKeys>::from_json_string(payload.to_owned())
+			.map_err(|error| err!(Database("Invalid retained payload for {origin}: {error}")))?;
+		if !raw
+			.deserialize()
+			.is_ok_and(|keys| keys.server_name == origin)
+		{
+			continue;
+		}
+		let Some(digest) = signed_key_payload_digest(&raw) else {
+			continue;
+		};
+		let replace = best.as_ref().is_none_or(|(best_seen, best_digest, _)| {
+			seen_ms > *best_seen || (seen_ms == *best_seen && digest < *best_digest)
+		});
+		if replace {
+			best = Some((seen_ms, digest, raw));
+		}
+	}
+	Ok(best.map(|(_, _, raw)| raw))
+}
+
+fn signed_key_payload_digest(raw: &Raw<ServerSigningKeys>) -> Option<[u8; 32]> {
+	let mut value = raw.json().ok()?;
+	if let slipstream::json::Value::Object(ref mut object) = value {
+		object.remove("signatures");
+		object.remove("unsigned");
+	}
+	let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
+	let canonical = slipstream::codec::to_string(&canonical);
+	Some(conduwuit_mtxdb::server_keys::key_digest(canonical.as_bytes()))
+}
+
 #[implement(Service)]
 fn signed_payloads_for_sync(&self, origin: &ServerName) -> Result<Vec<Raw<ServerSigningKeys>>> {
 	let payloads = self
@@ -860,6 +905,9 @@ fn signed_payloads_for_sync(&self, origin: &ServerName) -> Result<Vec<Raw<Server
 /// invalid UTF-8, or invalid JSON.
 #[implement(Service)]
 fn raw_signing_keys_for_sync(&self, origin: &ServerName) -> Result<Raw<ServerSigningKeys>> {
+	if let Some(raw) = self.live_direct_signed_payload_for_sync(origin)? {
+		return Ok(raw);
+	}
 	let best = self
 		.signed_payloads_for_sync(origin)?
 		.into_iter()

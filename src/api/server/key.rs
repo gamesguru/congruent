@@ -129,7 +129,19 @@ fn select_retained_payload(
 	payloads: Vec<Raw<ServerSigningKeys>>,
 	minimum_valid_until_ts: Option<MilliSecondsSinceUnixEpoch>,
 	requested_key_ids: &[&slipstream::ServerSigningKeyId],
+	preferred: Option<Raw<ServerSigningKeys>>,
 ) -> Option<Raw<ServerSigningKeys>> {
+	if let Some(raw) = preferred {
+		if let Ok(keys) = raw.deserialize()
+			&& minimum_valid_until_ts.is_none_or(|minimum| keys.valid_until_ts >= minimum)
+			&& requested_key_ids.iter().all(|key_id| {
+				keys.verify_keys.contains_key(*key_id)
+					|| keys.old_verify_keys.contains_key(*key_id)
+			}) {
+			return Some(raw);
+		}
+	}
+
 	payloads
 		.into_iter()
 		.filter_map(|raw| {
@@ -237,18 +249,27 @@ async fn get_signing_keys_for(
 	if services.globals.server_is_ours(server_name) {
 		return Raw::new(&get_our_signing_keys(services).await).map_err(Into::into);
 	}
+	let preferred = services
+		.server_keys
+		.live_direct_signed_payload_for(server_name)
+		.await?;
 
 	let mut raw_server_key = match services.server_keys.signed_payloads_for(server_name).await {
 		| Ok(payloads) => {
 			let has_retained = !payloads.is_empty();
-			let selected =
-				select_retained_payload(payloads, minimum_valid_until_ts, requested_key_ids);
+			let selected = select_retained_payload(
+				payloads,
+				minimum_valid_until_ts,
+				requested_key_ids,
+				preferred.clone(),
+			);
 			if selected.is_none() && !has_retained {
 				match services.server_keys.raw_signing_keys_for(server_name).await {
 					| Ok(raw) => select_retained_payload(
 						vec![raw],
 						minimum_valid_until_ts,
 						requested_key_ids,
+						preferred.clone(),
 					),
 					| Err(ref error) if error.is_not_found() => None,
 					| Err(error) => return Err(error),
@@ -305,10 +326,15 @@ async fn get_signing_keys_for(
 					if let Ok(payloads) =
 						services.server_keys.signed_payloads_for(server_name).await
 					{
+						let preferred = services
+							.server_keys
+							.live_direct_signed_payload_for(server_name)
+							.await?;
 						if let Some(raw) = select_retained_payload(
 							payloads,
 							minimum_valid_until_ts,
 							requested_key_ids,
+							preferred,
 						) {
 							raw_server_key = Some(raw);
 						}
@@ -421,7 +447,7 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 mod tests {
 	use std::{sync::Arc, time::SystemTime};
 
-	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 	use bytes::Bytes;
 	use conduwuit_core::{
 		Server,
@@ -431,7 +457,7 @@ mod tests {
 	use http::StatusCode;
 	use hyper::Request;
 	use slipstream::{
-		MilliSecondsSinceUnixEpoch, OwnedServerSigningKeyId, Signatures,
+		MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedServerSigningKeyId, Signatures,
 		api::federation::discovery::{OldVerifyKey, ServerSigningKeys, VerifyKey},
 		json::Value,
 		sswire::{Base64, Raw},
@@ -539,31 +565,58 @@ mod tests {
 		let temp_root = std::env::temp_dir()
 			.join(format!("conduwuit-key-test-{}-{suffix}", std::process::id()));
 		let raw_config = RawConfig::from_toml(&format!(
-			"server_name = \"example.com\"\nallow_federation = true\ndatabase_path = \"{}\"",
+			"server_name = \"notary.example.com\"\nallow_federation = true\ndatabase_path = \
+			 \"{}\"",
 			temp_root.to_string_lossy().replace('\\', "/")
 		))
 		.unwrap();
 		let config = Config::new(&raw_config).unwrap();
 		let server = Arc::new(Server::new(config, None::<&()>, test_log()));
 		let services = conduwuit_service::Services::build(server.clone()).unwrap();
-		let origin = services.globals.server_name().to_owned();
-		let raw = key_payload("ed25519:active", "AAA", None, None);
-		let merged =
-			key_payload("ed25519:active", "AAA", Some("ed25519:historical"), Some("BBB"));
+		let origin: OwnedServerName = "keys.example.org".try_into().unwrap();
+		let (active_key_id, active_key) = services.server_keys.active_verify_key();
+		let valid_until = || {
+			MilliSecondsSinceUnixEpoch(
+				MilliSecondsSinceUnixEpoch::now()
+					.0
+					.checked_add(86_400_000)
+					.expect("test key validity timestamp overflow"),
+			)
+		};
+		let mut raw = ServerSigningKeys::new(origin.clone(), valid_until());
+		raw.verify_keys
+			.insert(active_key_id.clone(), active_key.clone());
+		let mut merged = ServerSigningKeys::new(origin.clone(), valid_until());
+		merged
+			.verify_keys
+			.insert(active_key_id.clone(), active_key.clone());
+		let historical_key_id: OwnedServerSigningKeyId = "ed25519:historical".try_into().unwrap();
+		merged.old_verify_keys.insert(
+			historical_key_id,
+			OldVerifyKey::new(MilliSecondsSinceUnixEpoch::now(), Base64::new(vec![0x22; 32])),
+		);
+		let sign_origin_payload = |keys: &ServerSigningKeys| -> Raw<ServerSigningKeys> {
+			let value = slipstream::codec::to_value(keys);
+			let mut object: slipstream::CanonicalJsonObject =
+				slipstream::codec::from_value(&value).unwrap();
+			slipstream::signatures::sign_json(
+				origin.as_str(),
+				services.server_keys.keypair(),
+				&mut object,
+			)
+			.unwrap();
+			Raw::from_value(&object)
+		};
+		let raw = sign_origin_payload(&raw);
+		let merged = sign_origin_payload(&merged);
 		services
 			.server_keys
-			.add_signing_keys(
-				&Raw::new(&raw).unwrap(),
-				conduwuit_service::server_keys::FetchSource::Direct,
-			)
+			.add_signing_keys(&raw, conduwuit_service::server_keys::FetchSource::Direct)
 			.await
 			.unwrap();
 		services
 			.server_keys
-			.add_signing_keys(
-				&Raw::new(&merged).unwrap(),
-				conduwuit_service::server_keys::FetchSource::Direct,
-			)
+			.add_signing_keys(&merged, conduwuit_service::server_keys::FetchSource::Direct)
 			.await
 			.unwrap();
 		let (state, guard) = conduwuit_service::state::create(services.clone());
@@ -600,7 +653,7 @@ mod tests {
 			.expect("historical key should be present");
 		assert_eq!(
 			old_key.get("key").and_then(|key| key.as_str()),
-			Some(STANDARD.encode(b"BBB").as_str())
+			Some(STANDARD_NO_PAD.encode([0x22; 32]).as_str())
 		);
 		test_server.task.abort();
 		drop(guard);

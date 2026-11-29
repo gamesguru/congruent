@@ -492,13 +492,13 @@
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/unknown_key_id"}
 {"Action":"fail","Test":"TestMSC4499Key/Resolution"}
 {"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a73"}
-{"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a73/BindingPromotion"}
-{"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a73/NotaryMustNotPatchCollidingResponse"}
+{"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a73/BindingPromotion"}
+{"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a73/NotaryMustNotPatchCollidingResponse"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a73/RefreshUpdatesOrdinaryQuerySelection"}
 {"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a74"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a74/AlternateBodyStateEvent"}
 {"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a74/HistoricalQueryReturnsRetainedPayloads"}
-{"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a74/TrialVerificationEventPath"}
+{"Action":"fail","Test":"TestMSC4499Key/Resolution/\u00a74/TrialVerificationEventPath"}
 {"Action":"fail","Test":"TestMSC4499Key/System"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a73"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a73/BackoffClearedOnSuccess"}

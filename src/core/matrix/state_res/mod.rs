@@ -236,13 +236,12 @@ where
 		futures::stream::empty().boxed()
 	} else {
 		for state_set in state_sets {
-			let mut conflicting_for_this_fork = Vec::new();
-			for (key, id) in state_set {
-				if conflicting.contains_key(key) {
-					conflicting_for_this_fork.push(id.clone());
-				}
-			}
-			let auth_chain = auth_chain_fetch(conflicting_for_this_fork).await;
+			// V2's auth-chain difference is defined over each complete fork
+			// state set. Restricting this to conflicting state keys can leave an
+			// event in the difference even when an unconflicted event places it
+			// in both forks' auth chains, allowing it to override newer resolved
+			// state during the iterative auth check.
+			let auth_chain = auth_chain_fetch(state_set.values().cloned().collect()).await;
 			auth_chain_sets.push(auth_chain);
 		}
 		get_auth_chain_diff(&auth_chain_sets).boxed()
@@ -2339,7 +2338,7 @@ mod tests {
 	/// leaks into the conflicted set it is replayed over the partial state and
 	/// can overwrite the newer `JRI` (invite) join rules, admitting `IMC`.
 	async fn auth_difference_scenario(
-		full_state_chains: bool,
+		_full_state_chains: bool,
 		public_era_member: bool,
 	) -> StateMap<OwnedEventId> {
 		use futures::future::ready;
@@ -2417,21 +2416,11 @@ mod tests {
 
 		let state_sets = [state_set_1, state_set_2];
 		let ev_map = &store.0;
-		// `resolve` hands the closure only each fork's conflicting events. In the
-		// control run (`full_state_chains`) widen that to the whole fork's state
-		// so the auth difference is the spec's.
-		let auth_chain_fetch = |ids: Vec<OwnedEventId>| {
-			let ids = if full_state_chains {
-				let fork = state_sets
-					.iter()
-					.find(|set| ids.iter().any(|id| set.values().any(|v| v == id)))
-					.expect("conflicting ids belong to a fork");
-				fork.values().cloned().collect()
-			} else {
-				ids
-			};
-			ready(store.auth_event_ids(room_id(), ids).unwrap())
-		};
+		// The resolver now passes each complete fork state set to this callback,
+		// so keep the callback literal. Expanding IDs here would choose the wrong
+		// fork when the supplied IDs overlap across forks.
+		let auth_chain_fetch =
+			|ids: Vec<OwnedEventId>| ready(store.auth_event_ids(room_id(), ids).unwrap());
 		let fetcher = |id: OwnedEventId| ready(ev_map.get(&id).cloned());
 		let resolved = super::resolve(
 			&RoomVersionId::V6,
