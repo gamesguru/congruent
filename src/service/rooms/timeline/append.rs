@@ -71,6 +71,32 @@ impl Drop for CountCacheGuard<'_> {
 	}
 }
 
+/// Pin the key bodies that verify an event, before it is recorded as accepted.
+#[implement(super::Service)]
+pub async fn pin_signing_keys(
+	&self,
+	room_id: &slipstream::RoomId,
+	event_id: &EventId,
+	json: &CanonicalJsonObject,
+) -> Result {
+	// A create event names its own room version, which may not be stored yet.
+	let is_create = json.get("type").and_then(|v| v.as_str()) == Some("m.room.create");
+	let room_version = if is_create {
+		let pdu: PduEvent =
+			slipstream::codec::from_value(&slipstream::json::Value::Object(json.clone()))
+				.map_err(|error| err!(Database("Invalid room-create event: {error}")))?;
+		pdu.get_content::<slipstream::events::room::create::RoomCreateEventContent>()
+			.map_err(|error| err!(Database("Invalid room-create content: {error}")))?
+			.room_version
+	} else {
+		self.services.state.get_room_version(room_id).await?
+	};
+	self.services
+		.server_keys
+		.pin_accepted_event(event_id, json, &room_version)
+		.await
+}
+
 /// Append the incoming event setting the state snapshot to the state from
 /// the server that sent the event.
 #[implement(super::Service)]
@@ -107,6 +133,11 @@ where
 	// the timeline at this point, so it must remain an outlier until a
 	// successful append happens.
 	if soft_fail {
+		// A soft-failed event passed signature and auth checks and stays usable
+		// for authorization, so it keeps its keys too.
+		self.pin_signing_keys(room_id, pdu.event_id(), &pdu_json)
+			.await?;
+
 		if let Some(root_handle) = state_root_handle
 			.as_ref()
 			.or(prev_state_root_handle.as_ref())
@@ -324,6 +355,11 @@ where
 	if !mtxdb_prewritten {
 		self.db.write_event_to_mtxdb(pdu, &pdu_json).await?;
 	}
+	// Before any timeline row: an event whose keys cannot be pinned is not
+	// accepted. After the body write, which makes a create event's room version
+	// resolvable.
+	self.pin_signing_keys(room_id, pdu.event_id(), &pdu_json)
+		.await?;
 
 	let mut needs_legacy_batch = false;
 	let existing_pdu = if self.non_outlier_pdu_exists(pdu.event_id()).await {

@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use mtxdb::server_keys as native;
 pub use mtxdb::server_keys::{
 	KeyIssue, KeyIssueKind, KeyLimits, KeyMerge, KeySighting, KeyTier, KeyUpdate, ObservedKey,
-	ServerKey, key_digest,
+	PinnedKey, ServerKey, key_digest,
 };
 
 use crate::keys::{derive_id, legacy_server_key_record_id, server_key_record_id};
@@ -174,6 +174,20 @@ impl ServerKeysAdapter {
 			}
 		}
 		Ok(())
+	}
+
+	/// Pin the exact key bodies an event depends on, and sync them to disk, so
+	/// the caller may then record the event as accepted in another store.
+	///
+	/// `NotFound` means a body is neither pinned nor in a retained signed
+	/// payload; nothing was pinned.
+	pub fn pin_event_keys(
+		&self,
+		event_id: &[u8],
+		keys: &[PinnedKey],
+	) -> Result<(), StorageError> {
+		native::pin_event_keys(self.store.database(), event_id, keys)?;
+		self.store.sync(ShardType::ServerInfo)
 	}
 
 	/// One key of `origin` from mtxdb's native per-key layout.

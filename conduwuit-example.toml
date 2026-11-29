@@ -882,6 +882,13 @@
 #
 #msc4499_backoff_secs = 60
 
+# Maximum number of signed key payloads retained per origin. Payloads
+# required by event-key pins are exempt from this limit.
+#
+# This must be at least 1.
+#
+#msc4499_signed_payloads_per_origin = 3000
+
 # Maximum number of keys to request in each trusted server batch query.
 #
 #trusted_server_batch_size = 1024

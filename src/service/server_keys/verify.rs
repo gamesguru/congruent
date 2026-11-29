@@ -17,7 +17,7 @@ use slipstream::{
 /// For room versions V1/V2, the "origin" includes both the sender's server and
 /// the event_id's server (since event_ids were server-assigned). For V3+,
 /// event_ids are content-hash-derived, so only the sender's server matters.
-fn isolate_origin_signatures(
+pub(super) fn isolate_origin_signatures(
 	event: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
 ) -> CanonicalJsonObject {
@@ -251,6 +251,7 @@ pub(crate) async fn verify_event_at_with_metadata(
 		| Err(original_error) => self
 			.verify_with_retained_key_bodies(&event, &retry_room_version, &keys)
 			.await
+			.map(|(verified, _)| verified)
 			.ok_or(original_error),
 	};
 	if let Err(ref e) = result {
@@ -279,13 +280,14 @@ pub(crate) async fn verify_event_at_with_metadata(
 	result.map_err(Into::into)
 }
 
+/// Returns the result together with the key map that verified the event.
 #[implement(super::Service)]
-async fn verify_with_retained_key_bodies(
+pub(super) async fn verify_with_retained_key_bodies(
 	&self,
 	event: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
 	base_keys: &super::PubKeyMap,
-) -> Option<Verified> {
+) -> Option<(Verified, super::PubKeyMap)> {
 	use slipstream::signatures::required_keys;
 
 	let required = required_keys(event, room_version).ok()?;
@@ -342,7 +344,9 @@ async fn verify_with_retained_key_bodies(
 		.runtime()
 		.spawn_blocking(move || {
 			candidates.into_iter().find_map(|keys| {
-				slipstream::signatures::verify_event(&keys, &event, &room_version).ok()
+				slipstream::signatures::verify_event(&keys, &event, &room_version)
+					.ok()
+					.map(|verified| (verified, keys))
 			})
 		})
 		.await

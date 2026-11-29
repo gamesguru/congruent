@@ -688,6 +688,16 @@ where
 		return Err!(Request(InvalidParam("Event has been soft failed")));
 	}
 
+	// Pin before anything derived from this event changes, so an event deferred
+	// for a missing key leaves the caches alone. The append pins again, which
+	// changes nothing.
+	if !soft_fail {
+		self.services
+			.timeline
+			.pin_signing_keys(room_id, incoming_pdu.event_id(), &val)
+			.await?;
+	}
+
 	// The legacy force_state updated the joined-member/servers caches
 	// (`roomserverids`) on state transitions. That cache update must be
 	// preserved here, otherwise remote members that join the room are

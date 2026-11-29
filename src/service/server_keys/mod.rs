@@ -1,6 +1,7 @@
 mod acquire;
 mod get;
 mod keypair;
+mod pin;
 mod request;
 mod sign;
 mod validate;

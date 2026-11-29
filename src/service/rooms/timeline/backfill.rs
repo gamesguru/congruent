@@ -1390,6 +1390,9 @@ pub async fn backfill_pdu(
 		return Ok(());
 	}
 
+	self.pin_signing_keys(&room_id, &event_id, &json_value)
+		.await?;
+
 	let count: i64 = match count {
 		| Some(count) => count.try_into()?,
 		| None => self.services.globals.next_count()?.try_into()?,
@@ -1575,6 +1578,8 @@ pub async fn promote_outlier_batch<'a>(
 		shorteventid: PduCount::Backfilled(validated!(0 - count)),
 	}
 	.into();
+
+	self.pin_signing_keys(room_id, event_id, &value).await?;
 
 	self.associate_current_state(room_id, event_id).await?;
 	self.db
