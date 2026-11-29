@@ -190,6 +190,17 @@ impl ServerKeysAdapter {
 		self.store.sync(ShardType::ServerInfo)
 	}
 
+	/// Delete pending evidence older than `max_age_ms` for every origin, and
+	/// return how many copies were removed. Not synced: a copy that reappears
+	/// after a crash is still ignored by its age.
+	pub fn prune_expired_pending(
+		&self,
+		now_ms: u64,
+		max_age_ms: u64,
+	) -> Result<usize, StorageError> {
+		native::prune_expired_pending(self.store.database(), now_ms, max_age_ms)
+	}
+
 	/// One key of `origin` from mtxdb's native per-key layout.
 	pub fn read_key(
 		&self,
@@ -225,6 +236,23 @@ impl ServerKeysAdapter {
 		native::read_signed_payload_records(
 			self.store.database().pool(ShardType::ServerInfo).as_ref(),
 			origin,
+		)
+	}
+
+	/// Unexpired declined responses kept as pending evidence for `origin`,
+	/// oldest first. A response is written when the retained history refuses
+	/// it, and moved into the history when a pin needs it.
+	pub fn read_pending_payloads(
+		&self,
+		origin: &[u8],
+		now_ms: u64,
+		max_age_ms: u64,
+	) -> Result<Vec<native::PendingPayload>, StorageError> {
+		native::read_pending_payloads(
+			self.store.database().pool(ShardType::ServerInfo).as_ref(),
+			origin,
+			now_ms,
+			max_age_ms,
 		)
 	}
 

@@ -300,16 +300,21 @@ pub(super) async fn verify_with_retained_key_bodies(
 	let mut candidates = vec![base_keys.clone()];
 	for (origin, key_ids) in required {
 		for key_id in key_ids {
-			let bodies =
-				self.retained_event_key_bodies(&origin, &key_id, event_ts, validity_policy);
-			let mut bodies = bodies;
+			// Try the body the key record currently binds first, then the
+			// retained history and any pending evidence.
+			let mut bodies = Vec::new();
 			if let Some(current) = base_keys
 				.get(&origin)
 				.and_then(|server_keys| server_keys.get(&key_id))
 				.cloned()
 			{
-				if !bodies.contains(&current) {
-					bodies.push(current);
+				bodies.push(current);
+			}
+			for body in
+				self.retained_event_key_bodies(&origin, &key_id, event_ts, validity_policy)
+			{
+				if !bodies.contains(&body) {
+					bodies.push(body);
 				}
 			}
 			if bodies.is_empty() {

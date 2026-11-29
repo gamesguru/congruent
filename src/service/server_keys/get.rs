@@ -9,7 +9,7 @@ use slipstream::{
 	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedServerName, RoomVersionId, ServerName,
 	ServerSigningKeyId,
 	api::federation::discovery::{ServerSigningKeys, VerifyKey},
-	sswire::Base64,
+	sswire::{Base64, Raw},
 };
 
 use super::{PubKeyMap, PubKeys, extract_key};
@@ -442,24 +442,7 @@ fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHis
 				| Ok(keys) if keys.server_name == *origin => keys,
 				| _ => continue,
 			};
-			for (key_id, key) in keys.verify_keys {
-				merge_retained_key_body(
-					&mut history.by_key,
-					key_id,
-					key.key,
-					Some(keys.valid_until_ts.0),
-					None,
-				);
-			}
-			for (key_id, key) in keys.old_verify_keys {
-				merge_retained_key_body(
-					&mut history.by_key,
-					key_id,
-					key.key,
-					None,
-					Some(key.expired_ts.0),
-				);
-			}
+			merge_signed_keys(&mut history.by_key, keys);
 		}
 		let history = Arc::new(history);
 		let mut cache = self
@@ -484,13 +467,31 @@ fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHis
 }
 
 pub(super) fn invalidate_key_history(service: &super::Service, origin: &ServerName) {
-	let mut cache = service
-		.key_history
+	invalidate_key_history_cache(&service.key_history, origin);
+}
+
+pub(super) fn invalidate_key_history_cache(
+	key_history: &std::sync::RwLock<KeyHistoryCache>,
+	origin: &ServerName,
+) {
+	let mut cache = key_history
 		.write()
 		.unwrap_or_else(std::sync::PoisonError::into_inner);
 	let generation = cache.generations.entry(origin.to_owned()).or_default();
 	*generation = generation.saturating_add(1);
 	cache.histories.remove(origin);
+}
+
+fn merge_signed_keys(
+	by_key: &mut HashMap<slipstream::OwnedServerSigningKeyId, Vec<RetainedKeyBody>>,
+	keys: ServerSigningKeys,
+) {
+	for (key_id, key) in keys.verify_keys {
+		merge_retained_key_body(by_key, key_id, key.key, Some(keys.valid_until_ts.0), None);
+	}
+	for (key_id, key) in keys.old_verify_keys {
+		merge_retained_key_body(by_key, key_id, key.key, None, Some(key.expired_ts.0));
+	}
 }
 
 fn merge_retained_key_body(
@@ -517,9 +518,117 @@ fn max_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 	}
 }
 
+/// Merge what history and pending responses say about each body of `key_id`,
+/// then keep the bodies that may verify an event at `event_ts`. Filtering only
+/// after the merge stops one response that lists a body as active from undoing
+/// a retirement another source records.
+///
+/// `native` is the digest and retirement time of the stored key record. It is
+/// matched by digest because an evicted record no longer holds the body.
+///
+/// As for stored key records, a retired body is judged by its retirement time
+/// alone; `validity_policy` applies `valid_until_ts` to the others.
+fn eligible_key_bodies(
+	history: &[RetainedKeyBody],
+	pending: Vec<ServerSigningKeys>,
+	key_id: &ServerSigningKeyId,
+	native: Option<([u8; 32], Option<u64>)>,
+	event_ts: MilliSecondsSinceUnixEpoch,
+	validity_policy: ValidUntilPolicy,
+) -> Vec<Base64> {
+	let mut merged = HashMap::new();
+	for observation in history {
+		merge_retained_key_body(
+			&mut merged,
+			key_id.to_owned(),
+			observation.body.clone(),
+			observation.valid_until_ts,
+			observation.expired_ts,
+		);
+	}
+	for keys in pending {
+		merge_signed_keys(&mut merged, keys);
+	}
+
+	merged
+		.remove(key_id)
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|observation| {
+			let native_expired_ts = native
+				.filter(|(digest, _)| {
+					*digest
+						== conduwuit_mtxdb::server_keys::key_digest(observation.body.as_bytes())
+				})
+				.and_then(|(_, expired_ts)| expired_ts);
+			match max_option(observation.expired_ts, native_expired_ts) {
+				| Some(expired_ts) => event_ts.0 <= expired_ts,
+				| None =>
+					validity_policy != ValidUntilPolicy::Enforce
+						|| observation
+							.valid_until_ts
+							.is_none_or(|valid_until_ts| event_ts.0 <= valid_until_ts),
+			}
+		})
+		.map(|observation| observation.body)
+		.collect()
+}
+
+/// How long a declined response stays usable as pending evidence. Lookups and
+/// the expiry sweep must agree on it.
+pub(super) fn pending_max_age_ms() -> u64 {
+	conduwuit_mtxdb::server_keys::KeyLimits::default().pending_max_age_ms
+}
+
+/// The origin's declined responses kept as pending evidence that mention
+/// `key_id`; the others say nothing about it and are not parsed. Read afresh so
+/// a copy that has expired since the history was cached is not used.
+#[implement(super::Service)]
+fn pending_signing_keys(
+	&self,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+) -> Result<Vec<ServerSigningKeys>> {
+	let pending = self
+		.db
+		.mtxdb_keys
+		.read_pending_payloads(
+			origin.as_bytes(),
+			MilliSecondsSinceUnixEpoch::now().0,
+			pending_max_age_ms(),
+		)
+		.map_err(|error| {
+			err!(Database("Failed to read pending signing-key evidence for {origin}: {error}"))
+		})?;
+	Ok(pending
+		.into_iter()
+		.filter(|payload| {
+			payload
+				.record
+				.observations
+				.iter()
+				.any(|observation| observation.key_id == key_id.as_str().as_bytes())
+		})
+		.filter_map(|payload| {
+			let text = String::from_utf8(payload.record.payload).ok()?;
+			let raw = Raw::<ServerSigningKeys>::from_json_string(text).ok()?;
+			raw.deserialize().ok()
+		})
+		.filter(|keys| keys.server_name == *origin)
+		.collect())
+}
+
 /// Candidate bodies retained from distinct signed observations. MSC4499
 /// collisions bind one key ID to multiple observed bodies; event verification
 /// must decide which body is valid by checking the event signature itself.
+///
+/// Declined responses kept as pending evidence are included, so a body that is
+/// only in a pending copy can still verify and then be pinned, which moves the
+/// copy into the history. Pending copies are read fresh, not from the cache.
+///
+/// Returns no candidates if the history or the stored key record cannot be
+/// read, since either may record a retirement. Unreadable pending copies are
+/// left out, like expired ones, so they cannot block the durable sources.
 #[implement(super::Service)]
 pub(super) fn retained_event_key_bodies(
 	&self,
@@ -528,37 +637,38 @@ pub(super) fn retained_event_key_bodies(
 	event_ts: MilliSecondsSinceUnixEpoch,
 	validity_policy: ValidUntilPolicy,
 ) -> Vec<Base64> {
-	let Ok(history) = self.retained_key_history(origin) else {
-		return Vec::new();
+	// Pending before history: a pin that moves a copy between the two reads
+	// then leaves it visible in at least one, once the cache has been cleared.
+	let pending = self
+		.pending_signing_keys(origin, key_id)
+		.unwrap_or_else(|error| {
+			debug_warn!(%origin, "{error}");
+			Vec::new()
+		});
+	let sources = self.retained_key_history(origin).and_then(|history| {
+		let native = self
+			.db
+			.mtxdb_keys
+			.read_key(origin.as_bytes(), key_id.as_str().as_bytes())
+			.map_err(|error| err!(Database("Failed to read signing key of {origin}: {error}")))?;
+		Ok((history, native))
+	});
+	let (history, native) = match sources {
+		| Ok(sources) => sources,
+		| Err(error) => {
+			warn!(%origin, "Refusing retained signing-key bodies: {error}");
+			return Vec::new();
+		},
 	};
-	let Some(observations) = history.by_key.get(key_id) else {
-		return Vec::new();
-	};
-	let mut bodies = Vec::new();
-	for observation in observations {
-		if observation.valid_until_ts.is_some_and(|valid_until_ts| {
-			validity_policy == ValidUntilPolicy::Enforce && valid_until_ts < event_ts.0
-		}) || observation
-			.expired_ts
-			.is_some_and(|expired_ts| event_ts.0 > expired_ts)
-		{
-			continue;
-		}
-		retain_body(&mut bodies, observation.body.clone(), observation.expired_ts);
-	}
-	bodies.into_iter().map(|(body, _)| body).collect()
-}
 
-fn retain_body(bodies: &mut Vec<(Base64, Option<u64>)>, body: Base64, expired_ts: Option<u64>) {
-	if let Some((_, retained_expired_ts)) =
-		bodies.iter_mut().find(|(retained, _)| *retained == body)
-	{
-		if let Some(expired_ts) = expired_ts {
-			*retained_expired_ts = Some(retained_expired_ts.unwrap_or_default().max(expired_ts));
-		}
-	} else {
-		bodies.push((body, expired_ts));
-	}
+	eligible_key_bodies(
+		history.by_key.get(key_id).map_or(&[][..], Vec::as_slice),
+		pending,
+		key_id,
+		native.map(|key| (key.digest, key.retirement_ts())),
+		event_ts,
+		validity_policy,
+	)
 }
 
 #[implement(super::Service)]
@@ -903,9 +1013,105 @@ async fn get_active_verify_key_from_origin(
 
 #[cfg(test)]
 mod tests {
-	use slipstream::RoomVersionId;
+	use slipstream::{
+		MilliSecondsSinceUnixEpoch, OwnedServerSigningKeyId, RoomVersionId, ServerName,
+		api::federation::discovery::{OldVerifyKey, ServerSigningKeys, VerifyKey},
+		sswire::Base64,
+	};
 
-	use super::{ValidUntilPolicy, validity_policy_for_version};
+	use super::{
+		RetainedKeyBody, ValidUntilPolicy, eligible_key_bodies, validity_policy_for_version,
+	};
+
+	fn key_id() -> OwnedServerSigningKeyId { "ed25519:a".try_into().unwrap() }
+
+	fn body() -> Base64 { Base64::new(vec![1_u8; 32]) }
+
+	fn observed(valid_until_ts: Option<u64>, expired_ts: Option<u64>) -> RetainedKeyBody {
+		RetainedKeyBody { body: body(), valid_until_ts, expired_ts }
+	}
+
+	fn response(valid_until_ts: u64) -> ServerSigningKeys {
+		ServerSigningKeys::new(
+			ServerName::parse("o.example").unwrap(),
+			MilliSecondsSinceUnixEpoch(valid_until_ts),
+		)
+	}
+
+	fn active_response(valid_until_ts: u64) -> ServerSigningKeys {
+		let mut keys = response(valid_until_ts);
+		keys.verify_keys.insert(key_id(), VerifyKey::new(body()));
+		keys
+	}
+
+	fn retired_response(expired_ts: u64) -> ServerSigningKeys {
+		let mut keys = response(0);
+		keys.old_verify_keys
+			.insert(key_id(), OldVerifyKey::new(MilliSecondsSinceUnixEpoch(expired_ts), body()));
+		keys
+	}
+
+	fn eligible(
+		history: &[RetainedKeyBody],
+		pending: Vec<ServerSigningKeys>,
+		native: Option<([u8; 32], Option<u64>)>,
+		event_ts: u64,
+	) -> Vec<Base64> {
+		eligible_key_bodies(
+			history,
+			pending,
+			&key_id(),
+			native,
+			MilliSecondsSinceUnixEpoch(event_ts),
+			ValidUntilPolicy::Enforce,
+		)
+	}
+
+	#[test]
+	fn pending_active_listing_cannot_undo_history_retirement() {
+		let history = [observed(None, Some(100))];
+		assert!(eligible(&history, vec![active_response(500)], None, 150).is_empty());
+	}
+
+	#[test]
+	fn retirement_applies_across_pending_responses() {
+		let pending = vec![active_response(500), retired_response(100)];
+		assert!(eligible(&[], pending, None, 150).is_empty());
+	}
+
+	#[test]
+	fn stored_retirement_applies_by_digest() {
+		let digest = conduwuit_mtxdb::server_keys::key_digest(body().as_bytes());
+		let pending = vec![active_response(500)];
+		assert!(eligible(&[], pending, Some((digest, Some(100))), 150).is_empty());
+
+		let other = Some(([0_u8; 32], Some(100)));
+		assert_eq!(eligible(&[], vec![active_response(500)], other, 150), [body()]);
+	}
+
+	#[test]
+	fn retiring_one_body_leaves_another_under_the_same_key_id() {
+		let other = Base64::new(vec![2_u8; 32]);
+		let mut active = response(500);
+		active
+			.verify_keys
+			.insert(key_id(), VerifyKey::new(other.clone()));
+		let history = [observed(None, Some(100))];
+		assert_eq!(eligible(&history, vec![active], None, 150), [other]);
+	}
+
+	#[test]
+	fn a_pending_only_body_is_limited_to_its_validity_window() {
+		assert_eq!(eligible(&[], vec![active_response(500)], None, 500), [body()]);
+		assert!(eligible(&[], vec![active_response(500)], None, 501).is_empty());
+	}
+
+	#[test]
+	fn a_retired_body_is_judged_by_its_retirement_time_alone() {
+		let history = [observed(Some(50), None)];
+		assert_eq!(eligible(&history, vec![retired_response(100)], None, 100), [body()]);
+		assert!(eligible(&history, vec![retired_response(100)], None, 101).is_empty());
+	}
 
 	#[test]
 	fn valid_until_policy_matches_room_version_rules() {

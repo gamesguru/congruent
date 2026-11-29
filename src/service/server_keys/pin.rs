@@ -1,14 +1,23 @@
 //! MSC4499 event-backed key retention: pin the key bodies that verified an
 //! event before the event is recorded as accepted.
 
+use std::sync::RwLock;
+
 use conduwuit::{Result, err, implement};
-use conduwuit_mtxdb::server_keys::PinnedKey;
+use conduwuit_mtxdb::{
+	StorageError,
+	server_keys::{PinnedKey, ServerKeysAdapter},
+};
 use slipstream::{
-	CanonicalJsonObject, EventId, RoomVersionId,
+	CanonicalJsonObject, EventId, OwnedServerName, RoomVersionId,
 	signatures::{required_keys, verify_event},
 };
 
-use super::{PubKeyMap, verify::isolate_origin_signatures};
+use super::{
+	PubKeyMap,
+	get::{KeyHistoryCache, invalidate_key_history_cache},
+	verify::isolate_origin_signatures,
+};
 
 /// Drop every key that `keys` still verifies the event without. Each key left
 /// is one the verification cannot do without.
@@ -140,10 +149,182 @@ pub async fn pin_accepted_event(
 
 	let adapter = self.db.mtxdb_keys.clone();
 	let id = event_id.to_owned();
+	let key_history = self.key_history.clone();
+	let origins: Vec<_> = required
+		.keys()
+		.filter(|origin| !self.services.globals.server_is_ours(origin))
+		.cloned()
+		.collect();
 	self.services
 		.server
 		.runtime()
-		.spawn_blocking(move || adapter.pin_event_keys(id.as_bytes(), &pins))
+		.spawn_blocking(move || {
+			pin_and_invalidate(&adapter, &key_history, id.as_bytes(), &pins, &origins)
+		})
 		.await?
 		.map_err(|error| err!(Database("Deferring {event_id}: cannot pin its keys: {error}")))
+}
+
+/// Pin `pins`, which may move pending copies into the history, then drop the
+/// cached history of `origins`.
+///
+/// The cache is cleared whatever the pin returns. A failed commit costs one
+/// extra history read; a failed sync after the commit may already have moved a
+/// copy, and a retry could not verify the event from the stale cache.
+fn pin_and_invalidate(
+	adapter: &ServerKeysAdapter,
+	key_history: &RwLock<KeyHistoryCache>,
+	event_id: &[u8],
+	pins: &[PinnedKey],
+	origins: &[OwnedServerName],
+) -> Result<(), StorageError> {
+	let result = adapter.pin_event_keys(event_id, pins);
+	for origin in origins {
+		invalidate_key_history_cache(key_history, origin);
+	}
+	result
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		path::PathBuf,
+		sync::{
+			Arc,
+			atomic::{AtomicU64, Ordering},
+		},
+	};
+
+	use conduwuit::{
+		Server,
+		config::{Config, RawConfig},
+		log::{Log, LogLevelReloadHandles, capture},
+	};
+	use conduwuit_mtxdb::server_keys::{
+		KeyIssueKind, KeyLimits, KeySighting, KeyUpdate, ObservedKey, PinnedKey,
+	};
+	use slipstream::{
+		MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedServerSigningKeyId, RoomVersionId,
+		api::federation::discovery::{ServerSigningKeys, VerifyKey},
+		sswire::{Base64, Raw},
+	};
+
+	use super::{super::get::validity_policy_for_version, pin_and_invalidate};
+	use crate::Services;
+
+	static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+	struct TestDb(PathBuf);
+
+	impl Drop for TestDb {
+		fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+	}
+
+	// A body held only by a pending copy must still be found after the first pin
+	// moves the copy into the history, with no key update or restart between.
+	#[conduwuit_macros::async_test]
+	async fn a_second_event_finds_a_body_the_first_pin_moved_from_pending() {
+		let _serial = crate::DB_TEST_MUTEX.lock().await;
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+		let db_path = std::env::temp_dir()
+			.join(format!("conduwuit_pending_pin_test_{}_{count}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&db_path);
+		let _guard = TestDb(db_path.clone());
+		let config_raw = RawConfig::from_toml(&format!(
+			r#"
+				server_name = "test.conduwuit.local"
+				database_path = "{}"
+				"#,
+			db_path.to_string_lossy().replace('\\', "/")
+		))
+		.expect("failed to parse test config");
+		let config = Config::new(&config_raw).expect("failed to validate test config");
+		let runtime_handle = ();
+		let server = Arc::new(Server::new(config, Some(&runtime_handle), Log {
+			reload: LogLevelReloadHandles,
+			capture: Arc::new(capture::State),
+		}));
+		let services = Services::build(server).expect("failed to build test services");
+		let service = &services.server_keys;
+
+		let origin: OwnedServerName = "origin.example".try_into().unwrap();
+		let now = MilliSecondsSinceUnixEpoch::now().0;
+		let valid_until_ts = now.saturating_add(3_600_000);
+		// Store a response listing one key, with room for one retained payload.
+		let publish = |key_id: &OwnedServerSigningKeyId, body: &Base64| {
+			let mut keys = ServerSigningKeys::new(
+				origin.clone(),
+				MilliSecondsSinceUnixEpoch(valid_until_ts),
+			);
+			keys.verify_keys
+				.insert(key_id.clone(), VerifyKey::new(body.clone()));
+			let raw = Raw::new(&keys).unwrap();
+			let observed = [ObservedKey {
+				key_id: key_id.as_str().as_bytes().to_vec(),
+				key: body.as_bytes().to_vec(),
+				valid_until_ts,
+				expired_ts: None,
+			}];
+			service
+				.db
+				.mtxdb_keys
+				.update(&KeyUpdate {
+					origin: origin.as_bytes(),
+					sighting: KeySighting::Notary,
+					source: b"notary",
+					observed: &observed,
+					now_ms: now,
+					notary: Some(raw.get().as_bytes()),
+					promotion_window_ms: 1_000,
+					snapshot: false,
+					limits: KeyLimits {
+						signed_payloads: 1,
+						..KeyLimits::default()
+					},
+				})
+				.unwrap()
+		};
+		publish(&"ed25519:a".try_into().unwrap(), &Base64::new(vec![1_u8; 32]));
+		let key_id: OwnedServerSigningKeyId = "ed25519:b".try_into().unwrap();
+		let body = Base64::new(vec![2_u8; 32]);
+		assert!(
+			publish(&key_id, &body)
+				.issues
+				.iter()
+				.any(|issue| issue.kind == KeyIssueKind::PayloadDeclined),
+			"the second payload must only be pending"
+		);
+
+		let lookup = || {
+			service.retained_event_key_bodies(
+				&origin,
+				&key_id,
+				MilliSecondsSinceUnixEpoch(now),
+				validity_policy_for_version(&RoomVersionId::V12),
+			)
+		};
+		let pins = [PinnedKey {
+			origin: origin.as_bytes().to_vec(),
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			body: body.as_bytes().to_vec(),
+		}];
+		let pin = |event_id: &[u8]| {
+			pin_and_invalidate(
+				&service.db.mtxdb_keys,
+				&service.key_history,
+				event_id,
+				&pins,
+				std::slice::from_ref(&origin),
+			)
+		};
+
+		let expected = std::slice::from_ref(&body);
+		// Found in the pending copy; this also caches a history without it.
+		assert_eq!(lookup().as_slice(), expected);
+		pin(b"$one").unwrap();
+		// The copy has moved, so a stale cache would find nothing here.
+		assert_eq!(lookup().as_slice(), expected);
+		pin(b"$two").unwrap();
+	}
 }

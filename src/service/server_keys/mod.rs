@@ -14,11 +14,13 @@ use std::{
 };
 
 use async_lock::RwLock;
+use async_trait::async_trait;
 use conduwuit::{
-	Result, Server, debug_error, err, implement, trace,
+	Result, Server, debug, debug_error, err, implement, trace,
 	utils::{IterStream, MutexMap, timepoint_from_now},
+	warn,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt, pin_mut};
 pub(crate) use get::EventKeyMetadataCache;
 use slipstream::{
 	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedServerSigningKeyId,
@@ -27,6 +29,7 @@ use slipstream::{
 	signatures::{Ed25519KeyPair, PublicKeyMap, PublicKeySet},
 	sswire::Raw,
 };
+use tokio::sync::Notify;
 
 use crate::{Dep, globals, sending};
 
@@ -52,7 +55,12 @@ pub(super) const MSC4499_RETIRED_KEY_CEILING: usize = 3000;
 /// the key cache's normal refresh horizon.
 const MSC4499_PROMOTION_WINDOW_MS: u64 = 604_800_000;
 
+/// How often expired pending evidence is deleted. Lookups already ignore it, so
+/// this only reclaims its space and its share of the pending limits.
+const PENDING_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
+
 pub struct Service {
+	interrupt: Notify,
 	keypair: Box<Ed25519KeyPair>,
 	verify_keys: VerifyKeys,
 	minimum_valid: Duration,
@@ -65,7 +73,7 @@ pub struct Service {
 	fetching: MutexMap<OwnedServerName, ()>,
 	/// Parsed key-body and retirement evidence from retained signed payloads.
 	/// Invalidated whenever a new payload is committed for that origin.
-	key_history: StdRwLock<get::KeyHistoryCache>,
+	key_history: Arc<StdRwLock<get::KeyHistoryCache>>,
 	services: Services,
 	db: Data,
 }
@@ -135,6 +143,7 @@ fn merged_signing_keys_from_adapter(
 	signing_keys_from_native(origin, &native)
 }
 
+#[async_trait]
 impl crate::Service for Service {
 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
 		let minimum_valid = Duration::from_hours(1);
@@ -143,12 +152,13 @@ impl crate::Service for Service {
 		debug_assert!(verify_keys.len() == 1, "only one active verify_key supported");
 
 		Ok(Arc::new(Self {
+			interrupt: Notify::new(),
 			keypair,
 			verify_keys,
 			minimum_valid,
 			fetch_backoff: RwLock::new(BTreeMap::new()),
 			fetching: MutexMap::new(),
-			key_history: StdRwLock::new(get::KeyHistoryCache::default()),
+			key_history: Arc::new(StdRwLock::new(get::KeyHistoryCache::default())),
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
 				sending: args.depend::<sending::Service>("sending"),
@@ -161,6 +171,47 @@ impl crate::Service for Service {
 			},
 		}))
 	}
+
+	async fn worker(self: Arc<Self>) -> Result<()> {
+		// Spread first sweeps out, then keep a steady interval.
+		let mut delay = PENDING_SWEEP_INTERVAL.mul_f64(rand::random_range(0.05..=0.5));
+		loop {
+			let interrupt = self.interrupt.notified();
+			let tick = async move {
+				smol::Timer::after(delay).await;
+			};
+			pin_mut!(interrupt, tick);
+			futures::select_biased! {
+				() = interrupt.fuse() => break,
+				() = tick.fuse() => (),
+			}
+			delay = PENDING_SWEEP_INTERVAL;
+
+			let adapter = self.db.mtxdb_keys.clone();
+			let swept = self
+				.services
+				.server
+				.runtime()
+				.spawn_blocking(move || {
+					adapter.prune_expired_pending(
+						MilliSecondsSinceUnixEpoch::now().0,
+						get::pending_max_age_ms(),
+					)
+				})
+				.await;
+			match swept {
+				| Ok(Ok(0)) => (),
+				| Ok(Ok(removed)) => debug!("Removed {removed} expired pending key payloads"),
+				| Ok(Err(error)) => warn!("Failed to sweep pending key payloads: {error}"),
+				| Err(error) => warn!("Pending key payload sweep did not finish: {error}"),
+			}
+		}
+
+		Ok(())
+	}
+
+	// `notify_one` keeps a permit, so a stop requested during a sweep is not lost.
+	fn interrupt(&self) { self.interrupt.notify_one(); }
 
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
@@ -489,8 +540,12 @@ fn add_signing_keys_sync(
 				"MSC4499: refused new key {key_id} for {origin}: digest cap reached"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::PayloadDeclined => conduwuit::warn!(
-				"MSC4499: signed payload history for {origin} is full; the new key payload was \
-				 not retained"
+				"MSC4499: signed payload history for {origin} is full; a temporary copy of the \
+				 key payload was saved"
+			),
+			| conduwuit_mtxdb::server_keys::KeyIssueKind::PayloadNotStored => conduwuit::warn!(
+				"MSC4499: signed payload history for {origin} is full and pending storage \
+				 limits prevented saving a temporary copy of the key payload"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::Evicted => {
 				conduwuit::debug!("MSC4499: evicted old_verify_key {key_id} for {origin}");
