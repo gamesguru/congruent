@@ -1,4 +1,5 @@
 use std::{
+	collections::HashSet,
 	mem::take,
 	time::{Duration, SystemTime},
 };
@@ -113,7 +114,6 @@ async fn sign_signing_keys(
 
 fn select_server_key_response(
 	raw_server_key: Option<Raw<ServerSigningKeys>>,
-	merged_server_key: Option<ServerSigningKeys>,
 ) -> Result<Raw<ServerSigningKeys>> {
 	// A retained origin payload is already signed over its exact key maps and
 	// validity window. The notary adds its own signature after selection; never
@@ -122,11 +122,7 @@ fn select_server_key_response(
 	if let Some(raw) = raw_server_key {
 		return Ok(raw);
 	}
-	if let Some(keys) = merged_server_key {
-		Raw::new(&keys).map_err(Into::into)
-	} else {
-		Err(err!(Request(NotFound("Signing keys not found for server"))))
-	}
+	Err(err!(Request(NotFound("Signing keys not found for server"))))
 }
 
 fn select_retained_payload(
@@ -147,14 +143,24 @@ fn select_retained_payload(
 			}) {
 				return None;
 			}
-			let value = raw.json().ok()?;
-			let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
-			let canonical = codec::to_string(&canonical);
-			let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+			let digest = signed_payload_digest(&raw)?;
 			Some((keys.valid_until_ts, digest, raw))
 		})
-		.max_by_key(|(valid_until_ts, digest, _)| (*valid_until_ts, *digest))
+		.max_by(|(valid_a, digest_a, _), (valid_b, digest_b, _)| {
+			valid_a.cmp(valid_b).then_with(|| digest_b.cmp(digest_a))
+		})
 		.map(|(_, _, raw)| raw)
+}
+
+fn signed_payload_digest(raw: &Raw<ServerSigningKeys>) -> Option<[u8; 32]> {
+	let mut value = raw.json().ok()?;
+	if let slipstream::json::Value::Object(ref mut object) = value {
+		object.remove("signatures");
+		object.remove("unsigned");
+	}
+	let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
+	let canonical = codec::to_string(&canonical);
+	Some(Sha256::digest(canonical.as_bytes()).into())
 }
 
 async fn get_signing_keys_for(
@@ -174,7 +180,11 @@ async fn get_signing_keys_for(
 				select_retained_payload(payloads, minimum_valid_until_ts, requested_key_ids);
 			if selected.is_none() && !has_retained {
 				match services.server_keys.raw_signing_keys_for(server_name).await {
-					| Ok(raw) => Some(raw),
+					| Ok(raw) => select_retained_payload(
+						vec![raw],
+						minimum_valid_until_ts,
+						requested_key_ids,
+					),
 					| Err(ref error) if error.is_not_found() => None,
 					| Err(error) => return Err(error),
 				}
@@ -261,7 +271,7 @@ async fn get_signing_keys_for(
 		}
 	}
 
-	select_server_key_response(raw_server_key, merged_server_key)
+	select_server_key_response(raw_server_key)
 }
 
 /// # `GET /_matrix/key/v2/query/{serverName}`
@@ -294,22 +304,77 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 	let mut response_keys = Vec::new();
 
 	for (server_name, key_ids) in &body.server_keys {
-		let min_valid = key_ids
-			.values()
-			.filter_map(|c| c.minimum_valid_until_ts)
-			.max();
-
-		let requested: Vec<&slipstream::ServerSigningKeyId> =
-			key_ids.keys().map(AsRef::as_ref).collect();
-
-		if let Ok(server_key) =
-			get_signing_keys_for(&services, server_name, min_valid, &requested).await
-		{
-			match sign_signing_keys(&services, &server_key).await {
-				| Ok(signed_key) => response_keys.push(signed_key),
-				| Err(e) => {
-					conduwuit::warn!("Failed to sign server keys for {server_name}: {e}");
-				},
+		let requests: Vec<(
+			Option<&slipstream::ServerSigningKeyId>,
+			Option<MilliSecondsSinceUnixEpoch>,
+			bool,
+		)> = if key_ids.is_empty() {
+			vec![(None, None, false)]
+		} else {
+			key_ids
+				.iter()
+				.map(|(key_id, criteria)| {
+					let include_historical = body
+						.json_body
+						.as_ref()
+						.and_then(|json| json.get("server_keys"))
+						.and_then(|servers| servers.get(server_name.as_str()))
+						.and_then(|server| server.get(key_id.as_str()))
+						.and_then(|criteria| criteria.get("include_historical"))
+						.and_then(slipstream::json::Value::as_bool)
+						.unwrap_or(false);
+					(
+						Some(key_id.as_ref()),
+						criteria.minimum_valid_until_ts,
+						include_historical,
+					)
+				})
+				.collect()
+		};
+		let mut seen = HashSet::new();
+		for (key_id, minimum_valid_until_ts, include_historical) in requests {
+			let requested_key_ids = key_id.into_iter().collect::<Vec<_>>();
+			let mut payloads = Vec::new();
+			if let Ok(server_key) = get_signing_keys_for(
+				&services,
+				server_name,
+				minimum_valid_until_ts,
+				&requested_key_ids,
+			)
+			.await
+			{
+				payloads.push(server_key);
+			}
+			if include_historical {
+				if let Ok(retained) = services.server_keys.signed_payloads_for(server_name).await {
+					for payload in retained {
+						let keys: ServerSigningKeys = match payload.deserialize() {
+							| Ok(keys) => keys,
+							| Err(_) => continue,
+						};
+						if keys.server_name != *server_name
+							|| !requested_key_ids.iter().all(|key_id| {
+								keys.verify_keys.contains_key(*key_id)
+									|| keys.old_verify_keys.contains_key(*key_id)
+							})
+						{
+							continue;
+						}
+						payloads.push(payload);
+					}
+				}
+			}
+			for payload in payloads {
+				let Some(digest) = signed_payload_digest(&payload) else {
+					continue;
+				};
+				if !seen.insert(digest) {
+					continue;
+				}
+				match sign_signing_keys(&services, &payload).await {
+					| Ok(signed_key) => response_keys.push(signed_key),
+					| Err(e) => conduwuit::warn!("Failed to sign server keys for {server_name}: {e}"),
+				}
 			}
 		}
 	}
@@ -386,56 +451,48 @@ mod tests {
 	#[test]
 	fn unchanged_merge_preserves_raw_notary_payload() {
 		let raw = Raw::new(&key_payload("ed25519:active", "AAA", None, None)).unwrap();
-		let merged = key_payload("ed25519:active", "AAA", None, None);
-
-		let selected = select_server_key_response(Some(raw.clone()), Some(merged)).unwrap();
+		let selected = select_server_key_response(Some(raw.clone())).unwrap();
 
 		assert_eq!(selected.get(), raw.get());
 	}
 
 	#[test]
-	fn changed_validity_does_not_reuse_raw_notary_payload() {
+	fn response_preserves_origin_signed_validity() {
 		let mut raw_payload = key_payload("ed25519:active", "AAA", None, None);
 		raw_payload.valid_until_ts = MilliSecondsSinceUnixEpoch(1_600_000_000_000);
-		let mut merged = key_payload("ed25519:active", "AAA", None, None);
-		merged.valid_until_ts = MilliSecondsSinceUnixEpoch(1_700_000_000_000);
-
 		let raw = Raw::new(&raw_payload).unwrap();
-		let expected_raw = Raw::new(&merged).unwrap();
-		let selected_raw = select_server_key_response(Some(raw), Some(merged)).unwrap();
+		let expected_raw = raw.clone();
+		let selected_raw = select_server_key_response(Some(raw)).unwrap();
 		let selected: ServerSigningKeys = selected_raw.deserialize().unwrap();
 
-		assert_eq!(selected.valid_until_ts, MilliSecondsSinceUnixEpoch(1_700_000_000_000));
+		assert_eq!(selected.valid_until_ts, MilliSecondsSinceUnixEpoch(1_600_000_000_000));
 		assert_eq!(selected_raw.get(), expected_raw.get());
 	}
 
 	#[test]
-	fn cache_hit_prefers_merged_historical_keys() {
+	fn cache_hit_preserves_origin_signed_keys() {
 		let raw = Raw::new(&key_payload("ed25519:active", "AAA", None, None)).unwrap();
-		let merged = key_payload("ed25519:active", "AAA", Some("ed25519:old"), Some("BBB"));
 
-		let selected = select_server_key_response(Some(raw), Some(merged)).unwrap();
+		let selected = select_server_key_response(Some(raw)).unwrap();
 		let selected: ServerSigningKeys = selected.deserialize().unwrap();
 		let active_key_id: OwnedServerSigningKeyId = "ed25519:active".try_into().unwrap();
 		let old_key_id: OwnedServerSigningKeyId = "ed25519:old".try_into().unwrap();
 
 		assert!(selected.verify_keys.contains_key(&active_key_id));
-		assert!(selected.old_verify_keys.contains_key(&old_key_id));
+		assert!(!selected.old_verify_keys.contains_key(&old_key_id));
 	}
 
 	#[test]
-	fn post_fetch_uses_merged_historical_keys() {
+	fn post_fetch_preserves_origin_signed_payload() {
 		let fetched = Raw::new(&key_payload("ed25519:active", "AAA", None, None)).unwrap();
-		let merged =
-			key_payload("ed25519:active", "AAA", Some("ed25519:historical"), Some("BBB"));
 
-		let selected = select_server_key_response(Some(fetched), Some(merged)).unwrap();
+		let selected = select_server_key_response(Some(fetched)).unwrap();
 		let selected: ServerSigningKeys = selected.deserialize().unwrap();
 		let active_key_id: OwnedServerSigningKeyId = "ed25519:active".try_into().unwrap();
 		let historical_key_id: OwnedServerSigningKeyId = "ed25519:historical".try_into().unwrap();
 
 		assert!(selected.verify_keys.contains_key(&active_key_id));
-		assert!(selected.old_verify_keys.contains_key(&historical_key_id));
+		assert!(!selected.old_verify_keys.contains_key(&historical_key_id));
 	}
 
 	#[conduwuit_macros::async_test]

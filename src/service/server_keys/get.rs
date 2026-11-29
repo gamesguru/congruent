@@ -103,7 +103,7 @@ pub async fn get_event_keys(
 	trace!(?required, "Keys required to verify event");
 
 	// Extract origin_server_ts to enforce expired key rejection per MSC4499.
-	// Events signed by a key whose expired_ts <= origin_server_ts must be rejected.
+	// A key remains valid through its inclusive expired_ts boundary.
 	// origin_server_ts is required on all Matrix events; reject if absent/malformed
 	// to prevent bypassing the expiry check via crafted events.
 	let origin_server_ts = object
@@ -157,7 +157,7 @@ pub(crate) async fn get_event_keys_with_metadata(
 		let cached = metadata.get(origin).and_then(|server_keys| {
 			pubkeys_from_metadata(server_keys, key_ids, event_ts, validity_policy)
 		});
-		let pubkeys = match cached {
+		let mut pubkeys = match cached {
 			| Some(pubkeys) => pubkeys,
 			| None =>
 				self.get_pubkeys_for_event(
@@ -168,6 +168,14 @@ pub(crate) async fn get_event_keys_with_metadata(
 				)
 				.await,
 		};
+		for key_id in key_ids {
+			if pubkeys.contains_key(key_id)
+				&& self
+					.is_key_expired_for_event(origin, key_id, event_ts)
+			{
+				pubkeys.remove(key_id);
+			}
+		}
 		keys.insert(origin.to_owned(), pubkeys);
 	}
 
@@ -187,7 +195,7 @@ fn pubkeys_from_metadata(
 			.find(|key| !key.is_evicted() && key.key_id == key_id.as_str().as_bytes())?;
 
 		if let Some(expired_ts) = key.retirement_ts() {
-			if expired_ts <= event_ts.0 {
+			if expired_ts < event_ts.0 {
 				return None;
 			}
 			keys.insert(key_id.clone(), Base64::new(key.key.clone()));
@@ -239,8 +247,8 @@ where
 }
 
 /// Like `get_pubkeys_for`, but filters keys based on the event timestamp.
-/// Per MSC4499, keys in `old_verify_keys` whose `expired_ts` is at or before
-/// `origin_server_ts` are excluded. `valid_until_ts` is enforced according to
+/// Per MSC4499, keys in `old_verify_keys` are excluded only when
+/// `origin_server_ts` is greater than `expired_ts`. `valid_until_ts` is enforced according to
 /// `validity_policy`: when enforced, the event timestamp must be covered by
 /// the key's validity window.
 #[implement(super::Service)]
@@ -260,7 +268,6 @@ where
 		if let Ok(verify_key) = self.get_verify_key(origin, key_id).await {
 			if self
 				.is_key_expired_for_event(origin, key_id, origin_server_ts)
-				.await
 			{
 				debug_warn!(
 					%origin, %key_id,
@@ -357,20 +364,53 @@ async fn is_key_valid_for_event(
 /// the given event timestamp, meaning it should not be used to verify that
 /// event.
 #[implement(super::Service)]
-async fn is_key_expired_for_event(
+fn is_key_expired_for_event(
 	&self,
 	origin: &ServerName,
 	key_id: &ServerSigningKeyId,
 	event_ts: MilliSecondsSinceUnixEpoch,
 ) -> bool {
-	// Check the origin key record (including merged historical old_verify_keys).
-	if let Ok(server_keys) = self.merged_signing_keys_for(origin).await {
-		if let Some(old_key) = server_keys.old_verify_keys.get(key_id) {
-			return old_key.expired_ts <= event_ts;
+	let native = match self
+		.db
+		.mtxdb_keys
+		.read_key(origin.as_bytes(), key_id.as_str().as_bytes())
+	{
+		| Ok(Some(key)) => key,
+		| Ok(None) => return false,
+		| Err(error) => {
+			warn!(%origin, "Failed to read cached signing-key retirement; refusing key: {error}");
+			return true;
+		},
+	};
+
+	let mut greatest_expired_ts = native.retirement_ts();
+	let payloads = match self.signed_payloads_for_sync(origin) {
+		| Ok(payloads) => payloads,
+		| Err(error) => {
+			warn!(%origin, "Failed to read signing-key history; refusing key: {error}");
+			return true;
+		},
+	};
+	for raw in payloads {
+		let keys: ServerSigningKeys = match raw.deserialize() {
+			| Ok(keys) => keys,
+			| Err(_) => continue,
+		};
+		if keys.server_name != *origin {
+			continue;
+		}
+		if let Some(old_key) = keys.old_verify_keys.get(key_id) {
+			if old_key.key.as_bytes() == native.key.as_slice() {
+				greatest_expired_ts = Some(
+					greatest_expired_ts
+							.unwrap_or_default()
+							.max(old_key.expired_ts.0),
+				);
+			}
 		}
 	}
 
-	false
+	greatest_expired_ts.is_some_and(|expired_ts| event_ts.0 > expired_ts)
 }
 
 /// Candidate bodies retained from distinct signed observations. MSC4499
@@ -387,7 +427,7 @@ pub(super) fn retained_event_key_bodies(
 	let Ok(payloads) = self.signed_payloads_for_sync(origin) else {
 		return Vec::new();
 	};
-	let mut bodies = Vec::new();
+	let mut bodies: Vec<(Base64, Option<u64>)> = Vec::new();
 	for raw in payloads {
 		let keys: ServerSigningKeys = match raw.deserialize() {
 			| Ok(keys) => keys,
@@ -396,23 +436,36 @@ pub(super) fn retained_event_key_bodies(
 		if keys.server_name != origin {
 			continue;
 		}
-		let body = if let Some(key) = keys.verify_keys.get(key_id) {
+		if let Some(key) = keys.verify_keys.get(key_id) {
 			if validity_policy == ValidUntilPolicy::Enforce && keys.valid_until_ts < event_ts {
 				continue;
 			}
-			Some(key.key.clone())
-		} else {
-			keys.old_verify_keys
-				.get(key_id)
-				.and_then(|key| (key.expired_ts > event_ts).then(|| key.key.clone()))
-		};
-		if let Some(body) = body {
-			if !bodies.contains(&body) {
-				bodies.push(body);
-			}
+			retain_body(&mut bodies, key.key.clone(), None);
+		}
+		if let Some(key) = keys.old_verify_keys.get(key_id) {
+			retain_body(&mut bodies, key.key.clone(), Some(key.expired_ts.0));
 		}
 	}
 	bodies
+		.into_iter()
+		.filter_map(|(body, expired_ts)| {
+			expired_ts
+				.is_none_or(|expired_ts| event_ts.0 <= expired_ts)
+				.then_some(body)
+		})
+		.collect()
+}
+
+fn retain_body(bodies: &mut Vec<(Base64, Option<u64>)>, body: Base64, expired_ts: Option<u64>) {
+	if let Some((_, retained_expired_ts)) =
+		bodies.iter_mut().find(|(retained, _)| *retained == body)
+	{
+		if let Some(expired_ts) = expired_ts {
+			*retained_expired_ts = Some(retained_expired_ts.unwrap_or_default().max(expired_ts));
+		}
+	} else {
+		bodies.push((body, expired_ts));
+	}
 }
 
 #[implement(super::Service)]

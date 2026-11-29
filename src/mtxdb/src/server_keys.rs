@@ -19,24 +19,10 @@ use crate::keys::{derive_id, legacy_server_key_record_id, server_key_record_id};
 
 const ORIGIN_INDEX_DOMAIN: &[u8] = b"server-key-origins-v1";
 const ORIGIN_INDEX_NODE_DOMAIN: &[u8] = b"server-key-origin-index-v1";
-const SIGNED_PAYLOAD_COLLECTION_DOMAIN: &[u8] = b"server-key-signed-payloads-v1";
-const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
-const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
 
 fn origin_index_collection() -> [u8; 16] { derive_id(ORIGIN_INDEX_DOMAIN, b"index") }
 
 fn origin_index_node(origin: &[u8]) -> [u8; 16] { derive_id(ORIGIN_INDEX_NODE_DOMAIN, origin) }
-
-fn signed_payload_collection(origin: &[u8]) -> [u8; 16] {
-	derive_id(SIGNED_PAYLOAD_COLLECTION_DOMAIN, origin)
-}
-
-fn signed_payload_node(origin: &[u8], payload: &[u8]) -> [u8; 16] {
-	let mut identity = Vec::with_capacity(origin.len().saturating_add(32));
-	identity.extend_from_slice(origin);
-	identity.extend_from_slice(&key_digest(payload));
-	derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &identity)
-}
 
 /// Logical class of a server's signing-key payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,84 +195,12 @@ impl ServerKeysAdapter {
 		native::read_notary_payload(self.store.database().pool(ShardType::ServerInfo), origin)
 	}
 
-	/// Retain one verbatim, origin-signed key response. Responses are keyed by
-	/// origin and content digest so colliding key IDs never overwrite payloads.
-	pub fn retain_signed_payload(
-		&self,
-		origin: &[u8],
-		payload: &[u8],
-		now_ms: u64,
-	) -> Result<(), StorageError> {
-		if payload.is_empty() {
-			return Err(StorageError::Corrupt("empty signed-key payload".to_owned()));
-		}
-		let collection = signed_payload_collection(origin);
-		let node = signed_payload_node(origin, payload);
-		let records = self.store.scan(ShardType::ServerInfo, &collection)?;
-		let mut retained = Vec::with_capacity(records.len().saturating_add(1));
-		for (existing_node, bytes) in records {
-			let (stored_origin, stored_payload) = decode_server_key(&bytes)?;
-			if stored_origin != origin || stored_payload.len() < 8 {
-				return Err(StorageError::Corrupt(
-					"invalid retained signed-key payload".to_owned(),
-				));
-			}
-			let (timestamp, content) = stored_payload.split_at(8);
-			let timestamp = u64::from_le_bytes(timestamp.try_into().map_err(|_| {
-				StorageError::Corrupt("invalid signed-key payload timestamp".to_owned())
-			})?);
-			if existing_node == node {
-				if content != payload {
-					return Err(StorageError::Corrupt(
-						"signed-key payload record collision".to_owned(),
-					));
-				}
-				return Ok(());
-			}
-			retained.push((timestamp, existing_node));
-		}
-		let mut stored_value = Vec::with_capacity(payload.len().saturating_add(8));
-		stored_value.extend_from_slice(&now_ms.to_le_bytes());
-		stored_value.extend_from_slice(payload);
-		let value = encode_server_key(origin, &stored_value)?;
-		let tx = self.store.begin_transaction();
-		tx.put(ShardType::ServerInfo, collection, node, &value)?;
-		retained.push((now_ms, node));
-		retained.sort_unstable();
-		let evict = retained
-			.len()
-			.saturating_sub(MAX_SIGNED_PAYLOADS_PER_ORIGIN);
-		for (_, old_node) in retained.into_iter().take(evict) {
-			tx.remove(ShardType::ServerInfo, collection, old_node)?;
-		}
-		tx.commit()
-	}
-
 	/// Every distinct retained origin-signed payload, in stable record order.
 	pub fn read_signed_payloads(&self, origin: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
-		let collection = signed_payload_collection(origin);
-		let mut payloads = self
-			.store
-			.scan(ShardType::ServerInfo, &collection)?
-			.into_iter()
-			.map(|(_, bytes)| match decode_server_key(&bytes) {
-				| Ok((stored_origin, payload)) if stored_origin == origin => {
-					if payload.len() < 8 {
-						Err(StorageError::Corrupt(
-							"invalid retained signed-key payload".to_owned(),
-						))
-					} else {
-						Ok(payload[8..].to_vec())
-					}
-				},
-				| Ok(_) => Err(StorageError::Corrupt(
-					"signed-key payload stored in wrong origin collection".to_owned(),
-				)),
-				| Err(error) => Err(error),
-			})
-			.collect::<Result<Vec<_>, _>>()?;
-		payloads.sort();
-		Ok(payloads)
+		native::read_signed_payloads(
+			self.store.database().pool(ShardType::ServerInfo).as_ref(),
+			origin,
+		)
 	}
 
 	/// Merge one observation batch through mtxdb's MSC4499 binding rules.

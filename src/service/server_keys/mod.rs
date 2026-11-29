@@ -425,19 +425,8 @@ fn add_signing_keys_sync(
 	let merged = self.db.mtxdb_keys.update(&update).map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;
-	// The native index keeps one authoritative body per key ID. Preserve every
-	// complete signed observation separately so verification and notary serving
-	// can use the exact bytes that were signed, including colliding bodies.
-	self.db
-		.mtxdb_keys
-		.retain_signed_payload(
-			origin.as_bytes(),
-			raw_new_keys.get().as_bytes(),
-			MilliSecondsSinceUnixEpoch::now().0,
-		)
-		.map_err(|error| {
-			err!(Database("Failed to retain signed key payload for {origin}: {error}"))
-		})?;
+	// `update_server_keys` stores this verbatim payload in the same transaction
+	// as the native key records and their merged Notary view.
 	for issue in &merged.issues {
 		let key_id = String::from_utf8_lossy(&issue.key_id);
 		match issue.kind {
@@ -487,7 +476,10 @@ fn verify_signed_key_payload(raw: &Raw<ServerSigningKeys>, keys: &ServerSigningK
 	);
 	let key_map: PubKeyMap = [(keys.server_name.clone(), public_keys)].into();
 	let value = raw.json()?;
-	let object: CanonicalJsonObject = slipstream::codec::from_value(&value)?;
+	let mut object: CanonicalJsonObject = slipstream::codec::from_value(&value)?;
+	if let Some(slipstream::json::Value::Object(signatures)) = object.get_mut("signatures") {
+		signatures.retain(|server, _| server.as_str() == keys.server_name.as_str());
+	}
 	slipstream::signatures::verify_json(&key_map, object).map_err(|error| {
 		err!(BadServerResponse("Invalid self-signature in key payload: {error}"))
 	})
@@ -796,13 +788,19 @@ fn raw_signing_keys_for_sync(&self, origin: &ServerName) -> Result<Raw<ServerSig
 		.into_iter()
 		.filter_map(|raw| {
 			let keys = raw.deserialize().ok()?;
-			let value = raw.json().ok()?;
+			let mut value = raw.json().ok()?;
+			if let slipstream::json::Value::Object(ref mut object) = value {
+				object.remove("signatures");
+				object.remove("unsigned");
+			}
 			let canonical = slipstream::canonical_json::to_canonical_value(&value).ok()?;
 			let canonical = slipstream::codec::to_string(&canonical);
 			let digest = conduwuit_mtxdb::server_keys::key_digest(canonical.as_bytes());
 			Some((keys.valid_until_ts, digest, raw))
 		})
-		.max_by_key(|(valid_until_ts, digest, _)| (*valid_until_ts, *digest))
+		.max_by(|(valid_a, digest_a, _), (valid_b, digest_b, _)| {
+			valid_a.cmp(valid_b).then_with(|| digest_b.cmp(digest_a))
+		})
 		.map(|(_, _, raw)| raw);
 	if let Some(raw) = best {
 		return Ok(raw);
