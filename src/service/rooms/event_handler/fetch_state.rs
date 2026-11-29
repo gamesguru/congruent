@@ -93,10 +93,13 @@ where
 	if expired {
 		self.fetch_state_cache.remove(&cache_key);
 	}
-	let fetched_response = self.fetch_state_ids_cache.get(&cache_key).and_then(|cached| {
-		(cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL)
-			.then(|| (cached.1.clone(), cached.2.clone()))
-	});
+	let fetched_response = self
+		.fetch_state_ids_cache
+		.get(&cache_key)
+		.and_then(|cached| {
+			(cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL)
+				.then(|| (cached.1.clone(), cached.2.clone()))
+		});
 	if fetched_response.is_none() {
 		self.fetch_state_ids_cache.remove(&cache_key);
 	}
@@ -120,218 +123,212 @@ where
 		response
 	} else {
 		'found: {
-		while let Some(server) = pool.next_scored(weights) {
-			let req = self.services.sending.send_federation_request(
-				&server,
-				get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned()),
-			);
-
-			let timeout = Duration::from_secs(self.services.server.config.federation_timeout);
-			let state_ids_res = match conduwuit::timeout(timeout, req).await {
-				| Ok(Ok(res)) => res,
-				| Ok(Err(e)) => {
-					info!(%server, "fetch_state /state_ids failed: {e}");
-					if super::server_pool::ServerPool::is_rate_limit(&e.to_string()) {
-						pool.record_rate_limit(&server);
-					} else {
-						pool.record_error(&server);
-					}
-					last_err = e;
-					continue;
-				},
-				| Err(_) => {
-					let e = err!(Request(Unknown("Server took too long to return /state_ids")));
-					info!(%server, "fetch_state /state_ids failed: {e}");
-					pool.record_dead_end(&server);
-					last_err = e;
-					continue;
-				},
-			};
-
-			let mut missing_ids = Vec::new();
-			let mut known_count: usize = 0;
-
-			let all_ids = state_ids_res
-				.auth_chain_ids
-				.iter()
-				.chain(state_ids_res.pdu_ids.iter())
-				.filter_map(|id| match OwnedEventId::parse(id.as_str()) {
-					| Ok(id) => Some(id),
-					| Err(_) => {
-						conduwuit::debug_warn!(
-							"Skipping invalid event ID in remote state response"
-						);
-						None
-					},
-				})
-				.collect::<Vec<_>>();
-
-			// Room-scoped: an ID stored under another room is treated as missing
-			// here and rejected by `check_room_id` after the fetch. A batched
-			// read failure must not abort state recovery, so fall back to
-			// fetching every ID.
-			let present = match self.services.timeline.event_ids_present(room_id, &all_ids) {
-				| Ok(present) => present,
-				| Err(error) => {
-					debug_warn!("fetch_state: batched event existence check failed: {error}");
-					vec![false; all_ids.len()]
-				},
-			};
-			// A body may exist in mtxdb without a validated verdict (the
-			// pre-persisted batch below, or an interrupted earlier fetch). Only
-			// an accepted verdict makes the stored body safe to treat as known;
-			// otherwise refetch it so this attempt validates the event.
-			let accepted = match self.services.pdu_metadata.get_verdicts(all_ids.iter()) {
-				| Ok(verdicts) => verdicts
-					.into_iter()
-					.map(|verdict| verdict.is_none_or(|verdict| verdict.rejection.is_none()))
-					.collect(),
-				| Err(error) => {
-					debug_warn!("fetch_state: batched event verdict check failed: {error}");
-					vec![false; all_ids.len()]
-				},
-			};
-			for ((id, exists), accepted) in all_ids.into_iter().zip(present).zip(accepted) {
-				if exists && accepted {
-					known_count = known_count.saturating_add(1);
-				} else if self
-					.services
-					.pdu_metadata
-					.is_event_permanently_rejected(&id)?
-				{
-					// A permanently invalid body cannot become usable if it is
-					// fetched again. Keep it out of the retry set so every later
-					// gap does not repeat the same doomed /event request.
-					continue;
-				} else {
-					missing_ids.push(id);
-				}
-			}
-
-			missing_ids.sort_unstable();
-			missing_ids.dedup();
-
-			debug!(
-				auth_chain_count = state_ids_res.auth_chain_ids.len(),
-				state_count = state_ids_res.pdu_ids.len(),
-				missing_count = missing_ids.len(),
-				known_count = known_count,
-				"Processing /state_ids response from remote server"
-			);
-
-			let fetch_futures = missing_ids.into_iter().map(|eid| {
-				let server = server.clone();
-				async move {
-					let req = slipstream::api::federation::event::get_event::v1::Request::new(
-						eid.clone(),
-						None,
-					);
-					match self
-						.services
-						.sending
-						.send_federation_request(&server, req)
-						.await
-					{
-						| Ok(res) => match res.pdus.into_iter().next() {
-							| Some(pdu) =>
-								Ok::<_, (OwnedEventId, conduwuit::Error)>((eid.clone(), pdu)),
-							| None => Err((
-								eid.clone(),
-								err!(Request(NotFound("Empty pdus in get_event response"))),
-							)),
-						},
-						| Err(e) => Err((eid.clone(), e)),
-					}
-				}
-			});
-
-			let mut fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(20);
-			let mut fetched_events: Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)> =
-				Vec::new();
-			let mut failed_ids: Vec<OwnedEventId> = Vec::new();
-
-			// A single unfetchable event (e.g. an old member event whose
-			// origin server never shared it, or a permanently corrupted
-			// branch of the auth chain) must not sink the entire /state_ids
-			// response. Matches Synapse's `_get_state_ids_after_missing_prev_event`,
-			// which treats a partial fetch failure as a warning, not a
-			// blocker: it builds the state map from whatever it *did* manage
-			// to fetch, and lets normal auth-checking reject just the
-			// specific events that end up depending on what's missing.
-			// Aborting the whole ladder here on the first 404 previously
-			// caused this exact PDU's state resolution to nondeterministically
-			// hard-fail depending on unrelated fetch-completion ordering
-			// (see TestCorruptedAuthChain).
-			while let Some(result) = fetch_stream.next().await {
-				match result {
-					| Ok((eid, raw_json)) => {
-						fetched_events.push((eid, raw_json));
-					},
-					| Err((eid, e)) => {
-						info!(%server, "fetch_state /event/{eid} failed: {e}");
-						failed_ids.push(eid);
-					},
-				}
-			}
-
-			if !failed_ids.is_empty() {
-				// A large /state_ids response can make `failed_ids` huge; only log a
-				// bounded sample of the offending event IDs (distinct from the total
-				// count) instead of serializing the whole vector into this warn.
-				let failed_sample: Vec<_> = failed_ids.iter().take(10).collect();
-				warn!(
-					%server,
-					count = failed_ids.len(),
-					missing = ?failed_sample,
-					"fetch_state: failed to fetch some referenced events; proceeding with \
-					 partial state, dependents will be rejected by normal auth checks"
+			while let Some(server) = pool.next_scored(weights) {
+				let req = self.services.sending.send_federation_request(
+					&server,
+					get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned()),
 				);
+
+				let timeout = Duration::from_secs(self.services.server.config.federation_timeout);
+				let state_ids_res = match conduwuit::timeout(timeout, req).await {
+					| Ok(Ok(res)) => res,
+					| Ok(Err(e)) => {
+						info!(%server, "fetch_state /state_ids failed: {e}");
+						if super::server_pool::ServerPool::is_rate_limit(&e.to_string()) {
+							pool.record_rate_limit(&server);
+						} else {
+							pool.record_error(&server);
+						}
+						last_err = e;
+						continue;
+					},
+					| Err(_) => {
+						let e =
+							err!(Request(Unknown("Server took too long to return /state_ids")));
+						info!(%server, "fetch_state /state_ids failed: {e}");
+						pool.record_dead_end(&server);
+						last_err = e;
+						continue;
+					},
+				};
+
+				let mut missing_ids = Vec::new();
+				let mut known_count: usize = 0;
+
+				let all_ids = state_ids_res
+					.auth_chain_ids
+					.iter()
+					.chain(state_ids_res.pdu_ids.iter())
+					.filter_map(|id| match OwnedEventId::parse(id.as_str()) {
+						| Ok(id) => Some(id),
+						| Err(_) => {
+							conduwuit::debug_warn!(
+								"Skipping invalid event ID in remote state response"
+							);
+							None
+						},
+					})
+					.collect::<Vec<_>>();
+
+				// Room-scoped: an ID stored under another room is treated as missing
+				// here and rejected by `check_room_id` after the fetch. A batched
+				// read failure must not abort state recovery, so fall back to
+				// fetching every ID.
+				let present = match self.services.timeline.event_ids_present(room_id, &all_ids) {
+					| Ok(present) => present,
+					| Err(error) => {
+						debug_warn!("fetch_state: batched event existence check failed: {error}");
+						vec![false; all_ids.len()]
+					},
+				};
+				// A body may exist in mtxdb without a validated verdict (the
+				// pre-persisted batch below, or an interrupted earlier fetch). Only
+				// an accepted verdict makes the stored body safe to treat as known;
+				// otherwise refetch it so this attempt validates the event.
+				let accepted = match self.services.pdu_metadata.get_verdicts(all_ids.iter()) {
+					| Ok(verdicts) => verdicts
+						.into_iter()
+						.map(|verdict| verdict.is_none_or(|verdict| verdict.rejection.is_none()))
+						.collect(),
+					| Err(error) => {
+						debug_warn!("fetch_state: batched event verdict check failed: {error}");
+						vec![false; all_ids.len()]
+					},
+				};
+				for ((id, exists), accepted) in all_ids.into_iter().zip(present).zip(accepted) {
+					if exists && accepted {
+						known_count = known_count.saturating_add(1);
+					} else if self
+						.services
+						.pdu_metadata
+						.is_event_permanently_rejected(&id)?
+					{
+						// A permanently invalid body cannot become usable if it is
+						// fetched again. Keep it out of the retry set so every later
+						// gap does not repeat the same doomed /event request.
+						continue;
+					} else {
+						missing_ids.push(id);
+					}
+				}
+
+				missing_ids.sort_unstable();
+				missing_ids.dedup();
+
+				debug!(
+					auth_chain_count = state_ids_res.auth_chain_ids.len(),
+					state_count = state_ids_res.pdu_ids.len(),
+					missing_count = missing_ids.len(),
+					known_count = known_count,
+					"Processing /state_ids response from remote server"
+				);
+
+				let fetch_futures = missing_ids.into_iter().map(|eid| {
+					let server = server.clone();
+					async move {
+						let req = slipstream::api::federation::event::get_event::v1::Request::new(
+							eid.clone(),
+							None,
+						);
+						match self
+							.services
+							.sending
+							.send_federation_request(&server, req)
+							.await
+						{
+							| Ok(res) => match res.pdus.into_iter().next() {
+								| Some(pdu) =>
+									Ok::<_, (OwnedEventId, conduwuit::Error)>((eid.clone(), pdu)),
+								| None => Err((
+									eid.clone(),
+									err!(Request(NotFound("Empty pdus in get_event response"))),
+								)),
+							},
+							| Err(e) => Err((eid.clone(), e)),
+						}
+					}
+				});
+
+				let mut fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(20);
+				let mut fetched_events: Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)> =
+					Vec::new();
+				let mut failed_ids: Vec<OwnedEventId> = Vec::new();
+
+				// A single unfetchable event (e.g. an old member event whose
+				// origin server never shared it, or a permanently corrupted
+				// branch of the auth chain) must not sink the entire /state_ids
+				// response. Matches Synapse's `_get_state_ids_after_missing_prev_event`,
+				// which treats a partial fetch failure as a warning, not a
+				// blocker: it builds the state map from whatever it *did* manage
+				// to fetch, and lets normal auth-checking reject just the
+				// specific events that end up depending on what's missing.
+				// Aborting the whole ladder here on the first 404 previously
+				// caused this exact PDU's state resolution to nondeterministically
+				// hard-fail depending on unrelated fetch-completion ordering
+				// (see TestCorruptedAuthChain).
+				while let Some(result) = fetch_stream.next().await {
+					match result {
+						| Ok((eid, raw_json)) => {
+							fetched_events.push((eid, raw_json));
+						},
+						| Err((eid, e)) => {
+							info!(%server, "fetch_state /event/{eid} failed: {e}");
+							failed_ids.push(eid);
+						},
+					}
+				}
+
+				if !failed_ids.is_empty() {
+					// A large /state_ids response can make `failed_ids` huge; only log a
+					// bounded sample of the offending event IDs (distinct from the total
+					// count) instead of serializing the whole vector into this warn.
+					let failed_sample: Vec<_> = failed_ids.iter().take(10).collect();
+					warn!(
+						%server,
+						count = failed_ids.len(),
+						missing = ?failed_sample,
+						"fetch_state: failed to fetch some referenced events; proceeding with \
+						 partial state, dependents will be rejected by normal auth checks"
+					);
+				}
+
+				pool.record_success(&server);
+				if server != *origin {
+					debug!(%server, "fetch_state: used fallback server for /state_ids -> /event/ ladder");
+				}
+
+				break 'found (state_ids_res.pdu_ids, fetched_events);
 			}
 
-			pool.record_success(&server);
-			if server != *origin {
-				debug!(%server, "fetch_state: used fallback server for /state_ids -> /event/ ladder");
-			}
-
-			break 'found (state_ids_res.pdu_ids, fetched_events);
-		}
-
-		warn!(
-			"fetch_state: all servers failed /state_ids -> /event/ for {event_id}. pool \
-			 stats:\n{}",
-			pool.summary()
-		);
-		return Err(last_err);
+			warn!(
+				"fetch_state: all servers failed /state_ids -> /event/ for {event_id}. pool \
+				 stats:\n{}",
+				pool.summary()
+			);
+			return Err(last_err);
 		}
 	};
-	info!(%event_id, "fetch_state: TRACE inserting ids cache");
 	self.fetch_state_ids_cache.insert(
 		cache_key.clone(),
-		(
-			Instant::now(),
-			state_pdu_ids.clone(),
-			fetched_unknown_events.clone(),
-		),
+		(Instant::now(), state_pdu_ids.clone(), fetched_unknown_events.clone()),
 	);
-	info!(%event_id, "fetch_state: TRACE inserted ids cache");
-	if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES
-		&& let Some(evict) = self
-			.fetch_state_ids_cache
+	let evict = if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES {
+		self.fetch_state_ids_cache
 			.iter()
 			.find(|entry| entry.key() != &cache_key)
 			.map(|entry| entry.key().clone())
-	{
+	} else {
+		None
+	};
+	if let Some(evict) = evict {
 		self.fetch_state_ids_cache.remove(&evict);
 	}
 	// Recursive auth/state validation below can call fetch_state again for
 	// this anchor. Release the singleflight lock now that the immutable remote
 	// response is cached, before doing any work that can recurse.
-	info!(%event_id, "fetch_state: TRACE dropping fetch guard");
 	drop(_fetch_guard);
-	info!(%event_id, "fetch_state: TRACE dropped fetch guard");
 
 	let room_version_id = self.services.state.get_room_version(room_id).await?;
-	info!(%event_id, "fetch_state: TRACE got room version");
 	// Reconstruct unknown_events
 	let mut unknown_events = Vec::new();
 	let mut validated_raw_events = Vec::new();
@@ -347,12 +344,10 @@ where
 			}
 		}
 	}
-	info!(%event_id, "fetch_state: TRACE acquiring event pubkeys");
 	self.services
 		.server_keys
 		.acquire_events_pubkeys(validated_raw_events.iter())
 		.await;
-	info!(%event_id, "fetch_state: TRACE acquired event pubkeys");
 
 	debug!(
 		"fetch_state: {} newly missing events fetched successfully",
@@ -615,13 +610,15 @@ where
 
 	self.fetch_state_cache
 		.insert(cache_key.clone(), (Instant::now(), state.clone()));
-	if self.fetch_state_cache.len() > MAX_FETCHED_STATE_SNAPSHOTS
-		&& let Some(evict) = self
-			.fetch_state_cache
+	let evict = if self.fetch_state_cache.len() > MAX_FETCHED_STATE_SNAPSHOTS {
+		self.fetch_state_cache
 			.iter()
 			.find(|entry| entry.key() != &cache_key)
 			.map(|entry| entry.key().clone())
-	{
+	} else {
+		None
+	};
+	if let Some(evict) = evict {
 		self.fetch_state_cache.remove(&evict);
 	}
 

@@ -50,11 +50,7 @@ pub struct Service {
 	/// recursive auth checks that may themselves recover state.
 	fetch_state_ids_cache: dashmap::DashMap<
 		(OwnedRoomId, OwnedEventId),
-		(
-			Instant,
-			Vec<OwnedEventId>,
-			Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>,
-		),
+		(Instant, Vec<OwnedEventId>, Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>),
 	>,
 	pub federation_handletime: SyncRwLock<HandleTimeMap>,
 	pub bad_room_ratelimiter: SyncRwLock<HashMap<OwnedRoomId, (u32, Instant)>>,
