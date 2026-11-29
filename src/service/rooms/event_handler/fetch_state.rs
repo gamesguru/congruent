@@ -163,6 +163,15 @@ where
 			for ((id, exists), accepted) in all_ids.into_iter().zip(present).zip(accepted) {
 				if exists && accepted {
 					known_count = known_count.saturating_add(1);
+				} else if self
+					.services
+					.pdu_metadata
+					.is_event_permanently_rejected(&id)?
+				{
+					// A permanently invalid body cannot become usable if it is
+					// fetched again. Keep it out of the retry set so every later
+					// gap does not repeat the same doomed /event request.
+					continue;
 				} else {
 					missing_ids.push(id);
 				}

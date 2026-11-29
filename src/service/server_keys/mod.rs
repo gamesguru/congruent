@@ -754,7 +754,6 @@ fn merged_signing_keys_for_sync(&self, origin: &ServerName) -> Result<ServerSign
 	if let Ok(raw) = self.raw_signing_keys_for_sync(origin) {
 		if let Ok(stored) = raw.deserialize() {
 			out.signatures = stored.signatures;
-			out.valid_until_ts = stored.valid_until_ts;
 		}
 	}
 	Ok(out)

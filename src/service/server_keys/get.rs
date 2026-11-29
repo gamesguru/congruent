@@ -379,11 +379,21 @@ pub async fn get_verify_key(
 ) -> Result<VerifyKey> {
 	let notary_first = self.services.server.config.query_trusted_key_servers_first;
 	let notary_only = self.services.server.config.only_query_trusted_key_servers;
+	let provisional = self.is_provisional_key(origin, key_id);
 
 	// .remove() takes ownership from the temporary map, avoiding a clone
-	if let Some(result) = self.verify_keys_for(origin).await.remove(key_id) {
+	if !provisional && let Some(result) = self.verify_keys_for(origin).await.remove(key_id) {
 		trace!("Found key in cache");
 		return Ok(result);
+	}
+
+	// A notary observation is only provisional. Resolve it against the origin
+	// before using it to verify event signatures, so a direct observation can
+	// promote the binding or expose a collision.
+	if provisional && !notary_only {
+		if let Ok(result) = self.get_verify_key_from_origin(origin, key_id).await {
+			return Ok(result);
+		}
 	}
 
 	if notary_first {
@@ -478,11 +488,12 @@ pub async fn get_active_verify_key(
 ) -> Result<VerifyKey> {
 	let notary_first = self.services.server.config.query_trusted_key_servers_first;
 	let notary_only = self.services.server.config.only_query_trusted_key_servers;
+	let provisional = self.is_provisional_key(origin, key_id);
 
 	if let Ok(cached) = self.merged_signing_keys_for(origin).await {
 		// Only trust the cache while the response is still valid; otherwise
 		// re-query so a key the origin has since retired is not accepted.
-		if cached.valid_until_ts >= self.minimum_valid_ts() {
+		if !provisional && cached.valid_until_ts >= self.minimum_valid_ts() {
 			if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
 				trace!("Found active key in cache");
 				return Ok(result);
@@ -501,6 +512,12 @@ pub async fn get_active_verify_key(
 		}
 	} else if let Some(result) = self.active_verify_keys_for(origin).await.remove(key_id) {
 		return Ok(result);
+	}
+
+	if provisional && !notary_only {
+		if let Ok(result) = self.get_active_verify_key_from_origin(origin, key_id).await {
+			return Ok(result);
+		}
 	}
 
 	if notary_first {
@@ -532,6 +549,34 @@ pub async fn get_active_verify_key(
 		%origin,
 		"Failed to fetch active federation signing-key"
 	)))
+}
+
+/// Refresh a cached active key after its signature failed verification. This
+/// is the recovery path for an origin that reused a key ID with a new body:
+/// the initial lookup cannot distinguish a stale binding from an invalid
+/// request signature.
+#[implement(super::Service)]
+pub async fn refresh_active_verify_key(
+	&self,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+) -> Result<VerifyKey> {
+	if self.services.server.config.only_query_trusted_key_servers {
+		return self
+			.get_active_verify_key_from_notaries(origin, key_id)
+			.await;
+	}
+	self.get_active_verify_key_from_origin(origin, key_id).await
+}
+
+#[implement(super::Service)]
+fn is_provisional_key(&self, origin: &ServerName, key_id: &ServerSigningKeyId) -> bool {
+	self.db
+		.mtxdb_keys
+		.read_key(origin.as_bytes(), key_id.as_str().as_bytes())
+		.is_ok_and(|key| {
+			key.is_some_and(|key| key.tier == conduwuit_mtxdb::server_keys::KeyTier::Provisional)
+		})
 }
 
 #[implement(super::Service)]
