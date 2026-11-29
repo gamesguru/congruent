@@ -132,13 +132,12 @@ fn select_retained_payload(
 	requested_key_ids: &[&slipstream::ServerSigningKeyId],
 	preferred: Option<Raw<ServerSigningKeys>>,
 ) -> Option<Raw<ServerSigningKeys>> {
-	let now = MilliSecondsSinceUnixEpoch::now().0;
 	if let Some(raw) = preferred {
 		if let Ok(keys) = raw.deserialize()
 			&& minimum_valid_until_ts.is_none_or(|minimum| keys.valid_until_ts >= minimum)
 			&& requested_key_ids
 				.iter()
-				.all(|key_id| payload_contains_usable_key(&keys, key_id, now))
+				.all(|key_id| payload_contains_requested_key(&keys, key_id))
 		{
 			return Some(raw);
 		}
@@ -153,7 +152,7 @@ fn select_retained_payload(
 			}
 			if requested_key_ids
 				.iter()
-				.any(|key_id| !payload_contains_usable_key(&keys, key_id, now))
+				.any(|key_id| !payload_contains_requested_key(&keys, key_id))
 			{
 				return None;
 			}
@@ -166,16 +165,11 @@ fn select_retained_payload(
 		.map(|(_, _, raw)| raw)
 }
 
-fn payload_contains_usable_key(
+fn payload_contains_requested_key(
 	keys: &ServerSigningKeys,
 	key_id: &slipstream::ServerSigningKeyId,
-	now_ms: u64,
 ) -> bool {
-	const FUTURE_EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
-	keys.verify_keys.contains_key(key_id)
-		|| keys.old_verify_keys.get(key_id).is_some_and(|key| {
-			key.expired_ts.0 <= now_ms.saturating_add(FUTURE_EXPIRED_TS_SKEW_MS)
-		})
+	keys.verify_keys.contains_key(key_id) || keys.old_verify_keys.contains_key(key_id)
 }
 
 fn signed_payload_digest(raw: &Raw<ServerSigningKeys>) -> Option<[u8; 32]> {
@@ -220,14 +214,6 @@ fn select_historical_payloads(
 				}
 			}
 			if let Some(key) = keys.old_verify_keys.get(*key_id) {
-				const FUTURE_EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
-				if key.expired_ts.0
-					> MilliSecondsSinceUnixEpoch::now()
-						.0
-						.saturating_add(FUTURE_EXPIRED_TS_SKEW_MS)
-				{
-					continue;
-				}
 				let identity = (key_id_bytes, key.key.as_bytes().to_vec());
 				let rank = (key.expired_ts.0, digest, raw.clone());
 				let replace = retired

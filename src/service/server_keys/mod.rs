@@ -476,8 +476,8 @@ fn add_signing_keys_sync(
 				"MSC4499: ignored a conflicting expired_ts for {key_id} of {origin}"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::FutureExpiredTs => conduwuit::warn!(
-				"Ignoring malformed old_verify_key {key_id} for {origin}: expired_ts is in the \
-				 future"
+				"Legacy mtxdb reported a future expired_ts for {key_id} of {origin}; preserving \
+				 the origin-signed observation"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::DigestCapReached => conduwuit::warn!(
 				"MSC4499: refused new key {key_id} for {origin}: digest cap reached"
