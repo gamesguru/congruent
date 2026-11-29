@@ -45,6 +45,12 @@ pub(super) struct RetainedKeyHistory {
 	by_key: HashMap<slipstream::OwnedServerSigningKeyId, Vec<RetainedKeyBody>>,
 }
 
+#[derive(Default)]
+pub(super) struct KeyHistoryCache {
+	generations: HashMap<OwnedServerName, u64>,
+	histories: HashMap<OwnedServerName, (u64, Arc<RetainedKeyHistory>)>,
+}
+
 struct RetainedKeyBody {
 	body: Base64,
 	valid_until_ts: Option<u64>,
@@ -415,53 +421,76 @@ fn is_key_expired_for_event(
 
 #[implement(super::Service)]
 fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHistory>> {
-	if let Some(history) = self
-		.key_history
-		.read()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.get(origin)
-		.cloned()
-	{
+	loop {
+		let generation = {
+			let cache = self
+				.key_history
+				.read()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			let generation = cache.generations.get(origin).copied().unwrap_or_default();
+			if let Some((cached_generation, history)) = cache.histories.get(origin)
+				&& *cached_generation == generation
+			{
+				return Ok(history.clone());
+			}
+			generation
+		};
+
+		let mut history = RetainedKeyHistory { by_key: HashMap::new() };
+		for raw in self.signed_payloads_for_sync(origin)? {
+			let keys: ServerSigningKeys = match raw.deserialize() {
+				| Ok(keys) if keys.server_name == *origin => keys,
+				| _ => continue,
+			};
+			for (key_id, key) in keys.verify_keys {
+				merge_retained_key_body(
+					&mut history.by_key,
+					key_id,
+					key.key,
+					Some(keys.valid_until_ts.0),
+					None,
+				);
+			}
+			for (key_id, key) in keys.old_verify_keys {
+				merge_retained_key_body(
+					&mut history.by_key,
+					key_id,
+					key.key,
+					None,
+					Some(key.expired_ts.0),
+				);
+			}
+		}
+		let history = Arc::new(history);
+		let mut cache = self
+			.key_history
+			.write()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if cache.generations.get(origin).copied().unwrap_or_default() != generation {
+			continue;
+		}
+		if !cache.histories.contains_key(origin)
+			&& cache.histories.len() >= MAX_CACHED_KEY_HISTORIES
+		{
+			if let Some(evict) = cache.histories.keys().next().cloned() {
+				cache.histories.remove(&evict);
+			}
+		}
+		cache
+			.histories
+			.insert(origin.to_owned(), (generation, history.clone()));
 		return Ok(history);
 	}
+}
 
-	let mut history = RetainedKeyHistory { by_key: HashMap::new() };
-	for raw in self.signed_payloads_for_sync(origin)? {
-		let keys: ServerSigningKeys = match raw.deserialize() {
-			| Ok(keys) if keys.server_name == *origin => keys,
-			| _ => continue,
-		};
-		for (key_id, key) in keys.verify_keys {
-			merge_retained_key_body(
-				&mut history.by_key,
-				key_id,
-				key.key,
-				Some(keys.valid_until_ts.0),
-				None,
-			);
-		}
-		for (key_id, key) in keys.old_verify_keys {
-			merge_retained_key_body(
-				&mut history.by_key,
-				key_id,
-				key.key,
-				None,
-				Some(key.expired_ts.0),
-			);
-		}
-	}
-	let history = Arc::new(history);
-	let mut cache = self
+pub(super) fn invalidate_key_history(service: &super::Service, origin: &ServerName) {
+	let mut cache = service
 		.key_history
 		.write()
 		.unwrap_or_else(std::sync::PoisonError::into_inner);
-	if !cache.contains_key(origin) && cache.len() >= MAX_CACHED_KEY_HISTORIES {
-		if let Some(evict) = cache.keys().next().cloned() {
-			cache.remove(&evict);
-		}
-	}
-	cache.insert(origin.to_owned(), history.clone());
-	Ok(history)
+	let generation = cache.generations.entry(origin.to_owned()).or_default();
+	*generation = generation.saturating_add(1);
+	cache.histories.remove(origin);
 }
 
 fn merge_retained_key_body(
@@ -739,6 +768,9 @@ pub async fn refresh_active_verify_key(
 	{
 		| Ok(key) => Ok(key),
 		| Err(direct_error) => {
+			if self.has_unexpired_direct_payload(origin, key_id) {
+				return Err(direct_error);
+			}
 			match self
 				.get_active_verify_key_from_notaries(origin, key_id)
 				.await

@@ -7,7 +7,7 @@ mod validate;
 mod verify;
 
 use std::{
-	collections::{BTreeMap, HashMap},
+	collections::BTreeMap,
 	sync::{Arc, RwLock as StdRwLock},
 	time::Duration,
 };
@@ -63,10 +63,11 @@ pub struct Service {
 	/// same server serialize on the mutex; the second caller re-checks cache.
 	fetching: MutexMap<OwnedServerName, ()>,
 	/// Suppresses repeated rollover refreshes after a successful origin fetch.
-	rollover_refresh: RwLock<BTreeMap<OwnedServerName, std::time::Instant>>,
+	rollover_refresh:
+		RwLock<BTreeMap<OwnedServerName, (std::time::Instant, Raw<ServerSigningKeys>)>>,
 	/// Parsed key-body and retirement evidence from retained signed payloads.
 	/// Invalidated whenever a new payload is committed for that origin.
-	key_history: StdRwLock<HashMap<OwnedServerName, Arc<get::RetainedKeyHistory>>>,
+	key_history: StdRwLock<get::KeyHistoryCache>,
 	services: Services,
 	db: Data,
 }
@@ -150,7 +151,7 @@ impl crate::Service for Service {
 			fetch_backoff: RwLock::new(BTreeMap::new()),
 			fetching: MutexMap::new(),
 			rollover_refresh: RwLock::new(BTreeMap::new()),
-			key_history: StdRwLock::new(HashMap::new()),
+			key_history: StdRwLock::new(get::KeyHistoryCache::default()),
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
 				sending: args.depend::<sending::Service>("sending"),
@@ -283,25 +284,21 @@ pub async fn server_request_rollover_coalesced(
 		return Err(err!(Request(NotFound("origin is in fetch backoff"))));
 	}
 	let now = std::time::Instant::now();
-	if self
-		.rollover_refresh
-		.read()
-		.await
-		.get(server)
-		.is_some_and(|last| now.duration_since(*last) < Duration::from_secs(10))
+	if let Some((last, keys)) = self.rollover_refresh.read().await.get(server)
+		&& now.duration_since(*last) < Duration::from_secs(10)
 	{
-		return self.raw_signing_keys_for(server).await;
+		return Ok(keys.clone());
 	}
 
 	match self.server_request(server).await {
 		| Ok(keys) => {
 			self.clear_backoff(server).await;
 			let mut refreshed = self.rollover_refresh.write().await;
-			refreshed.insert(server.into(), now);
+			refreshed.insert(server.into(), (now, keys.clone()));
 			while refreshed.len() > MAX_FETCH_BACKOFF_ENTRIES {
 				if let Some(oldest) = refreshed
 					.iter()
-					.min_by_key(|(_, refreshed_at)| **refreshed_at)
+					.min_by_key(|(_, (refreshed_at, _))| *refreshed_at)
 					.map(|(server, _)| server.clone())
 				{
 					refreshed.remove(&oldest);
@@ -314,6 +311,26 @@ pub async fn server_request_rollover_coalesced(
 			Err(error)
 		},
 	}
+}
+
+#[implement(Service)]
+fn has_unexpired_direct_payload(&self, origin: &ServerName, key_id: &ServerSigningKeyId) -> bool {
+	let now = MilliSecondsSinceUnixEpoch::now().0;
+	self.db
+		.mtxdb_keys
+		.read_signed_payload_records(origin.as_bytes())
+		.is_ok_and(|records| {
+			records.into_iter().any(|record| {
+				record.sighting == conduwuit_mtxdb::server_keys::KeySighting::Direct
+					&& record.valid_until_ts >= now
+					&& record.observations.iter().any(|observation| {
+						observation.key_id == key_id.as_str().as_bytes()
+							&& observation
+								.valid_until_ts
+								.is_some_and(|valid_until| valid_until >= now)
+					})
+			})
+		})
 }
 
 /// MSC4499 "Corroboration tier" retired-key eviction ordering: given the
@@ -481,10 +498,7 @@ fn add_signing_keys_sync(
 	};
 
 	let merged = self.db.mtxdb_keys.update(&update);
-	self.key_history
-		.write()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.remove(origin);
+	get::invalidate_key_history(self, origin);
 	let merged = merged.map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;

@@ -751,7 +751,6 @@ name = "conduwuit_mtxdb"
 version = "0.5.10"
 dependencies = [
  "conduwuit_core",
- "conduwuit_slipstream",
  "log",
  "mtxdb",
  "rezzy",
@@ -2129,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#5325f2266404e1e1583416c8da6d7511c840bc64"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#ea4208b4905ea59ab4e950a55bf95a62de856281"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",

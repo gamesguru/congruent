@@ -16,7 +16,6 @@ conduwuit-core.workspace = true
 log.workspace = true
 mtxdb.workspace = true
 rezzy.workspace = true
-slipstream.workspace = true
 
 [lints]
 workspace = true
