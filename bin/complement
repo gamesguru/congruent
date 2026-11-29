@@ -308,6 +308,7 @@ EVENTS_FIFO_DIR="$(mktemp -d "${RESULTS_FILE}.events.XXXXXX")"
 EVENTS_FIFO="${EVENTS_FIFO_DIR}/events"
 test_start_seconds=$SECONDS
 TEST_EXIT_CODE=0
+RUN_COMPLETED=false
 _active_producer=""
 _reported=""
 
@@ -330,15 +331,19 @@ finish() {
 	local merge_script="$toplevel/bin/merge_complement_results.py"
 	if [ -f "$RESULTS_FILE" ] && [ -s "$RESULTS_FILE" ]; then
 		if [ "$RUN_TESTS" = "." ]; then
-			python3 "$merge_script" --dedupe-in-place "$RESULTS_FILE" ||
-				echo "WARN: dedupe of staged results failed ($RESULTS_FILE); keeping raw rows" >&2
-			python3 "$merge_script" --sort-in-place "$RESULTS_FILE" ||
-				echo "WARN: sort of staged results failed ($RESULTS_FILE); keeping arrival order" >&2
-			if cp "$RESULTS_FILE" "$MAIN_RESULTS_FILE"; then
-				echo "refreshed $MAIN_RESULTS_FILE from $(wc -l <"$RESULTS_FILE") staged results"
+			if [ "$RUN_COMPLETED" = true ]; then
+				python3 "$merge_script" --dedupe-in-place "$RESULTS_FILE" ||
+					echo "WARN: dedupe of staged results failed ($RESULTS_FILE); keeping raw rows" >&2
+				python3 "$merge_script" --sort-in-place "$RESULTS_FILE" ||
+					echo "WARN: sort of staged results failed ($RESULTS_FILE); keeping arrival order" >&2
+				if cp "$RESULTS_FILE" "$MAIN_RESULTS_FILE"; then
+					echo "refreshed $MAIN_RESULTS_FILE from $(wc -l <"$RESULTS_FILE") staged results"
+				else
+					echo "MERGE FAILED: refreshing $MAIN_RESULTS_FILE from staged results" >&2
+					TEST_EXIT_CODE=1
+				fi
 			else
-				echo "MERGE FAILED: refreshing $MAIN_RESULTS_FILE from staged results" >&2
-				TEST_EXIT_CODE=1
+				echo "full Complement run did not complete; leaving $MAIN_RESULTS_FILE unchanged"
 			fi
 		else
 			local tmp_merge
@@ -485,6 +490,7 @@ for pattern in "${ALT_PATTERNS[@]}"; do
 	fi
 done
 
+RUN_COMPLETED=true
 finish
 
 if [ "$TEST_EXIT_CODE" -ne 0 ]; then
