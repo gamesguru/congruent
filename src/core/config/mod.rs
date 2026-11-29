@@ -1116,6 +1116,15 @@ pub struct Config {
 	#[serde(default = "default_msc4499_backoff_secs")]
 	pub msc4499_backoff_secs: u64,
 
+	/// Maximum number of signed key payloads retained per origin. Payloads
+	/// required by event-key pins are exempt from this limit.
+	///
+	/// This must be at least 1.
+	///
+	/// default: 3000
+	#[serde(default = "default_msc4499_signed_payloads_per_origin")]
+	pub msc4499_signed_payloads_per_origin: usize,
+
 	/// Maximum number of keys to request in each trusted server batch query.
 	///
 	/// default: 1024
@@ -3467,6 +3476,8 @@ fn parallelism_scaled(val: usize) -> usize { val.saturating_mul(sys::available_p
 fn default_trusted_server_batch_size() -> usize { 256 }
 
 fn default_msc4499_backoff_secs() -> u64 { 60 }
+
+fn default_msc4499_signed_payloads_per_origin() -> usize { 3_000 }
 
 fn default_db_pool_workers() -> usize {
 	sys::available_parallelism()

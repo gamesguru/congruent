@@ -452,6 +452,11 @@ fn add_signing_keys_sync(
 		snapshot: source == FetchSource::Direct,
 		limits: conduwuit_mtxdb::server_keys::KeyLimits {
 			retired_retained: MSC4499_RETIRED_KEY_CEILING,
+			signed_payloads: self
+				.services
+				.server
+				.config
+				.msc4499_signed_payloads_per_origin,
 			..Default::default()
 		},
 	};
@@ -481,6 +486,10 @@ fn add_signing_keys_sync(
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::DigestCapReached => conduwuit::warn!(
 				"MSC4499: refused new key {key_id} for {origin}: digest cap reached"
+			),
+			| conduwuit_mtxdb::server_keys::KeyIssueKind::PayloadDeclined => conduwuit::warn!(
+				"MSC4499: signed payload history for {origin} is full; the new key payload was \
+				 not retained"
 			),
 			| conduwuit_mtxdb::server_keys::KeyIssueKind::Evicted => {
 				conduwuit::debug!("MSC4499: evicted old_verify_key {key_id} for {origin}");
