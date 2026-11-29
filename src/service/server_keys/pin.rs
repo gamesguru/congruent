@@ -6,7 +6,7 @@ use std::sync::RwLock;
 use conduwuit::{Result, err, implement};
 use conduwuit_mtxdb::{
 	StorageError,
-	server_keys::{PinnedKey, ServerKeysAdapter},
+	server_keys::{KeySighting, ObservedKey, PinEvidence, PinnedKey, ServerKeysAdapter},
 };
 use slipstream::{
 	CanonicalJsonObject, EventId, OwnedServerName, RoomVersionId,
@@ -18,6 +18,37 @@ use super::{
 	get::{KeyHistoryCache, invalidate_key_history_cache},
 	verify::isolate_origin_signatures,
 };
+
+/// Whether `error` is a deferral rather than a rejection.
+#[must_use]
+pub fn is_deferral(error: &conduwuit::Error) -> bool {
+	matches!(error, conduwuit::Error::ServerKeyEvidenceDeferred(_))
+}
+
+/// A freshly fetched signed response offered as proof for a pin.
+///
+/// Owned so the pin can move it to a blocking thread. The payload's signature
+/// must have been checked before it is offered.
+#[derive(Clone, Debug)]
+pub struct KeyPinEvidence {
+	pub origin: OwnedServerName,
+	pub sighting: KeySighting,
+	pub received_ms: u64,
+	pub payload: Vec<u8>,
+	pub observed: Vec<ObservedKey>,
+}
+
+impl KeyPinEvidence {
+	fn view(&self) -> PinEvidence<'_> {
+		PinEvidence {
+			origin: self.origin.as_bytes(),
+			sighting: self.sighting,
+			received_ms: self.received_ms,
+			payload: &self.payload,
+			observed: &self.observed,
+		}
+	}
+}
 
 /// Drop every key that `keys` still verifies the event without. Each key left
 /// is one the verification cannot do without.
@@ -64,6 +95,22 @@ pub async fn pin_accepted_event(
 	event_id: &EventId,
 	json: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
+) -> Result {
+	self.pin_accepted_event_with_evidence(event_id, json, room_version, &[])
+		.await
+}
+
+/// Like [`pin_accepted_event`], but a body with no retained signed payload may
+/// be proven by one of `evidence`, which is stored in the same transaction as
+/// the pin. Use this after fetching a fresh response when the retained history
+/// and the pending copies both lack the body.
+#[implement(super::Service)]
+pub async fn pin_accepted_event_with_evidence(
+	&self,
+	event_id: &EventId,
+	json: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	evidence: &[KeyPinEvidence],
 ) -> Result {
 	if self
 		.services
@@ -116,11 +163,16 @@ pub async fn pin_accepted_event(
 		}
 	}
 
+	// The fresh response may carry a body that is not bound locally, for
+	// example because the key store declined it. It came from the origin and
+	// its signature was checked, so let verification consider it too.
 	let Some((_, verified_with)) = self
-		.verify_with_retained_key_bodies(&event, room_version, &bound)
+		.verify_with_retained_key_bodies_and_evidence(&event, room_version, &bound, evidence)
 		.await
 	else {
-		return Err(err!(Database("Deferring {event_id}: no retained key body verifies it")));
+		return Err(conduwuit::Error::ServerKeyEvidenceDeferred(
+			format!("{event_id}: no retained key body verifies it").into(),
+		));
 	};
 
 	let keys = {
@@ -155,14 +207,55 @@ pub async fn pin_accepted_event(
 		.filter(|origin| !self.services.globals.server_is_ours(origin))
 		.cloned()
 		.collect();
+	let evidence = evidence.to_vec();
 	self.services
 		.server
 		.runtime()
 		.spawn_blocking(move || {
-			pin_and_invalidate(&adapter, &key_history, id.as_bytes(), &pins, &origins)
+			let evidence: Vec<PinEvidence<'_>> =
+				evidence.iter().map(KeyPinEvidence::view).collect();
+			pin_and_invalidate(&adapter, &key_history, id.as_bytes(), &pins, &origins, &evidence)
 		})
 		.await?
-		.map_err(|error| err!(Database("Deferring {event_id}: cannot pin its keys: {error}")))
+		.map_err(|error| match error {
+			// Only missing evidence is a deferral. A failed commit, sync or
+			// corrupt record must still abort the transaction.
+			| StorageError::NotFound(_) => conduwuit::Error::ServerKeyEvidenceDeferred(
+				format!("{event_id}: cannot pin its keys: {error}").into(),
+			),
+			| other => err!(Database("Failed to pin keys for {event_id}: {other}")),
+		})
+}
+
+/// Drop the pins of an event that will not be accepted.
+///
+/// A body stays pinned while another event references it. The key-history
+/// cache is cleared for every origin the released pins named, so a later
+/// lookup cannot keep using a body whose evidence was removed.
+#[implement(super::Service)]
+pub async fn release_event_keys(&self, event_id: &EventId) -> Result {
+	let adapter = self.db.mtxdb_keys.clone();
+	let key_history = self.key_history.clone();
+	let id = event_id.to_owned();
+	self.services
+		.server
+		.runtime()
+		.spawn_blocking(move || {
+			let pins = adapter.read_event_pins(id.as_bytes())?;
+			adapter.release_event_keys(id.as_bytes())?;
+			for pin in &pins {
+				let Ok(origin) = std::str::from_utf8(&pin.origin) else {
+					continue;
+				};
+				let Ok(origin) = OwnedServerName::parse(origin) else {
+					continue;
+				};
+				invalidate_key_history_cache(&key_history, &origin);
+			}
+			Ok::<(), StorageError>(())
+		})
+		.await?
+		.map_err(|error| err!(Database("Failed to release keys for {event_id}: {error}")))
 }
 
 /// Pin `pins`, which may move pending copies into the history, then drop the
@@ -177,8 +270,9 @@ fn pin_and_invalidate(
 	event_id: &[u8],
 	pins: &[PinnedKey],
 	origins: &[OwnedServerName],
+	evidence: &[PinEvidence<'_>],
 ) -> Result<(), StorageError> {
-	let result = adapter.pin_event_keys(event_id, pins);
+	let result = adapter.pin_event_keys_with_evidence(event_id, pins, evidence);
 	for origin in origins {
 		invalidate_key_history_cache(key_history, origin);
 	}
@@ -302,6 +396,7 @@ mod tests {
 				&key_id,
 				MilliSecondsSinceUnixEpoch(now),
 				validity_policy_for_version(&RoomVersionId::V12),
+				&[],
 			)
 		};
 		let pins = [PinnedKey {
@@ -316,6 +411,7 @@ mod tests {
 				event_id,
 				&pins,
 				std::slice::from_ref(&origin),
+				&[],
 			)
 		};
 

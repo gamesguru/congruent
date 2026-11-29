@@ -22,6 +22,7 @@ use conduwuit::{
 };
 use futures::{FutureExt, StreamExt, pin_mut};
 pub(crate) use get::EventKeyMetadataCache;
+pub use pin::{KeyPinEvidence, is_deferral};
 use slipstream::{
 	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedServerSigningKeyId,
 	RoomVersionId, ServerName, ServerSigningKeyId,
@@ -406,6 +407,42 @@ pub enum FetchSource {
 	Notary,
 }
 
+impl FetchSource {
+	fn sighting(self) -> conduwuit_mtxdb::server_keys::KeySighting {
+		match self {
+			| Self::Direct => conduwuit_mtxdb::server_keys::KeySighting::Direct,
+			| Self::Notary => conduwuit_mtxdb::server_keys::KeySighting::Notary,
+		}
+	}
+}
+
+/// The keys a response carries, in the form the pin stores with its evidence.
+fn observed_keys(new_keys: &ServerSigningKeys) -> Vec<conduwuit_mtxdb::server_keys::ObservedKey> {
+	let mut observed = Vec::with_capacity(
+		new_keys
+			.verify_keys
+			.len()
+			.saturating_add(new_keys.old_verify_keys.len()),
+	);
+	for (key_id, verify_key) in &new_keys.verify_keys {
+		observed.push(conduwuit_mtxdb::server_keys::ObservedKey {
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			key: verify_key.key.as_bytes().to_vec(),
+			valid_until_ts: new_keys.valid_until_ts.0,
+			expired_ts: None,
+		});
+	}
+	for (key_id, old_verify_key) in &new_keys.old_verify_keys {
+		observed.push(conduwuit_mtxdb::server_keys::ObservedKey {
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			key: old_verify_key.key.as_bytes().to_vec(),
+			valid_until_ts: new_keys.valid_until_ts.0,
+			expired_ts: Some(old_verify_key.expired_ts.0),
+		});
+	}
+	observed
+}
+
 #[implement(Service)]
 #[inline]
 pub fn keypair(&self) -> &Ed25519KeyPair { &self.keypair }
@@ -431,6 +468,29 @@ pub fn add_signing_keys(
 	source: FetchSource,
 ) -> std::future::Ready<Result<ServerSigningKeys>> {
 	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source))
+}
+
+/// Turn a stored-verified response into pin evidence, so a body the retained
+/// history could not keep can still be pinned. Call only after
+/// [`add_signing_keys`] accepted the same response: this does not check the
+/// payload's signature.
+#[implement(Service)]
+pub fn pin_evidence(
+	&self,
+	raw: &Raw<ServerSigningKeys>,
+	source: FetchSource,
+	received_ms: u64,
+) -> Result<KeyPinEvidence> {
+	let keys: ServerSigningKeys = raw
+		.deserialize()
+		.map_err(|error| err!(BadServerResponse("{error}")))?;
+	Ok(KeyPinEvidence {
+		origin: keys.server_name.clone(),
+		sighting: source.sighting(),
+		received_ms,
+		payload: raw.get().as_bytes().to_vec(),
+		observed: observed_keys(&keys),
+	})
 }
 
 /// Merge a signing-key observation into mtxdb and retain its raw payload.
@@ -463,33 +523,8 @@ fn add_signing_keys_sync(
 		}
 	}
 
-	let mut observed = Vec::with_capacity(
-		new_keys
-			.verify_keys
-			.len()
-			.saturating_add(new_keys.old_verify_keys.len()),
-	);
-	for (key_id, verify_key) in &new_keys.verify_keys {
-		observed.push(conduwuit_mtxdb::server_keys::ObservedKey {
-			key_id: key_id.as_str().as_bytes().to_vec(),
-			key: verify_key.key.as_bytes().to_vec(),
-			valid_until_ts: new_keys.valid_until_ts.0,
-			expired_ts: None,
-		});
-	}
-	for (key_id, old_verify_key) in &new_keys.old_verify_keys {
-		observed.push(conduwuit_mtxdb::server_keys::ObservedKey {
-			key_id: key_id.as_str().as_bytes().to_vec(),
-			key: old_verify_key.key.as_bytes().to_vec(),
-			valid_until_ts: new_keys.valid_until_ts.0,
-			expired_ts: Some(old_verify_key.expired_ts.0),
-		});
-	}
-
-	let sighting = match source {
-		| FetchSource::Direct => conduwuit_mtxdb::server_keys::KeySighting::Direct,
-		| FetchSource::Notary => conduwuit_mtxdb::server_keys::KeySighting::Notary,
-	};
+	let observed = observed_keys(&new_keys);
+	let sighting = source.sighting();
 	let update = conduwuit_mtxdb::server_keys::KeyUpdate {
 		origin: origin.as_bytes(),
 		sighting,

@@ -1,4 +1,9 @@
-use std::{borrow::Borrow, collections::HashMap, iter::once, time::Duration};
+use std::{
+	borrow::Borrow,
+	collections::{BTreeSet, HashMap},
+	iter::once,
+	time::Duration,
+};
 
 use conduwuit::{
 	Err, PduCount, Result, debug, debug_info, debug_warn, err, error, info,
@@ -869,6 +874,33 @@ async fn join_room_by_id_helper_remote_process(
 
 	if !auth_check {
 		return Err!(Request(Forbidden("Auth check failed")));
+	}
+
+	// The validated send_join state and auth chain become local authorization
+	// context when the state root is published below. Pin their signing bodies
+	// first: later timeline promotion also pins, but it happens after publishing
+	// this state and currently logs promotion failures without undoing the join.
+	let mut pin_event_ids = BTreeSet::new();
+	for event_id in &outlier_event_ids {
+		if !pin_event_ids.insert(event_id.clone()) {
+			continue;
+		}
+		let value = services
+			.rooms
+			.outlier
+			.get_outlier_pdu_json(event_id)
+			.map_err(|error| {
+				err!(Database("Cannot read validated send_join event {event_id}: {error}"))
+			})?;
+		services
+			.server_keys
+			.pin_accepted_event(event_id, &value, &room_version_id)
+			.await
+			.map_err(|error| {
+				err!(Database(
+					"Cannot retain signing keys for send_join event {event_id}: {error}"
+				))
+			})?;
 	}
 
 	let mut entries = Vec::with_capacity(state.len());

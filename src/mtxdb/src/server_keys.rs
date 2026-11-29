@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use mtxdb::server_keys as native;
 pub use mtxdb::server_keys::{
 	KeyIssue, KeyIssueKind, KeyLimits, KeyMerge, KeySighting, KeyTier, KeyUpdate, ObservedKey,
-	PinnedKey, ServerKey, key_digest,
+	PinEvidence, PinnedKey, ServerKey, key_digest,
 };
 
 use crate::keys::{derive_id, legacy_server_key_record_id, server_key_record_id};
@@ -187,6 +187,37 @@ impl ServerKeysAdapter {
 		keys: &[PinnedKey],
 	) -> Result<(), StorageError> {
 		native::pin_event_keys(self.store.database(), event_id, keys)?;
+		self.store.sync(ShardType::ServerInfo)
+	}
+
+	/// Pin the exact key bodies an event depends on, proving a body that has no
+	/// retained signed payload from one of the freshly fetched `evidence`
+	/// responses, then sync.
+	///
+	/// The evidence is stored in the same transaction as the pin and is not
+	/// subject to the signed-payload limit. `NotFound` means a body is in
+	/// neither the retained history, the pending copies nor `evidence`; nothing
+	/// was pinned.
+	pub fn pin_event_keys_with_evidence(
+		&self,
+		event_id: &[u8],
+		keys: &[PinnedKey],
+		evidence: &[PinEvidence<'_>],
+	) -> Result<(), StorageError> {
+		native::pin_event_keys_with_evidence(self.store.database(), event_id, keys, evidence)?;
+		self.store.sync(ShardType::ServerInfo)
+	}
+
+	/// The bodies an event still pins.
+	pub fn read_event_pins(&self, event_id: &[u8]) -> Result<Vec<PinnedKey>, StorageError> {
+		native::read_event_pins(self.store.database().server_info(), event_id)
+			.map(|pins| pins.into_iter().collect())
+	}
+
+	/// Drop the pins of an event that will not be accepted, and sync. A body
+	/// stays pinned while another event references it.
+	pub fn release_event_keys(&self, event_id: &[u8]) -> Result<(), StorageError> {
+		native::release_event_keys(self.store.database(), event_id)?;
 		self.store.sync(ShardType::ServerInfo)
 	}
 

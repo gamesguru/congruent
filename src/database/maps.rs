@@ -19,6 +19,7 @@ const MAP_NAMES: &[&str] = &[
 	"deviceleftid_userid",
 	"disabledroomids",
 	"email_localpart",
+	"event_handler_deferred_pins",
 	"eventid_metadata",
 	"eventid_pduid",
 	"fallbackkeyid_fallbackkey",

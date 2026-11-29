@@ -1,4 +1,5 @@
 mod acl_check;
+mod deferred_pin;
 pub(crate) mod extremities;
 mod fetch_and_handle_outliers;
 mod fetch_prev;
@@ -25,19 +26,30 @@ use std::{
 
 use async_trait::async_trait;
 use conduwuit::{
-	Err, Event, Result, RoomVersion, Server, SyncRwLock,
+	Err, Event, Result, RoomVersion, Server, SyncRwLock, debug_warn,
 	utils::{MutexMap, stream::ReadyExt},
 };
-use futures::StreamExt;
+use database::Map;
+use futures::{FutureExt, StreamExt, pin_mut};
 pub use handle_outlier_pdu::AuthRecoveryStage;
 use slipstream::{
 	OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, RoomVersionId,
 	events::room::create::RoomCreateEventContent,
 };
+use tokio::sync::Notify;
 
 use crate::{Dep, globals, rooms, sending, server_keys};
 
+struct Data {
+	/// Events deferred because their key evidence could not be pinned yet.
+	deferred_pins: Arc<Map>,
+	/// Serializes the queue capacity check with insertion.
+	deferred_pin_lock: async_lock::Mutex<()>,
+}
+
 pub struct Service {
+	db: Data,
+	interrupt: Notify,
 	pub mutex_federation: RoomMutexMap,
 	/// Coalesces recovery attempts for the same state snapshot anchor.
 	fetch_state_mutex: MutexMap<OwnedEventId, ()>,
@@ -110,6 +122,11 @@ type StateIdsResponse =
 impl crate::Service for Service {
 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
+			db: Data {
+				deferred_pins: args.db["event_handler_deferred_pins"].clone(),
+				deferred_pin_lock: async_lock::Mutex::new(()),
+			},
+			interrupt: Notify::new(),
 			mutex_federation: RoomMutexMap::new(),
 			fetch_state_mutex: MutexMap::new(),
 			fetch_state_cache: dashmap::DashMap::new(),
@@ -151,6 +168,30 @@ impl crate::Service for Service {
 
 		Ok(())
 	}
+
+	async fn worker(self: Arc<Self>) -> Result<()> {
+		// The first pass runs soon after startup so a restart does not delay
+		// evidence that was recorded just before it.
+		let mut delay = Duration::from_secs(10);
+		loop {
+			let interrupt = self.interrupt.notified();
+			let tick = async move { smol::Timer::after(delay).await };
+			pin_mut!(interrupt, tick);
+			futures::select_biased! {
+				() = interrupt.fuse() => break,
+				_ = tick.fuse() => (),
+			}
+			delay = Duration::from_secs(30);
+
+			if let Err(error) = self.retry_deferred_pins().await {
+				debug_warn!("Deferred key-pin retry pass failed: {error}");
+			}
+		}
+
+		Ok(())
+	}
+
+	fn interrupt(&self) { self.interrupt.notify_one(); }
 
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }

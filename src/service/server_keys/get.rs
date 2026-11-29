@@ -531,6 +531,7 @@ fn max_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 fn eligible_key_bodies(
 	history: &[RetainedKeyBody],
 	pending: Vec<ServerSigningKeys>,
+	fresh: &[super::KeyPinEvidence],
 	key_id: &ServerSigningKeyId,
 	native: Option<([u8; 32], Option<u64>)>,
 	event_ts: MilliSecondsSinceUnixEpoch,
@@ -548,6 +549,21 @@ fn eligible_key_bodies(
 	}
 	for keys in pending {
 		merge_signed_keys(&mut merged, keys);
+	}
+	for offer in fresh {
+		for observation in offer
+			.observed
+			.iter()
+			.filter(|observation| observation.key_id == key_id.as_str().as_bytes())
+		{
+			merge_retained_key_body(
+				&mut merged,
+				key_id.to_owned(),
+				Base64::new(observation.key.clone()),
+				Some(observation.valid_until_ts),
+				observation.expired_ts,
+			);
+		}
 	}
 
 	merged
@@ -629,6 +645,7 @@ fn pending_signing_keys(
 /// Returns no candidates if the history or the stored key record cannot be
 /// read, since either may record a retirement. Unreadable pending copies are
 /// left out, like expired ones, so they cannot block the durable sources.
+/// Bodies in freshly fetched `evidence` from `origin` are candidates too.
 #[implement(super::Service)]
 pub(super) fn retained_event_key_bodies(
 	&self,
@@ -636,6 +653,7 @@ pub(super) fn retained_event_key_bodies(
 	key_id: &ServerSigningKeyId,
 	event_ts: MilliSecondsSinceUnixEpoch,
 	validity_policy: ValidUntilPolicy,
+	evidence: &[super::KeyPinEvidence],
 ) -> Vec<Base64> {
 	// Pending before history: a pin that moves a copy between the two reads
 	// then leaves it visible in at least one, once the cache has been cleared.
@@ -664,6 +682,11 @@ pub(super) fn retained_event_key_bodies(
 	eligible_key_bodies(
 		history.by_key.get(key_id).map_or(&[][..], Vec::as_slice),
 		pending,
+		&evidence
+			.iter()
+			.filter(|offer| offer.origin.as_str() == origin.as_str())
+			.cloned()
+			.collect::<Vec<_>>(),
 		key_id,
 		native.map(|key| (key.digest, key.retirement_ts())),
 		event_ts,
@@ -1060,6 +1083,7 @@ mod tests {
 		eligible_key_bodies(
 			history,
 			pending,
+			&[],
 			&key_id(),
 			native,
 			MilliSecondsSinceUnixEpoch(event_ts),

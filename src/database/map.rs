@@ -233,6 +233,27 @@ impl Map {
 		self.write(key, value);
 	}
 
+	/// Write a value and return storage errors to the caller instead of
+	/// panicking. Use this when a failed write must change the operation's
+	/// outcome (for example, when persisting a deferred event).
+	pub fn try_put<K, V>(&self, key: K, value: V) -> Result
+	where
+		K: DbKey + Debug,
+		V: DbKey,
+	{
+		let mut kb = KeyBuf::new();
+		let key = ser::serialize(&mut kb, key)?.to_vec();
+		let mut vb = ValBuf::new();
+		let value = ser::serialize(&mut vb, value)?.to_vec();
+		self.db.commit_batch(vec![batch::DbOp::Insert {
+			map_name: self.name,
+			key: key.clone(),
+			value,
+		}])?;
+		self.watchers.wake(&key);
+		Ok(())
+	}
+
 	pub fn insert<K, V>(&self, key: &K, value: V)
 	where
 		K: AsRef<[u8]> + ?Sized,
@@ -308,6 +329,19 @@ impl Map {
 		K: AsRef<[u8]> + ?Sized + Debug,
 	{
 		self.remove_raw(key.as_ref());
+	}
+
+	/// Remove a value and return storage errors to the caller instead of
+	/// panicking.
+	pub fn try_remove<K>(&self, key: &K) -> Result
+	where
+		K: AsRef<[u8]> + ?Sized + Debug,
+	{
+		let key = key.as_ref();
+		self.db
+			.commit_batch(vec![batch::DbOp::Remove { map_name: self.name, key: key.to_vec() }])?;
+		self.watchers.wake(key);
+		Ok(())
 	}
 
 	pub fn remove_raw(&self, key: &[u8]) {

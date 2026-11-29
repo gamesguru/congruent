@@ -288,6 +288,18 @@ pub(super) async fn verify_with_retained_key_bodies(
 	room_version: &RoomVersionId,
 	base_keys: &super::PubKeyMap,
 ) -> Option<(Verified, super::PubKeyMap)> {
+	self.verify_with_retained_key_bodies_and_evidence(event, room_version, base_keys, &[])
+		.await
+}
+
+#[implement(super::Service)]
+pub(super) async fn verify_with_retained_key_bodies_and_evidence(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	base_keys: &super::PubKeyMap,
+	evidence: &[super::KeyPinEvidence],
+) -> Option<(Verified, super::PubKeyMap)> {
 	use slipstream::signatures::required_keys;
 
 	let required = required_keys(event, room_version).ok()?;
@@ -310,9 +322,13 @@ pub(super) async fn verify_with_retained_key_bodies(
 			{
 				bodies.push(current);
 			}
-			for body in
-				self.retained_event_key_bodies(&origin, &key_id, event_ts, validity_policy)
-			{
+			for body in self.retained_event_key_bodies(
+				&origin,
+				&key_id,
+				event_ts,
+				validity_policy,
+				evidence,
+			) {
 				if !bodies.contains(&body) {
 					bodies.push(body);
 				}
