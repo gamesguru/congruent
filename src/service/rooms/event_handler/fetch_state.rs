@@ -304,6 +304,7 @@ where
 		return Err(last_err);
 		}
 	};
+	info!(%event_id, "fetch_state: TRACE inserting ids cache");
 	self.fetch_state_ids_cache.insert(
 		cache_key.clone(),
 		(
@@ -312,6 +313,7 @@ where
 			fetched_unknown_events.clone(),
 		),
 	);
+	info!(%event_id, "fetch_state: TRACE inserted ids cache");
 	if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES
 		&& let Some(evict) = self
 			.fetch_state_ids_cache
@@ -324,9 +326,12 @@ where
 	// Recursive auth/state validation below can call fetch_state again for
 	// this anchor. Release the singleflight lock now that the immutable remote
 	// response is cached, before doing any work that can recurse.
+	info!(%event_id, "fetch_state: TRACE dropping fetch guard");
 	drop(_fetch_guard);
+	info!(%event_id, "fetch_state: TRACE dropped fetch guard");
 
 	let room_version_id = self.services.state.get_room_version(room_id).await?;
+	info!(%event_id, "fetch_state: TRACE got room version");
 	// Reconstruct unknown_events
 	let mut unknown_events = Vec::new();
 	let mut validated_raw_events = Vec::new();
@@ -342,10 +347,12 @@ where
 			}
 		}
 	}
+	info!(%event_id, "fetch_state: TRACE acquiring event pubkeys");
 	self.services
 		.server_keys
 		.acquire_events_pubkeys(validated_raw_events.iter())
 		.await;
+	info!(%event_id, "fetch_state: TRACE acquired event pubkeys");
 
 	debug!(
 		"fetch_state: {} newly missing events fetched successfully",
