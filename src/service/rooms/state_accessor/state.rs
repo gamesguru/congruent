@@ -127,9 +127,14 @@ pub async fn state_contains_type_hamt(
 		return false;
 	};
 	let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
+	let mut found = false;
 	root_node
-		.any_entry(&mut resolver, &mut |(ty, _), _| Ok(*ty == event_type))
-		.unwrap_or(false)
+		.visit_entries(&mut resolver, &mut |(ty, _), _| {
+			found |= ty == &event_type;
+			Ok::<(), std::convert::Infallible>(())
+		})
+		.is_ok()
+		&& found
 }
 
 #[implement(super::Service)]
@@ -343,6 +348,9 @@ pub fn state_added_hamt(
 	>(&root_a, &root_b, &mut resolver)
 	.map_err(|e| match e {
 		| rezzy::hamt::delta::HamtTraversalError::Resolve(inner) => inner,
+		| rezzy::hamt::delta::HamtTraversalError::CorruptNode(reason) => {
+			err!(error!("HAMT diff found corrupt node: {reason}"))
+		},
 		| rezzy::hamt::delta::HamtTraversalError::MaxDepthExceeded { depth } => {
 			err!(error!("HAMT diff exceeded max depth at {depth}"))
 		},
@@ -386,7 +394,7 @@ pub fn load_state_hamt_leaves(
 	root_node
 		.visit_entries(&mut resolver, &mut |key, value| {
 			leaves.push((key.clone(), value.clone()));
-			Ok(())
+			Ok::<(), std::convert::Infallible>(())
 		})
 		.map_err(|e| err!(error!("HAMT visit failed: {e:?}")))?;
 	Ok(leaves)

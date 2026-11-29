@@ -136,7 +136,7 @@ impl EventAdapter {
 		event_id: &[u8],
 	) -> Result<Vec<Vec<u8>>, StorageError> {
 		Ok(CsrAdjacency::new(utf8(room_id, "room id")?)
-			.prev_of(self.store.database(), utf8(event_id, "event id")?)?
+			.prev_of(self.store.database().as_ref(), utf8(event_id, "event id")?)?
 			.map_or_else(Vec::new, edge_bytes))
 	}
 
@@ -159,7 +159,7 @@ impl EventAdapter {
 		event_id: &[u8],
 	) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
 		Ok(CsrAdjacency::new(utf8(room_id, "room id")?)
-			.auth_of(self.store.database(), utf8(event_id, "event id")?)?
+			.auth_of(self.store.database().as_ref(), utf8(event_id, "event id")?)?
 			.map(edge_bytes))
 	}
 
@@ -192,7 +192,7 @@ impl EventAdapter {
 		event_id: &[u8],
 	) -> Result<Vec<Vec<u8>>, StorageError> {
 		let adjacency = CsrAdjacency::new(utf8(room_id, "room id")?);
-		let db = self.store.database();
+		let db = self.store.database().as_ref();
 		let start = utf8(event_id, "event id")?;
 		let mut seen: HashSet<String> = HashSet::new();
 		seen.insert(start.to_owned());
@@ -232,7 +232,7 @@ impl EventAdapter {
 	) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
 		let room_name = utf8(room_id, "room id")?;
 		let room = RoomAuth::new(room_name);
-		let db = self.store.database();
+		let db = self.store.database().as_ref();
 		let snapshot = room.snapshot(db).map_err(auth_error)?;
 		let mut union = None;
 		for event_id in event_ids {
@@ -302,7 +302,7 @@ impl EventAdapter {
 		event_id: &[u8],
 	) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
 		let room = RoomAuth::new(utf8(room_id, "room id")?);
-		match room.auth_chain(self.store.database(), utf8(event_id, "event id")?) {
+		match room.auth_chain(self.store.database().as_ref(), utf8(event_id, "event id")?) {
 			| Ok(chain) => Ok(Some(edge_bytes(chain))),
 			| Err(
 				RoomAuthError::UnknownEvent { .. }
@@ -344,7 +344,7 @@ impl EventAdapter {
 			}
 			retry_stale(|| {
 				adjacency
-					.record_events(self.store.database(), &records)
+					.record_events(self.store.database().as_ref(), &records)
 					.map(drop)
 			})?;
 		}

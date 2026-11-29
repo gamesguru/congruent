@@ -79,8 +79,7 @@ fn bench_hamt_point_lookups(measure_iters: bool) {
 		let lattice = rezzy::incremental::LtHash::default();
 
 		let (_root_handle, root_node) =
-			rezzy::hamt::build_hamt_root_handle(&structural_key, &lattice, entries)
-				.expect("failed to build benchmark HAMT tree");
+			rezzy::hamt::build_hamt_root_handle(&structural_key, &lattice, entries);
 
 		let mut node_map = NodeMap::new();
 		collect_nodes(&root_node, &mut node_map);
@@ -120,8 +119,7 @@ fn bench_hamt_delta_isolation(measure_iters: bool) {
 	let base_lattice = rezzy::incremental::LtHash::default();
 
 	let (_base_root_handle, base_root_node) =
-		rezzy::hamt::build_hamt_root_handle(&structural_key, &base_lattice, base_entries.clone())
-			.expect("failed to build base HAMT tree");
+		rezzy::hamt::build_hamt_root_handle(&structural_key, &base_lattice, base_entries.clone());
 
 	for &delta_count in &delta_sizes {
 		let mut new_entries = base_entries.clone();
@@ -134,8 +132,7 @@ fn bench_hamt_delta_isolation(measure_iters: bool) {
 		}
 
 		let (_new_root_handle, new_root_node) =
-			rezzy::hamt::build_hamt_root_handle(&structural_key, &base_lattice, new_entries)
-				.expect("failed to build new HAMT tree");
+			rezzy::hamt::build_hamt_root_handle(&structural_key, &base_lattice, new_entries);
 
 		let mut combined_nodes = NodeMap::new();
 		collect_nodes(&base_root_node, &mut combined_nodes);
@@ -158,12 +155,9 @@ fn bench_hamt_delta_isolation(measure_iters: bool) {
 					.expect("node must exist in combined map"))
 			};
 
-			let lattice = rezzy::incremental::LtHash::default();
-			let res = rezzy::hamt::delta::isolate_delta::<u64, u64, _, std::convert::Infallible>(
+			let res = rezzy::hamt::delta::diff_hamt_nodes::<u64, u64, _, std::convert::Infallible>(
 				&base_root_node,
-				&lattice,
 				&new_root_node,
-				&lattice,
 				&mut resolver,
 			);
 			let _ = black_box(res);

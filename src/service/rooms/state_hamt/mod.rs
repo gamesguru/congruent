@@ -106,7 +106,7 @@ impl Service {
 /// same key the same way. Every build, mutation and lookup goes through it.
 #[must_use]
 pub fn route(structural_key: &[u8], key: &StateHamtKey) -> rezzy::hamt::StructuralHash {
-	rezzy::hamt::canonical_key_path_hash(structural_key, key)
+	rezzy::hamt::key_path_hash(structural_key, key)
 }
 
 /// Builds a room's state tree from `entries`, with its root handle.
@@ -114,13 +114,11 @@ pub fn build_root<I>(
 	structural_key: &[u8],
 	lattice: &rezzy::incremental::LtHash,
 	entries: I,
-) -> std::result::Result<(rezzy::hamt::RootHandle, Arc<StateHamtNode>), rezzy::hamt::HamtBuildError>
+) -> std::result::Result<(rezzy::hamt::RootHandle, Arc<StateHamtNode>), std::convert::Infallible>
 where
 	I: IntoIterator<Item = (StateHamtKey, StateHamtValue)>,
 {
-	let root = rezzy::hamt::build_hamt_with_key_hash(structural_key, entries, |key| {
-		route(structural_key, key)
-	})?;
+	let root = rezzy::hamt::build_hamt(structural_key, entries);
 	Ok((rezzy::hamt::RootHandle::from_lthash(root.structural_hash, lattice), root))
 }
 
@@ -135,14 +133,7 @@ pub fn persist_mutation<F, E>(
 where
 	F: rezzy::hamt::NodeResolver<StateHamtKey, StateHamtValue, E>,
 {
-	rezzy::hamt::persist_mutation_with_key_hash(
-		prev_root,
-		structural_key,
-		key,
-		value,
-		|key| route(structural_key, key),
-		resolver,
-	)
+	rezzy::hamt::persist_mutation(prev_root, structural_key, key, value, resolver)
 }
 
 /// Applies a batch of leaf mutations, publishing one final root.
@@ -156,8 +147,7 @@ where
 	I: IntoIterator<Item = (StateHamtKey, Option<StateHamtValue>)>,
 	F: rezzy::hamt::NodeResolver<StateHamtKey, StateHamtValue, E>,
 {
-	rezzy::hamt::HamtMutator::new(|key: &StateHamtKey| route(structural_key, key), resolver)
-		.persist_mutations(prev_root, structural_key, mutations)
+	rezzy::hamt::persist_mutations(prev_root, structural_key, mutations, resolver)
 }
 
 /// Looks up the leaf value for `key`.
@@ -170,7 +160,7 @@ pub fn search<F, E>(
 where
 	F: rezzy::hamt::NodeResolver<StateHamtKey, StateHamtValue, E>,
 {
-	root.search_with_key_hash(key, |key| route(structural_key, key), resolver)
+	root.search(structural_key, key, resolver)
 }
 
 /// Computes the structural key for a room's state HAMT.

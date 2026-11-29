@@ -369,20 +369,21 @@ impl Service {
 		};
 
 		let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
-		let lattice = rezzy::incremental::LtHash::default();
-		let (added, removed): HamtDelta =
-			rezzy::hamt::delta::isolate_delta::<
-				rooms::state_hamt::StateHamtKey,
-				rooms::state_hamt::StateHamtValue,
-				_,
-				conduwuit::Error,
-			>(&old_node, &lattice, &new_node, &lattice, &mut resolver)
-			.map_err(|e| match e {
-				| rezzy::hamt::delta::HamtTraversalError::Resolve(inner) => inner,
-				| rezzy::hamt::delta::HamtTraversalError::MaxDepthExceeded { depth } => {
-					err!(error!("HAMT diff exceeded max depth at {depth}"))
-				},
-			})?;
+		let (added, removed): HamtDelta = rezzy::hamt::delta::diff_hamt_nodes::<
+			rooms::state_hamt::StateHamtKey,
+			rooms::state_hamt::StateHamtValue,
+			_,
+			conduwuit::Error,
+		>(&old_node, &new_node, &mut resolver)
+		.map_err(|e| match e {
+			| rezzy::hamt::delta::HamtTraversalError::Resolve(inner) => inner,
+			| rezzy::hamt::delta::HamtTraversalError::CorruptNode(reason) => {
+				err!(error!("HAMT diff found corrupt node: {reason}"))
+			},
+			| rezzy::hamt::delta::HamtTraversalError::MaxDepthExceeded { depth } => {
+				err!(error!("HAMT diff exceeded max depth at {depth}"))
+			},
+		})?;
 
 		// Only membership, encryption and space-child changes feed the caches.
 		let relevant = |(event_type, _): &rooms::state_hamt::StateHamtKey| {
