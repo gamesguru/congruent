@@ -1,6 +1,6 @@
 use std::{
 	collections::{HashMap, hash_map},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use conduwuit::{
@@ -17,6 +17,8 @@ use slipstream::{
 use crate::rooms::{pdu_metadata::RejectionCode, short::ShortStateKey};
 
 const SIGNATURE_VERIFICATION_CONCURRENCY: usize = 64;
+const FETCHED_STATE_SNAPSHOT_TTL: Duration = Duration::from_secs(30);
+const MAX_FETCHED_STATE_SNAPSHOTS: usize = 256;
 
 /// Redact (when verification only matched signatures), re-attach `unsigned`,
 /// and parse one verified event.
@@ -73,6 +75,24 @@ pub(crate) async fn fetch_state<Pdu>(
 where
 	Pdu: Event + Send + Sync,
 {
+	// State at an event ID is immutable. Coalesce concurrent recovery for that
+	// anchor, then reuse its recently fetched snapshot for other events that
+	// share the same missing predecessor.
+	let _fetch_guard = self.fetch_state_mutex.lock(event_id).await;
+	let cache_key = (room_id.to_owned(), event_id.to_owned());
+	if let Some(cached) = self.fetch_state_cache.get(&cache_key) {
+		if cached.0.elapsed() < FETCHED_STATE_SNAPSHOT_TTL {
+			return Ok(Some(cached.1.clone()));
+		}
+	}
+	let expired = self
+		.fetch_state_cache
+		.get(&cache_key)
+		.is_some_and(|cached| cached.0.elapsed() >= FETCHED_STATE_SNAPSHOT_TTL);
+	if expired {
+		self.fetch_state_cache.remove(&cache_key);
+	}
+
 	let mut pool = self.build_server_pool(room_id, origin, 5).await;
 	let mut last_err = err!(Request(NotFound("No server could provide /state")));
 
@@ -551,6 +571,18 @@ where
 
 	if state.get(&create_shortstatekey).map(AsRef::as_ref) != Some(create_event.event_id()) {
 		return Err!(Database("Incoming event refers to wrong create event."));
+	}
+
+	self.fetch_state_cache
+		.insert(cache_key.clone(), (Instant::now(), state.clone()));
+	if self.fetch_state_cache.len() > MAX_FETCHED_STATE_SNAPSHOTS
+		&& let Some(evict) = self
+			.fetch_state_cache
+			.iter()
+			.find(|entry| entry.key() != &cache_key)
+			.map(|entry| entry.key().clone())
+	{
+		self.fetch_state_cache.remove(&evict);
 	}
 
 	Ok(Some(state))
