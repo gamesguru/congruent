@@ -1303,11 +1303,39 @@ mod tests {
 		let origin: OwnedServerName = "origin.example".try_into().unwrap();
 		let key_id: OwnedServerSigningKeyId = "ed25519:test".try_into().unwrap();
 		let body = Base64::new(vec![42_u8; 32]);
+		let now = MilliSecondsSinceUnixEpoch::now().0;
+		let valid_until_ts = now.saturating_add(60_000);
+		let mut response =
+			ServerSigningKeys::new(origin.clone(), MilliSecondsSinceUnixEpoch(valid_until_ts));
+		response
+			.verify_keys
+			.insert(key_id.clone(), VerifyKey::new(body.clone()));
+		let raw = Raw::new(&response).unwrap();
+		let observed = [ObservedKey {
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			key: body.as_bytes().to_vec(),
+			valid_until_ts,
+			expired_ts: None,
+		}];
+		adapter
+			.update(&KeyUpdate {
+				origin: origin.as_bytes(),
+				sighting: KeySighting::Notary,
+				source: b"notary",
+				observed: &observed,
+				now_ms: now,
+				notary: Some(raw.get().as_bytes()),
+				promotion_window_ms: 1_000,
+				snapshot: false,
+				limits: KeyLimits::default(),
+			})
+			.unwrap();
 		let room_id = slipstream::RoomId::parse("!room:origin.example").unwrap();
 		let event_id = EventId::parse("$retained:origin.example").unwrap();
 		let pdu: CanonicalJsonObject = slipstream::codec::from_str(
 			r#"{"auth_events":[],"content":{"creator":"@a:origin.example","room_version":"12"},
-				"depth":1,"origin_server_ts":1,"prev_events":[],"room_id":"!room:origin.example",
+				"depth":1,"hashes":{"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+				"origin_server_ts":1,"prev_events":[],"room_id":"!room:origin.example",
 				"sender":"@a:origin.example","type":"m.room.create"}"#,
 		)
 		.unwrap();
@@ -1384,7 +1412,8 @@ mod tests {
 		let event_id = EventId::parse("$purged:origin.example").unwrap();
 		let pdu: CanonicalJsonObject = slipstream::codec::from_str(
 			r#"{"auth_events":[],"content":{"creator":"@a:origin.example","room_version":"12"},
-				"depth":1,"origin_server_ts":1,"prev_events":[],"room_id":"!room:origin.example",
+				"depth":1,"hashes":{"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+				"origin_server_ts":1,"prev_events":[],"room_id":"!room:origin.example",
 				"sender":"@a:origin.example","type":"m.room.create"}"#,
 		)
 		.unwrap();
