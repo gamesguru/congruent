@@ -726,14 +726,23 @@ async fn join_room_by_id_helper_remote_process(
 		.lock(room_id)
 		.await;
 	let state_lock = services.rooms.state.mutex.lock(room_id).await;
-	if services
+	// Recheck authoritative room state after waiting for both locks. The
+	// participation cache is updated immediately before the state-root pointer;
+	// if installing that pointer failed in a previous join, the cache may say
+	// joined even though the current state still lacks this membership event.
+	match services
 		.rooms
-		.state_cache
-		.is_joined(sender_user, room_id)
+		.state_accessor
+		.get_member(room_id, sender_user)
 		.await
 	{
-		info!(%sender_user, %room_id, "Join completed while send_join response was being validated");
-		return Ok(());
+		| Ok(membership) if membership.membership == MembershipState::Join => {
+			info!(%sender_user, %room_id, "Join completed while send_join response was being validated");
+			return Ok(());
+		},
+		| Ok(_) => (),
+		| Err(error) if error.is_not_found() => (),
+		| Err(error) => return Err(error),
 	}
 
 	let prewritten_create_event = persist_send_join_create_event(

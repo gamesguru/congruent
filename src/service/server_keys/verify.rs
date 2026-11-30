@@ -506,14 +506,17 @@ where
 #[cfg(test)]
 mod tests {
 	use slipstream::{
-		CanonicalJsonObject, OwnedServerSigningKeyId, RoomVersionId, ServerName,
+		CanonicalJsonObject, CanonicalJsonValue, OwnedServerSigningKeyId, RoomVersionId,
+		ServerName,
 		signatures::{Ed25519KeyPair, hash_and_sign_event},
 		sswire::Base64,
 	};
 
 	use super::{body_verifies_signature, redacted_for_signature_check};
 
-	fn signed_event() -> (CanonicalJsonObject, Ed25519KeyPair, OwnedServerSigningKeyId) {
+	fn signed_event(
+		room_version: &RoomVersionId,
+	) -> (CanonicalJsonObject, Ed25519KeyPair, OwnedServerSigningKeyId) {
 		let der = Ed25519KeyPair::generate().unwrap();
 		let pair = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
 		let key_id =
@@ -526,19 +529,26 @@ mod tests {
 				"content":{"msgtype":"m.text","body":"hello"},"extra":true}"#,
 		)
 		.unwrap();
-		hash_and_sign_event("origin.example", &pair, &mut event, &RoomVersionId::V12).unwrap();
+		if matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2) {
+			event.insert(
+				"event_id".to_owned(),
+				CanonicalJsonValue::String("$event:origin.example".into()),
+			);
+		}
+		hash_and_sign_event("origin.example", &pair, &mut event, room_version).unwrap();
 		let other_der = Ed25519KeyPair::generate().unwrap();
 		let other = Ed25519KeyPair::from_der(&other_der, "other".to_owned()).unwrap();
-		hash_and_sign_event("relay.example", &other, &mut event, &RoomVersionId::V12).unwrap();
+		hash_and_sign_event("relay.example", &other, &mut event, room_version).unwrap();
 		(event, pair, key_id)
 	}
 
 	#[test]
 	fn matching_body_verifies_redacted_signature_without_relay_keys() {
-		let (event, pair, key_id) = signed_event();
+		let room_version = RoomVersionId::V12;
+		let (event, pair, key_id) = signed_event(&room_version);
 		let origin = ServerName::parse("origin.example").unwrap();
 		let redacted =
-			redacted_for_signature_check(&event, &RoomVersionId::V12, &origin, &key_id).unwrap();
+			redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
 		assert!(body_verifies_signature(
 			&redacted,
 			&origin,
@@ -549,10 +559,11 @@ mod tests {
 
 	#[test]
 	fn another_body_does_not_verify_the_signature() {
-		let (event, _pair, key_id) = signed_event();
+		let room_version = RoomVersionId::V12;
+		let (event, _pair, key_id) = signed_event(&room_version);
 		let origin = ServerName::parse("origin.example").unwrap();
 		let redacted =
-			redacted_for_signature_check(&event, &RoomVersionId::V12, &origin, &key_id).unwrap();
+			redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
 		let der = Ed25519KeyPair::generate().unwrap();
 		let other = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
 		assert!(!body_verifies_signature(
@@ -561,5 +572,22 @@ mod tests {
 			&key_id,
 			&Base64::new(other.public_key().to_vec()),
 		));
+	}
+
+	#[test]
+	fn v1_and_v2_signatures_keep_the_event_id() {
+		for room_version in [RoomVersionId::V1, RoomVersionId::V2] {
+			let (event, pair, key_id) = signed_event(&room_version);
+			let origin = ServerName::parse("origin.example").unwrap();
+			let redacted =
+				redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
+			assert_eq!(redacted.get("event_id"), event.get("event_id"));
+			assert!(body_verifies_signature(
+				&redacted,
+				&origin,
+				&key_id,
+				&Base64::new(pair.public_key().to_vec()),
+			));
+		}
 	}
 }
