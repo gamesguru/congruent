@@ -403,7 +403,7 @@ fn redacted_for_signature_check(
 	let mut redacted: CanonicalJsonObject = slipstream::codec::from_str(&redacted).ok()?;
 	// `verify_json` skips signatures it has no key for, but it errors if none
 	// match. Keep only the signature this payload-backed candidate proves, so
-	// the check cannot succeed on a different signer's key.
+	// the check stays scoped even if `keys` ever carries more than one signer.
 	let mut origin_signatures = CanonicalJsonObject::new();
 	origin_signatures.insert(key_id.to_string(), signature);
 	let mut signatures = CanonicalJsonObject::new();
