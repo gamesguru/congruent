@@ -348,24 +348,17 @@ pub async fn server_request_rollover_coalesced(
 	}
 }
 
-/// MSC4499 "Corroboration tier" retired-key eviction ordering: given the
-/// full retired-key set for a remote server and the subset of those key IDs
-/// we've independently corroborated (previously observed active), returns
-/// the key IDs to evict to bring the set down to `cap` entries.
-///
-/// Corroborated bindings are retained ahead of uncorroborated ones
-/// regardless of raw recency; within each tier, the most-recently-retired
-/// bindings are retained first (ties broken by key ID, ascending, so a
-/// smaller identifier wins the tie). This recomputes the full retained set
-/// from scratch every call rather than only comparing new candidates
-/// against the existing tail, so the result is deterministic regardless of
-/// arrival order.
+/// Retired-key eviction ordering: return the key IDs to evict to bring the
+/// unpinned set down to `cap` entries. Keep the most-recently-retired keys
+/// first, breaking ties by key ID in ascending order. Prior appearance in an
+/// active `verify_keys` entry does not protect a key; only an event pin does.
+/// Recompute the full retained set on each call so the result is deterministic
+/// regardless of arrival order.
 ///
 /// A no-op (empty result) if `old_verify_keys.len() <= cap`.
 #[cfg(test)]
 fn select_old_verify_keys_to_evict(
 	old_verify_keys: &BTreeMap<OwnedServerSigningKeyId, OldVerifyKey>,
-	corroborated: &std::collections::BTreeSet<OwnedServerSigningKeyId>,
 	cap: usize,
 ) -> Vec<OwnedServerSigningKeyId> {
 	if old_verify_keys.len() <= cap {
@@ -385,15 +378,10 @@ fn select_old_verify_keys_to_evict(
 				.then_with(|| id_a.cmp(id_b))
 		};
 
-	let (mut corroborated_ovks, mut uncorroborated_ovks): (Vec<_>, Vec<_>) = old_verify_keys
-		.iter()
-		.partition(|(id, _)| corroborated.contains(*id));
-	corroborated_ovks.sort_by(by_recency);
-	uncorroborated_ovks.sort_by(by_recency);
-
-	corroborated_ovks
+	let mut retired: Vec<_> = old_verify_keys.iter().collect();
+	retired.sort_by(by_recency);
+	retired
 		.into_iter()
-		.chain(uncorroborated_ovks)
 		.skip(cap)
 		.map(|(id, _)| id.to_owned())
 		.collect()
@@ -1179,8 +1167,6 @@ fn payload_is_new(existing: &[Vec<u8>], incoming: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::BTreeSet;
-
 	use slipstream::{MilliSecondsSinceUnixEpoch, OwnedServerSigningKeyId, sswire::Base64};
 
 	use super::{
@@ -1216,8 +1202,8 @@ mod tests {
 		ovks.insert(key_id("a"), old_verify_key(100));
 		ovks.insert(key_id("b"), old_verify_key(200));
 
-		assert!(select_old_verify_keys_to_evict(&ovks, &BTreeSet::new(), 2).is_empty());
-		assert!(select_old_verify_keys_to_evict(&ovks, &BTreeSet::new(), 5).is_empty());
+		assert!(select_old_verify_keys_to_evict(&ovks, 2).is_empty());
+		assert!(select_old_verify_keys_to_evict(&ovks, 5).is_empty());
 	}
 
 	#[test]
@@ -1227,46 +1213,33 @@ mod tests {
 		ovks.insert(key_id("middle"), old_verify_key(200));
 		ovks.insert(key_id("newest"), old_verify_key(300));
 
-		let evicted = select_old_verify_keys_to_evict(&ovks, &BTreeSet::new(), 2);
+		let evicted = select_old_verify_keys_to_evict(&ovks, 2);
 		assert_eq!(evicted, vec![key_id("oldest")]);
 	}
 
 	#[test]
-	fn evict_prefers_evicting_uncorroborated_over_older_corroborated() {
+	fn previously_active_keys_do_not_get_eviction_priority() {
 		let mut ovks = BTreeMap::new();
-		// Corroborated, but far older than the uncorroborated entries below --
-		// MSC4499 requires it survive ahead of them anyway.
+		// Previously active, but older than the other retired keys.
 		ovks.insert(key_id("corroborated_ancient"), old_verify_key(1));
 		ovks.insert(key_id("uncorroborated_newer_1"), old_verify_key(1000));
 		ovks.insert(key_id("uncorroborated_newer_2"), old_verify_key(2000));
 
-		let mut corroborated = BTreeSet::new();
-		corroborated.insert(key_id("corroborated_ancient"));
-
-		// Cap of 2: normally (pure recency) the ancient corroborated key would be
-		// the first evicted. Corroboration must override that.
-		let evicted = select_old_verify_keys_to_evict(&ovks, &corroborated, 2);
-		assert_eq!(evicted, vec![key_id("uncorroborated_newer_1")]);
+		// A cap of 2 evicts the oldest key, regardless of its active history.
+		let evicted = select_old_verify_keys_to_evict(&ovks, 2);
+		assert_eq!(evicted, vec![key_id("corroborated_ancient")]);
 	}
 
 	#[test]
-	fn evict_fills_cap_from_corroborated_tier_before_touching_uncorroborated() {
+	fn eviction_keeps_latest_retirements_regardless_of_active_history() {
 		let mut ovks = BTreeMap::new();
 		ovks.insert(key_id("corroborated_1"), old_verify_key(100));
 		ovks.insert(key_id("corroborated_2"), old_verify_key(200));
 		ovks.insert(key_id("uncorroborated"), old_verify_key(300));
 
-		let mut corroborated = BTreeSet::new();
-		corroborated.insert(key_id("corroborated_1"));
-		corroborated.insert(key_id("corroborated_2"));
-
-		// Cap of 1: the corroborated tier (2 entries) alone already exceeds it,
-		// so it claims the only slot -- the most-recently-retired corroborated
-		// entry survives, the older corroborated entry is evicted, and the
-		// uncorroborated entry gets none of the remaining slots (there are
-		// none) despite being the most recently retired of all three.
-		let evicted = select_old_verify_keys_to_evict(&ovks, &corroborated, 1);
-		assert_eq!(evicted, vec![key_id("corroborated_1"), key_id("uncorroborated")]);
+		// The most recent retirement survives, even though it was never active.
+		let evicted = select_old_verify_keys_to_evict(&ovks, 1);
+		assert_eq!(evicted, vec![key_id("corroborated_2"), key_id("corroborated_1")]);
 	}
 
 	#[test]
@@ -1276,7 +1249,7 @@ mod tests {
 		ovks.insert(key_id("zzz"), old_verify_key(500));
 
 		// Same expired_ts: the smaller key_id ("aaa") is retained, "zzz" evicted.
-		let evicted = select_old_verify_keys_to_evict(&ovks, &BTreeSet::new(), 1);
+		let evicted = select_old_verify_keys_to_evict(&ovks, 1);
 		assert_eq!(evicted, vec![key_id("zzz")]);
 	}
 }
