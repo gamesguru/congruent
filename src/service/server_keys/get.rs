@@ -466,10 +466,6 @@ fn retained_key_history(&self, origin: &ServerName) -> Result<Arc<RetainedKeyHis
 	}
 }
 
-pub(super) fn invalidate_key_history(service: &super::Service, origin: &ServerName) {
-	invalidate_key_history_cache(&service.key_history, origin);
-}
-
 pub(super) fn invalidate_key_history_cache(
 	key_history: &std::sync::RwLock<KeyHistoryCache>,
 	origin: &ServerName,

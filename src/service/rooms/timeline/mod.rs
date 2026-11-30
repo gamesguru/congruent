@@ -460,6 +460,12 @@ impl Service {
 		} else {
 			None
 		};
+		// Held across the check and release below, so a concurrent insert
+		// cannot rely on pins that are about to be dropped.
+		let _insert_guard = match &room_id {
+			| Some(room_id) => Some(self.mutex_insert.lock(room_id).await),
+			| None => None,
+		};
 		self.db.remove_from_timeline(event_id).await;
 		// `db::remove_from_timeline` drops the metadata row when no outlier copy
 		// remains, so a missing row here means the event is no longer retained
@@ -470,7 +476,12 @@ impl Service {
 		match self.get_event_metadata(event_id).await {
 			| Ok(_) => (),
 			| Err(error) if error.is_not_found() => {
-				if let Err(error) = self.services.server_keys.release_event_keys(event_id).await {
+				if let Err(error) = self
+					.services
+					.server_keys
+					.release_event_keys_in_room(event_id, room_id.as_ref())
+					.await
+				{
 					warn!(
 						%event_id,
 						"Failed to release signing-key pins after timeline deletion: {error}"
@@ -682,7 +693,14 @@ impl Service {
 		} else {
 			None
 		};
-		self.services.outlier.remove_outlier(event_id).await;
+		let _insert_guard = match &room_id {
+			| Some(room_id) => Some(self.mutex_insert.lock(room_id).await),
+			| None => None,
+		};
+		self.services
+			.outlier
+			.remove_outlier(event_id, room_id.as_ref())
+			.await;
 	}
 
 	#[inline]

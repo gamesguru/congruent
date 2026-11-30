@@ -133,6 +133,9 @@ where
 	// the timeline at this point, so it must remain an outlier until a
 	// successful append happens.
 	if soft_fail {
+		// A pending release from an earlier rejection must not run between this
+		// pin and clearing the rejection below.
+		let _insert_lock = self.mutex_insert.lock(room_id).await;
 		// A soft-failed event passed signature and auth checks and stays usable
 		// for authorization, so it keeps its keys too.
 		self.pin_signing_keys(room_id, pdu.event_id(), &pdu_json)

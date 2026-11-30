@@ -348,6 +348,11 @@ async fn join_room_by_id_helper_remote(
 	state_lock: RoomMutexGuard,
 	json_body: Option<&CanonicalJsonValue>,
 ) -> Result {
+	// The local state was checked before starting federation. Do not hold that
+	// lock across `make_join`/`send_join`; the response is revalidated against
+	// current local state after the federation lock is reacquired below.
+	drop(state_lock);
+
 	info!("Joining {room_id} over federation.");
 
 	let (make_join_response, remote_server) =
@@ -574,7 +579,6 @@ async fn join_room_by_id_helper_remote(
 		remote_server,
 		join_event,
 		event_id,
-		state_lock,
 		*send_join_response,
 		remote_latest_events,
 	))
@@ -655,7 +659,6 @@ async fn join_room_by_id_helper_remote_process(
 	remote_server: OwnedServerName,
 	join_event: CanonicalJsonObject,
 	event_id: slipstream::OwnedEventId,
-	state_lock: RoomMutexGuard,
 	send_join_response: federation::membership::create_join_event::v2::Response,
 	remote_latest_events: Vec<slipstream::OwnedEventId>,
 ) -> Result {
@@ -712,6 +715,26 @@ async fn join_room_by_id_helper_remote_process(
 		.collect()
 		.boxed()
 		.await;
+
+	// Serialize the local acceptance phase with `/send`, backfill retries, and
+	// pin release. Network key acquisition and signature validation above stay
+	// outside this lock.
+	let federation_guard = services
+		.rooms
+		.event_handler
+		.mutex_federation
+		.lock(room_id)
+		.await;
+	let state_lock = services.rooms.state.mutex.lock(room_id).await;
+	if services
+		.rooms
+		.state_cache
+		.is_joined(sender_user, room_id)
+		.await
+	{
+		info!(%sender_user, %room_id, "Join completed while send_join response was being validated");
+		return Ok(());
+	}
 
 	let prewritten_create_event = persist_send_join_create_event(
 		services,
@@ -1079,6 +1102,7 @@ async fn join_room_by_id_helper_remote_process(
 	// First-join history is obtained by the client's normal backfill flow.
 	if had_timeline_before_join && !missing_latest.is_empty() {
 		drop(state_lock);
+		drop(federation_guard);
 		handle_missing_join_extremities(
 			services,
 			room_id,

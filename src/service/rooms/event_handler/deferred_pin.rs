@@ -15,8 +15,8 @@ use conduwuit::{Result, debug_warn, err, warn};
 use database::Json;
 use futures::StreamExt;
 use slipstream::{
-	CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedServerSigningKeyId, RoomId,
-	RoomVersionId, ServerName,
+	CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedRoomId,
+	OwnedServerSigningKeyId, RoomId, RoomVersionId, ServerName,
 	codec::{DeError, Deserialize as CodecDeserialize, Serialize as CodecSerialize},
 	endpoint::body_field,
 	json::Value,
@@ -127,17 +127,20 @@ impl Service {
 	/// retries for one event can coexist, so neither can hide or overwrite the
 	/// other.
 	pub fn defer_pin_release(&self, event_id: &EventId) -> Result<()> {
+		self.defer_pin_release_in_room(event_id, None)
+	}
+
+	pub(crate) fn defer_pin_release_in_room(
+		&self,
+		event_id: &EventId,
+		room_id: Option<&RoomId>,
+	) -> Result<()> {
 		let key = release_key(event_id);
-		let room_id = self
-			.services
-			.timeline
-			.get_pdu_json(event_id)
-			.or_else(|_| self.services.timeline.get_outlier_pdu_json(event_id))
-			.ok()
-			.and_then(|json| {
-				json.get("room_id")
-					.and_then(|value| value.as_str())
-					.map(str::to_owned)
+		let room_id = room_id
+			.map(ToString::to_string)
+			.or_else(|| {
+				self.event_room_id(event_id)
+					.map(|room_id| room_id.to_string())
 			})
 			.unwrap_or_default();
 		let mut totals = self
@@ -182,6 +185,68 @@ impl Service {
 		totals.0 = new_count;
 		totals.1 = new_bytes;
 		Ok(())
+	}
+
+	/// The room named by the saved body of an event, if one is still stored.
+	pub(crate) fn event_room_id(&self, event_id: &EventId) -> Option<OwnedRoomId> {
+		self.services
+			.timeline
+			.get_pdu_json(event_id)
+			.or_else(|_| self.services.timeline.get_outlier_pdu_json(event_id))
+			.ok()
+			.and_then(|json| {
+				json.get("room_id")
+					.and_then(|value| value.as_str())
+					.and_then(|id| RoomId::parse(id).ok())
+			})
+	}
+
+	/// Release an event's pins unless it still needs them: an accepted event
+	/// keeps them, and so does a retained one that is not permanently
+	/// rejected. `Ok` means no release remains to be done.
+	///
+	/// With a known room, the check and the release hold the federation lock
+	/// and then `mutex_insert`. Every insert either pins under `mutex_insert`
+	/// or checks its pins again under it, so a release cannot land between an
+	/// acceptance's pin and its insert. The caller must hold neither lock.
+	pub(crate) async fn release_unneeded_pins(
+		&self,
+		event_id: &EventId,
+		room_id: Option<&RoomId>,
+	) -> Result<()> {
+		let _federation_guard = match room_id {
+			| Some(room_id) => Some(self.mutex_federation.lock(room_id).await),
+			| None => None,
+		};
+		let _insert_guard = match room_id {
+			| Some(room_id) => Some(self.services.timeline.mutex_insert.lock(room_id).await),
+			| None => None,
+		};
+		let accepted = match self.services.timeline.get_pdu_id(event_id).await {
+			| Ok(_) => true,
+			| Err(error) if error.is_not_found() => false,
+			| Err(error) => return Err(error),
+		};
+		// Retention is the metadata row, not the saved event body: the body can
+		// remain after the metadata is gone, which must still release the pins.
+		// A row that is not flagged as an outlier is a demotion in progress and
+		// also keeps them.
+		let retained = match self.services.timeline.get_event_metadata(event_id).await {
+			| Ok(_) => true,
+			| Err(error) if error.is_not_found() => false,
+			| Err(error) => return Err(error),
+		};
+		let rejected = self
+			.services
+			.pdu_metadata
+			.is_event_permanently_rejected(event_id)?;
+		if !release_is_needed(accepted, retained, rejected) {
+			return Ok(());
+		}
+		self.services
+			.server_keys
+			.release_event_keys_for_retry(event_id)
+			.await
 	}
 
 	/// Record an event whose key evidence is not available yet.
@@ -372,150 +437,21 @@ impl Service {
 				},
 			};
 			let room_id = if record.room_id.is_empty() {
-				self.services
-					.timeline
-					.get_pdu_json(&event_id)
-					.or_else(|_| self.services.timeline.get_outlier_pdu_json(&event_id))
-					.ok()
-					.and_then(|json| {
-						json.get("room_id")
-							.and_then(|value| value.as_str())
-							.and_then(|id| RoomId::parse(id).ok())
-					})
+				self.event_room_id(&event_id)
 			} else {
 				RoomId::parse(&record.room_id).ok()
 			};
-			let Some(room_id) = room_id else {
-				// No saved room id can be recovered. Apply the same retention and
-				// rejection rules as the locked path, but without the room lock:
-				// an accepted event keeps its pins, and a permanently rejected
-				// event releases them even though its room is unknown.
-				let accepted = match self.services.timeline.get_pdu_id(&event_id).await {
-					| Ok(_) => true,
-					| Err(error) if error.is_not_found() => false,
-					| Err(error) => {
-						warn!(
-							%event_id,
-							"Cannot check timeline state before pin release; keeping it: {error}"
-						);
-						self.reschedule(key, record, now, &event_id);
-						return;
-					},
-				};
-				let retained = match self.services.timeline.get_event_metadata(&event_id).await {
-					| Ok(_) => true,
-					| Err(error) if error.is_not_found() => false,
-					| Err(error) => {
-						warn!(
-							%event_id,
-							"Cannot check whether a roomless deferred pin release is still \
-							 retained; keeping it: {error}"
-						);
-						self.reschedule(key, record, now, &event_id);
-						return;
-					},
-				};
-				let rejected = match self
-					.services
-					.pdu_metadata
-					.is_event_permanently_rejected(&event_id)
-				{
-					| Ok(rejected) => rejected,
-					| Err(error) => {
-						warn!(
-							%event_id,
-							"Cannot check whether a roomless deferred pin release is still \
-							 needed; keeping it: {error}"
-						);
-						self.reschedule(key, record, now, &event_id);
-						return;
-					},
-				};
-				if !release_is_needed(accepted, retained, rejected) {
-					self.remove_queue_entry(key);
-					return;
-				}
-				if let Err(error) = self
-					.services
-					.server_keys
-					.release_event_keys_for_retry(&event_id)
-					.await
-				{
-					warn!(%event_id, "Deferred signing-key pin release failed; retrying: {error}");
-					self.reschedule(key, record, now, &event_id);
-				} else {
-					self.remove_queue_entry(key);
-				}
-				return;
-			};
-			// Federation `/send` acceptance and the deferred incoming retry hold
-			// this lock across validation, pinning and persistence. Backfill
-			// releases it before inserting, and not every join path takes it, so
-			// this narrows the release/acceptance race rather than closing it.
-			let _room_guard = self.mutex_federation.lock(&room_id).await;
-			// The event may have been accepted again (or re-stored as an
-			// outlier) after the release was queued. Only an event that is gone
-			// or permanently rejected should lose its pins.
-			//
-			// Retention is the metadata row, not the saved event body: the body
-			// can remain after the metadata is gone, which must still release the
-			// pins. A row that is not flagged as an outlier is a demotion in
-			// progress and also keeps them.
-			let accepted = match self.services.timeline.get_pdu_id(&event_id).await {
-				| Ok(_) => true,
-				| Err(error) if error.is_not_found() => false,
-				| Err(error) => {
-					warn!(%event_id, "Cannot check timeline state before pin release; keeping it: {error}");
-					self.reschedule(key, record, now, &event_id);
-					return;
-				},
-			};
-			let retained = match self.services.timeline.get_event_metadata(&event_id).await {
-				// Any metadata row means the event is still stored as an outlier
-				// or is being demoted to one. Keep its pins until the event is
-				// gone or permanently rejected.
-				| Ok(_) => true,
-				| Err(error) if error.is_not_found() => false,
-				| Err(error) => {
-					warn!(
-						%event_id,
-						"Cannot check whether the removed event is still an outlier; keeping its \
-						 pin release queued: {error}"
-					);
-					self.reschedule(key, record, now, &event_id);
-					return;
-				},
-			};
-			let rejected = match self
-				.services
-				.pdu_metadata
-				.is_event_permanently_rejected(&event_id)
-			{
-				| Ok(rejected) => rejected,
-				| Err(error) => {
-					warn!(
-						%event_id,
-						"Cannot check whether deferred pin release is still needed; keeping it: \
-						 {error}"
-					);
-					self.reschedule(key, record, now, &event_id);
-					return;
-				},
-			};
-			if !release_is_needed(accepted, retained, rejected) {
-				self.remove_queue_entry(key);
-				return;
-			}
-			if let Err(error) = self
-				.services
-				.server_keys
-				.release_event_keys_for_retry(&event_id)
+			match self
+				.release_unneeded_pins(&event_id, room_id.as_ref())
 				.await
 			{
-				warn!(%event_id, "Deferred signing-key pin release failed; retrying: {error}");
-				self.reschedule(key, record, now, &event_id);
-			} else {
-				self.remove_queue_entry(key);
+				| Ok(()) => {
+					self.remove_queue_entry(key);
+				},
+				| Err(error) => {
+					warn!(%event_id, "Deferred signing-key pin release failed; retrying: {error}");
+					self.reschedule(key, record, now, &event_id);
+				},
 			}
 			return;
 		}
@@ -794,35 +730,38 @@ impl Service {
 			return evidence;
 		}
 		for notary in self.services.globals.trusted_servers() {
+			let minimum_valid_until_ts = minimum_key_validity_for_event(event, room_version);
 			let responses = match self
 				.services
 				.server_keys
-				.notary_request_historical(notary, origin, needed)
+				.notary_request_historical(notary, origin, needed, minimum_valid_until_ts)
 				.await
 			{
 				| Ok(responses) => responses,
-				// An older notary may reject the historical field. Fall back to
-				// its ordinary answer once rather than losing its evidence.
-				| Err(error) => {
+				// Only a 400 means this notary rejected the historical field. A
+				// timeout, transport error, rate limit, or 5xx should move on rather
+				// than sending a second request to the same unhealthy notary.
+				| Err(error) if should_retry_legacy_notary_query(error.status_code()) => {
 					debug_warn!(
 						%event_id,
-						"Historical key query to {notary} failed: {error}"
+						"Historical key query to older notary {notary} was rejected: {error}"
 					);
 					match self
 						.services
 						.server_keys
-						.notary_request(notary, origin)
+						.notary_request_at(notary, origin, minimum_valid_until_ts)
 						.await
 					{
 						| Ok(responses) => responses.collect(),
 						| Err(error) => {
-							debug_warn!(
-								%event_id,
-								"Deferred key query to {notary} failed: {error}"
-							);
+							debug_warn!(%event_id, "Deferred key query to {notary} failed: {error}");
 							continue;
 						},
 					}
+				},
+				| Err(error) => {
+					debug_warn!(%event_id, "Historical key query to {notary} failed: {error}");
+					continue;
 				},
 			};
 			for raw in responses {
@@ -912,7 +851,10 @@ impl Service {
 			.is_event_permanently_rejected(event_id)
 		{
 			| Ok(true) =>
-				if let Err(error) = self.services.server_keys.release_event_keys(event_id).await {
+				if let Err(error) = self
+					.release_unneeded_pins(event_id, self.event_room_id(event_id).as_ref())
+					.await
+				{
 					warn!(
 						%event_id,
 						"Failed to release keys of rejected deferred event; keeping it: {error}"
@@ -1143,6 +1085,30 @@ fn release_key(event_id: &EventId) -> String {
 	format!("{RELEASE_KEY_PREFIX}{}", event_id.as_str())
 }
 
+fn should_retry_legacy_notary_query(status: http::StatusCode) -> bool {
+	status == http::StatusCode::BAD_REQUEST
+}
+
+/// The minimum payload validity horizon needed for this event's room version.
+fn minimum_key_validity_for_event(
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+) -> MilliSecondsSinceUnixEpoch {
+	if matches!(
+		room_version,
+		RoomVersionId::V1 | RoomVersionId::V2 | RoomVersionId::V3 | RoomVersionId::V4
+	) {
+		return MilliSecondsSinceUnixEpoch(0);
+	}
+
+	let event_ts = event
+		.get("origin_server_ts")
+		.and_then(Value::as_i64)
+		.and_then(|timestamp| u64::try_from(timestamp).ok())
+		.unwrap_or_default();
+	MilliSecondsSinceUnixEpoch(event_ts)
+}
+
 /// Whether a queue key belongs to a pin release rather than event processing.
 pub(super) fn is_release_key(key: &[u8]) -> bool {
 	key.starts_with(RELEASE_KEY_PREFIX.as_bytes())
@@ -1150,13 +1116,181 @@ pub(super) fn is_release_key(key: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use slipstream::EventId;
+	use std::{
+		path::PathBuf,
+		sync::{
+			Arc,
+			atomic::{AtomicU64, Ordering},
+		},
+	};
+
+	use conduwuit::{
+		Server,
+		config::{Config, RawConfig},
+		log::{Log, LogLevelReloadHandles, capture},
+	};
+	use conduwuit_mtxdb::server_keys::{
+		KeyLimits, KeySighting, KeyUpdate, ObservedKey, PinnedKey, ServerKeysAdapter,
+	};
+	use slipstream::{
+		CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedServerName,
+		OwnedServerSigningKeyId, RoomVersionId,
+		api::federation::discovery::{ServerSigningKeys, VerifyKey},
+		sswire::{Base64, Raw},
+	};
 
 	use super::{
 		DeferredPin, KIND_BACKFILL, KIND_INCOMING, KIND_PROMOTE, KIND_RELEASE, MAX_DELAY_SECS,
-		MIN_FORCED_RETRY_MS, RELEASE_KEY_PREFIX, RetryStep, backoff_ms, parse_record,
-		release_is_needed, release_key, retry_due, retry_step, should_make_due,
+		MIN_FORCED_RETRY_MS, RELEASE_KEY_PREFIX, RetryStep, backoff_ms,
+		minimum_key_validity_for_event, parse_record, release_is_needed, release_key, retry_due,
+		retry_step, should_make_due, should_retry_legacy_notary_query,
 	};
+	use crate::Services;
+
+	static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+	struct TestDb(PathBuf);
+
+	impl Drop for TestDb {
+		fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+	}
+
+	// Exercise the persistent worker path with a pinned event that has no saved
+	// PDU body or room metadata. The other 100 releases ensure the worker's
+	// per-pass limit leaves the final entry for a second pass.
+	#[conduwuit_macros::async_test]
+	async fn release_worker_retries_roomless_entries_across_passes() {
+		let _serial = crate::DB_TEST_MUTEX.lock().await;
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+		let db_path = std::env::temp_dir()
+			.join(format!("conduwuit_deferred_release_test_{}_{count}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&db_path);
+		let _guard = TestDb(db_path.clone());
+		let config_raw = RawConfig::from_toml(&format!(
+			r#"
+				server_name = "test.conduwuit.local"
+				database_path = "{}"
+				"#,
+			db_path.to_string_lossy().replace('\\', "/")
+		))
+		.expect("failed to parse test config");
+		let config = Config::new(&config_raw).expect("failed to validate test config");
+		let runtime_handle = ();
+		let server = Arc::new(Server::new(config, Some(&runtime_handle), Log {
+			reload: LogLevelReloadHandles,
+			capture: Arc::new(capture::State),
+		}));
+		let services = Services::build(server).expect("failed to build test services");
+		let event_handler = &services.rooms.event_handler;
+		let adapter = ServerKeysAdapter::new(services.mtxdb.clone());
+
+		let origin: OwnedServerName = "origin.example".try_into().unwrap();
+		let key_id: OwnedServerSigningKeyId = "ed25519:test".try_into().unwrap();
+		let body = Base64::new(vec![42_u8; 32]);
+		let now = MilliSecondsSinceUnixEpoch::now().0;
+		let mut response = ServerSigningKeys::new(
+			origin.clone(),
+			MilliSecondsSinceUnixEpoch(now.saturating_add(60_000)),
+		);
+		response
+			.verify_keys
+			.insert(key_id.clone(), VerifyKey::new(body.clone()));
+		let raw = Raw::new(&response).unwrap();
+		let observed = [ObservedKey {
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			key: body.as_bytes().to_vec(),
+			valid_until_ts: now.saturating_add(60_000),
+			expired_ts: None,
+		}];
+		adapter
+			.update(&KeyUpdate {
+				origin: origin.as_bytes(),
+				sighting: KeySighting::Notary,
+				source: b"notary",
+				observed: &observed,
+				now_ms: now,
+				notary: Some(raw.get().as_bytes()),
+				promotion_window_ms: 1_000,
+				snapshot: false,
+				limits: KeyLimits::default(),
+			})
+			.unwrap();
+
+		let pinned_event = EventId::parse("$zzz:origin.example").unwrap();
+		adapter
+			.pin_event_keys(pinned_event.as_bytes(), &[PinnedKey {
+				origin: origin.as_bytes().to_vec(),
+				key_id: key_id.as_str().as_bytes().to_vec(),
+				body: body.as_bytes().to_vec(),
+			}])
+			.unwrap();
+
+		for index in 0..100 {
+			let event_id = EventId::parse(format!("$item{index:03}:origin.example")).unwrap();
+			event_handler.defer_pin_release(&event_id).unwrap();
+		}
+		event_handler.defer_pin_release(&pinned_event).unwrap();
+		assert_eq!(
+			adapter
+				.read_event_pins(pinned_event.as_bytes())
+				.unwrap()
+				.len(),
+			1
+		);
+
+		event_handler.retry_deferred_pins(None).await.unwrap();
+		assert_eq!(
+			event_handler.db.deferred_pins.raw_entries().unwrap().len(),
+			1,
+			"the pass limit should leave one queued release"
+		);
+		assert_eq!(
+			adapter
+				.read_event_pins(pinned_event.as_bytes())
+				.unwrap()
+				.len(),
+			1
+		);
+
+		event_handler.retry_deferred_pins(None).await.unwrap();
+		assert!(
+			event_handler
+				.db
+				.deferred_pins
+				.raw_entries()
+				.unwrap()
+				.is_empty()
+		);
+		assert!(
+			adapter
+				.read_event_pins(pinned_event.as_bytes())
+				.unwrap()
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn ordinary_notary_fallback_is_only_for_bad_request() {
+		assert!(should_retry_legacy_notary_query(http::StatusCode::BAD_REQUEST));
+		assert!(!should_retry_legacy_notary_query(http::StatusCode::REQUEST_TIMEOUT));
+		assert!(!should_retry_legacy_notary_query(http::StatusCode::TOO_MANY_REQUESTS));
+		assert!(!should_retry_legacy_notary_query(http::StatusCode::SERVICE_UNAVAILABLE));
+	}
+
+	#[test]
+	fn historical_query_validity_floor_tracks_room_version() {
+		let event: CanonicalJsonObject =
+			slipstream::codec::from_str(r#"{"origin_server_ts":123}"#).unwrap();
+		assert_eq!(
+			minimum_key_validity_for_event(&event, &RoomVersionId::V4),
+			MilliSecondsSinceUnixEpoch(0)
+		);
+		assert_eq!(
+			minimum_key_validity_for_event(&event, &RoomVersionId::V5),
+			MilliSecondsSinceUnixEpoch(123)
+		);
+	}
 
 	#[test]
 	fn a_release_is_needed_only_for_gone_or_permanently_rejected_events() {
@@ -1181,7 +1315,7 @@ mod tests {
 			room_id: "!room:example".to_owned(),
 			origin: "relay.example".to_owned(),
 			event: "{}".to_owned(),
-			room_version: slipstream::RoomVersionId::V12.to_string(),
+			room_version: RoomVersionId::V12.to_string(),
 			attempts: 0,
 			created_ms: 1,
 			next_ms: 100_000,
@@ -1233,7 +1367,7 @@ mod tests {
 			room_id: "!room:example".to_owned(),
 			origin: "origin.example".to_owned(),
 			event: "{}".to_owned(),
-			room_version: slipstream::RoomVersionId::V12.to_string(),
+			room_version: RoomVersionId::V12.to_string(),
 			attempts: 0,
 			created_ms: 1,
 			next_ms: 100_000,
@@ -1265,7 +1399,7 @@ mod tests {
 			room_id: "!room:example".to_owned(),
 			origin: "relay.example".to_owned(),
 			event: "{}".to_owned(),
-			room_version: slipstream::RoomVersionId::V12.to_string(),
+			room_version: RoomVersionId::V12.to_string(),
 			attempts: 0,
 			created_ms: 1,
 			next_ms: 100_000,
@@ -1295,7 +1429,7 @@ mod tests {
 			room_id: "!room:example".to_owned(),
 			origin: "origin.example".to_owned(),
 			event: "{}".to_owned(),
-			room_version: slipstream::RoomVersionId::V12.to_string(),
+			room_version: RoomVersionId::V12.to_string(),
 			attempts: 3,
 			created_ms: 1,
 			next_ms: 2,
@@ -1321,7 +1455,7 @@ mod tests {
 			room_id: "!room:example".to_owned(),
 			origin: "origin.example".to_owned(),
 			event: "{}".to_owned(),
-			room_version: slipstream::RoomVersionId::V12.to_string(),
+			room_version: RoomVersionId::V12.to_string(),
 			attempts: 0,
 			created_ms: 1,
 			next_ms: 2,

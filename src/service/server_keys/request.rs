@@ -97,11 +97,25 @@ pub async fn notary_request(
 	notary: &ServerName,
 	target: &ServerName,
 ) -> Result<impl Iterator<Item = Raw<ServerSigningKeys>> + Clone + Debug + Send + use<>> {
+	self.notary_request_at(notary, target, self.minimum_valid_ts())
+		.await
+}
+
+/// Query a notary using a caller-supplied validity floor. Deferred historical
+/// recovery uses the event's timestamp (or zero for room versions that ignore
+/// `valid_until_ts`) so stale but event-valid cached payloads are not filtered.
+#[implement(super::Service)]
+pub async fn notary_request_at(
+	&self,
+	notary: &ServerName,
+	target: &ServerName,
+	minimum_valid_until_ts: slipstream::MilliSecondsSinceUnixEpoch,
+) -> Result<impl Iterator<Item = Raw<ServerSigningKeys>> + Clone + Debug + Send + use<>> {
 	use get_remote_server_keys::v2::Request;
 
 	let request = Request {
 		server_name: target.into(),
-		minimum_valid_until_ts: Some(self.minimum_valid_ts()),
+		minimum_valid_until_ts: Some(minimum_valid_until_ts),
 	};
 
 	let notary_response = self
@@ -128,11 +142,12 @@ pub async fn notary_request_historical(
 	notary: &ServerName,
 	target: &ServerName,
 	key_ids: &[OwnedServerSigningKeyId],
+	minimum_valid_until_ts: slipstream::MilliSecondsSinceUnixEpoch,
 ) -> Result<Vec<Raw<ServerSigningKeys>>> {
 	use get_remote_server_keys_batch::v2::{QueryCriteria, Request};
 
 	let criteria = QueryCriteria {
-		minimum_valid_until_ts: Some(self.minimum_valid_ts()),
+		minimum_valid_until_ts: Some(minimum_valid_until_ts),
 		include_historical: Some(true),
 	};
 	let server_keys = BTreeMap::from([(

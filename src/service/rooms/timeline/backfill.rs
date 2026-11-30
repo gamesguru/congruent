@@ -1406,6 +1406,39 @@ pub async fn backfill_pdu(
 		);
 		return Ok(());
 	}
+	// An administrator may remove the validated outlier while state
+	// association is running. Do not resurrect it from this in-flight backfill.
+	match self.get_event_metadata(&event_id).await {
+		| Ok(metadata) if metadata.is_outlier => (),
+		| Ok(_) => return Ok(()),
+		| Err(error) if error.is_not_found() => return Ok(()),
+		| Err(error) => return Err(error),
+	}
+
+	// The pin above ran before this lock, so a queued release may have dropped
+	// it since. Releases hold `mutex_insert`, so pins present here stay.
+	if !self.services.server_keys.has_event_pins(&event_id)? {
+		if let Err(error) = self
+			.pin_signing_keys(&room_id, &event_id, &json_value)
+			.await
+		{
+			if !crate::server_keys::is_deferral(&error) {
+				return Err(error);
+			}
+			self.services
+				.event_handler
+				.defer_pin_backfill(
+					&event_id,
+					&room_id,
+					origin,
+					&json_value,
+					&room_version_id,
+					count,
+				)
+				.await?;
+			return Ok(());
+		}
+	}
 
 	let count: i64 = match count {
 		| Some(count) => count.try_into()?,

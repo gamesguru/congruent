@@ -1,7 +1,7 @@
 //! MSC4499 event-backed key retention: pin the key bodies that verified an
 //! event before the event is recorded as accepted.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use conduwuit::{Result, err, implement, warn};
 use conduwuit_mtxdb::{
@@ -329,6 +329,18 @@ async fn commit_event_pins(
 /// lookup cannot keep using a body whose evidence was removed.
 #[implement(super::Service)]
 pub async fn release_event_keys(&self, event_id: &EventId) -> Result {
+	self.release_event_keys_in_room(event_id, None).await
+}
+
+/// Release event pins while retaining the room id for a durable retry if the
+/// storage operation fails after the event body has been deleted.
+#[implement(super::Service)]
+pub async fn release_event_keys_in_room(
+	&self,
+	event_id: &EventId,
+	room_id: Option<&slipstream::RoomId>,
+) -> Result {
+	let room_id = room_id.map(slipstream::OwnedRoomId::from);
 	let adapter = self.db.mtxdb_keys.clone();
 	let key_history = self.key_history.clone();
 	let id = event_id.to_owned();
@@ -339,9 +351,20 @@ pub async fn release_event_keys(&self, event_id: &EventId) -> Result {
 		.spawn_blocking(move || release_event_keys_blocking(&adapter, &key_history, &id))
 		.await?;
 	if let Err(error) = &result {
-		self.defer_pin_release(event_id, error);
+		self.defer_pin_release(event_id, room_id.as_ref(), error);
 	}
 	result.map_err(|error| err!(Database("Failed to release keys for {event_id}: {error}")))
+}
+
+/// Whether any key body is currently pinned for `event_id`. A release drops all
+/// of an event's pins together, so `true` means none have been released.
+#[implement(super::Service)]
+pub fn has_event_pins(&self, event_id: &EventId) -> Result<bool> {
+	self.db
+		.mtxdb_keys
+		.read_event_pins(event_id.as_bytes())
+		.map(|pins| !pins.is_empty())
+		.map_err(|error| err!(Database("Failed to read key pins of {event_id}: {error}")))
 }
 
 /// Release an event's pins without queueing another retry on failure.
@@ -366,17 +389,17 @@ pub async fn release_event_keys_for_retry(&self, event_id: &EventId) -> Result {
 
 impl super::Service {
 	/// Persist a release request for [`mark_event_rejected`], which is itself
-	/// synchronous. The worker performs the release under the room lock after
+	/// synchronous. The worker performs the release under the room locks after
 	/// rechecking that the event is still rejected or no longer retained.
 	///
 	/// Events that never had pins are the common case and are left alone, so
 	/// rejections cannot fill the release queue. If the pin lookup fails, the
-	/// release is queued to be safe; if the queue itself is full, the release
-	/// is attempted synchronously instead of being dropped.
+	/// release is queued to be safe.
 	///
-	/// That synchronous fallback deliberately takes no room lock and does not
-	/// re-check retention. It runs only when queuing fails. If it also fails,
-	/// the failure is not retried, so the pins may be retained indefinitely.
+	/// If queuing fails, the same locked check and release runs in a spawned
+	/// task, because this caller may already hold a room lock. That fallback is
+	/// best effort: if it fails or the server stops first, it is not retried and
+	/// the pins stay.
 	///
 	/// [`mark_event_rejected`]: crate::rooms::pdu_metadata::Service::mark_event_rejected
 	pub fn release_event_keys_now(&self, event_id: &EventId) -> Result {
@@ -392,29 +415,47 @@ impl super::Service {
 				"Cannot read signing-key pins before rejecting; queueing a release: {error}"
 			),
 		}
-		if let Err(error) = self.services.event_handler.defer_pin_release(event_id) {
+		if let Err(error) = self
+			.services
+			.event_handler
+			.defer_pin_release_in_room(event_id, None)
+		{
 			// If the release queue is full or storage failed, try the release
-			// now instead of leaking the pins with no retry.
+			// once now instead of leaving the pins with no attempt.
 			warn!(
 				%event_id,
-				"Could not queue signing-key pin release; releasing synchronously: {error}"
+				"Could not queue signing-key pin release; releasing in the background: {error}"
 			);
-			return release_event_keys_blocking(
-				&self.db.mtxdb_keys,
-				self.key_history.as_ref(),
-				event_id,
-			)
-			.map_err(|error| {
-				err!(Database(
-					"Failed to release keys for {event_id} after queueing failed: {error}"
-				))
-			});
+			let event_handler = Arc::clone(&self.services.event_handler);
+			let event_id = event_id.to_owned();
+			// Dropping the handle detaches the task.
+			drop(self.services.server.runtime().spawn(async move {
+				let room_id = event_handler.event_room_id(&event_id);
+				if let Err(error) = event_handler
+					.release_unneeded_pins(&event_id, room_id.as_ref())
+					.await
+				{
+					warn!(
+						%event_id,
+						"Failed to release signing-key pins after queueing failed: {error}"
+					);
+				}
+			}));
 		}
 		Ok(())
 	}
 
-	fn defer_pin_release(&self, event_id: &EventId, cause: &StorageError) {
-		if let Err(error) = self.services.event_handler.defer_pin_release(event_id) {
+	fn defer_pin_release(
+		&self,
+		event_id: &EventId,
+		room_id: Option<&slipstream::RoomId>,
+		cause: &StorageError,
+	) {
+		if let Err(error) = self
+			.services
+			.event_handler
+			.defer_pin_release_in_room(event_id, room_id)
+		{
 			warn!(
 				%event_id,
 				?cause,

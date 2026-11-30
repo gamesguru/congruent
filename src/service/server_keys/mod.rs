@@ -465,23 +465,58 @@ pub fn active_verify_key(&self) -> (&ServerSigningKeyId, &VerifyKey) {
 }
 
 #[implement(Service)]
-pub fn add_signing_keys(
+pub async fn add_signing_keys(
 	&self,
 	raw_new_keys: &Raw<ServerSigningKeys>,
 	source: FetchSource,
-) -> std::future::Ready<Result<ServerSigningKeys>> {
-	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source, true))
+) -> Result<ServerSigningKeys> {
+	self.add_signing_keys_off_thread(raw_new_keys, source, true)
+		.await
 }
 
 /// Merge a response fetched by the deferred-key worker without waking the
 /// worker again for its own fetch.
 #[implement(Service)]
-pub fn add_signing_keys_for_deferred_retry(
+pub async fn add_signing_keys_for_deferred_retry(
 	&self,
 	raw_new_keys: &Raw<ServerSigningKeys>,
 	source: FetchSource,
-) -> std::future::Ready<Result<ServerSigningKeys>> {
-	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source, false))
+) -> Result<ServerSigningKeys> {
+	self.add_signing_keys_off_thread(raw_new_keys, source, false)
+		.await
+}
+
+#[implement(Service)]
+async fn add_signing_keys_off_thread(
+	&self,
+	raw_new_keys: &Raw<ServerSigningKeys>,
+	source: FetchSource,
+	wake_deferred: bool,
+) -> Result<ServerSigningKeys> {
+	let adapter = self.db.mtxdb_keys.clone();
+	let key_history = self.key_history.clone();
+	let event_handler = self.services.event_handler.clone();
+	let payload_limit = self
+		.services
+		.server
+		.config
+		.msc4499_signed_payloads_per_origin;
+	let runtime = self.services.server.runtime().clone();
+	let raw_new_keys = raw_new_keys.clone();
+	runtime
+		.spawn_blocking(move || {
+			add_signing_keys_sync(
+				&adapter,
+				&key_history,
+				&event_handler,
+				payload_limit,
+				&raw_new_keys,
+				source,
+				wake_deferred,
+			)
+		})
+		.await
+		.map_err(|error| err!(Database("Signing-key update worker failed: {error}")))?
 }
 
 /// Turn a stored-verified response into pin evidence, so a body the retained
@@ -514,9 +549,11 @@ pub fn pin_evidence(
 /// Malformed payloads return `BadServerResponse`; conflicting active and retired
 /// key bytes for one ID return `InvalidParam`. Storage and key-ID decoding
 /// errors return database errors, possibly after key updates have committed.
-#[implement(Service)]
 fn add_signing_keys_sync(
-	&self,
+	adapter: &conduwuit_mtxdb::server_keys::ServerKeysAdapter,
+	key_history: &StdRwLock<get::KeyHistoryCache>,
+	event_handler: &Dep<rooms::event_handler::Service>,
+	payload_limit: usize,
 	raw_new_keys: &Raw<ServerSigningKeys>,
 	source: FetchSource,
 	wake_deferred: bool,
@@ -545,7 +582,7 @@ fn add_signing_keys_sync(
 	// that keeps the body but extends its validity window, or widens a retired
 	// key's `expired_ts`, is new evidence too.
 	let changed = observed.iter().any(|key| {
-		match self.db.mtxdb_keys.read_key(origin.as_bytes(), &key.key_id) {
+		match adapter.read_key(origin.as_bytes(), &key.key_id) {
 			| Ok(Some(stored)) =>
 				stored.is_evicted()
 					|| stored.key != key.key
@@ -560,6 +597,12 @@ fn add_signing_keys_sync(
 			| Ok(None) | Err(_) => true,
 		}
 	});
+	// A newly retained signed response can prove an already-known body. Compare
+	// against all retained payloads, not just the latest direct response: the
+	// same bytes may have been pending or evicted and become retainable now.
+	let payload_changed = adapter
+		.read_signed_payloads(origin.as_bytes())
+		.map_or(true, |previous| payload_is_new(&previous, raw_new_keys.get().as_bytes()));
 	let sighting = source.sighting();
 	let update = conduwuit_mtxdb::server_keys::KeyUpdate {
 		origin: origin.as_bytes(),
@@ -575,17 +618,13 @@ fn add_signing_keys_sync(
 		snapshot: source == FetchSource::Direct,
 		limits: conduwuit_mtxdb::server_keys::KeyLimits {
 			retired_retained: MSC4499_RETIRED_KEY_CEILING,
-			signed_payloads: self
-				.services
-				.server
-				.config
-				.msc4499_signed_payloads_per_origin,
+			signed_payloads: payload_limit,
 			..Default::default()
 		},
 	};
 
-	let merged = self.db.mtxdb_keys.update(&update);
-	get::invalidate_key_history(self, origin);
+	let merged = adapter.update(&update);
+	get::invalidate_key_history_cache(key_history, origin);
 	let merged = merged.map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;
@@ -593,6 +632,7 @@ fn add_signing_keys_sync(
 	// bound: it is available only as a pending copy that a pin can recover.
 	// A displaced body is likewise a body change the pre-read could not see.
 	let changed = changed
+		|| payload_changed
 		|| merged.issues.iter().any(|issue| {
 			matches!(
 				issue.kind,
@@ -648,7 +688,7 @@ fn add_signing_keys_sync(
 	// entries for this origin, and only when the observation actually added a
 	// body or its signed payload.
 	if wake_deferred && changed {
-		self.services.event_handler.wake_deferred_pins(origin);
+		event_handler.wake_deferred_pins(origin);
 	}
 	Ok(out)
 }
@@ -1133,6 +1173,10 @@ fn key_exists(keys: &ServerSigningKeys, key_id: &ServerSigningKeyId) -> bool {
 
 fn bounded_msc4499_backoff_secs(secs: u64) -> u64 { secs.clamp(1, 3600) }
 
+fn payload_is_new(existing: &[Vec<u8>], incoming: &[u8]) -> bool {
+	!existing.iter().any(|payload| payload == incoming)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::collections::BTreeSet;
@@ -1140,8 +1184,16 @@ mod tests {
 	use slipstream::{MilliSecondsSinceUnixEpoch, OwnedServerSigningKeyId, sswire::Base64};
 
 	use super::{
-		BTreeMap, OldVerifyKey, bounded_msc4499_backoff_secs, select_old_verify_keys_to_evict,
+		BTreeMap, OldVerifyKey, bounded_msc4499_backoff_secs, payload_is_new,
+		select_old_verify_keys_to_evict,
 	};
+
+	#[test]
+	fn a_new_signed_payload_wakes_even_when_key_metadata_is_unchanged() {
+		assert!(payload_is_new(&[], b"payload"));
+		assert!(payload_is_new(&[b"older".to_vec()], b"payload"));
+		assert!(!payload_is_new(&[b"payload".to_vec()], b"payload"));
+	}
 
 	#[test]
 	fn msc4499_backoff_keeps_positive_lower_bound() {

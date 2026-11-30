@@ -447,7 +447,7 @@ pub fn apply_outlier_batch(&self, batch: database::Batch<'_>) {
 /// be used for authorization. That releases its key pins. An event that is in
 /// the timeline is only unflagged and keeps them.
 #[implement(Service)]
-pub async fn remove_outlier(&self, event_id: &EventId) -> bool {
+pub async fn remove_outlier(&self, event_id: &EventId, room_id: Option<&RoomId>) -> bool {
 	if !self
 		.services
 		.timeline
@@ -455,7 +455,12 @@ pub async fn remove_outlier(&self, event_id: &EventId) -> bool {
 		.await
 	{
 		self.db.eventid_metadata.remove(event_id.as_bytes());
-		if let Err(error) = self.services.server_keys.release_event_keys(event_id).await {
+		if let Err(error) = self
+			.services
+			.server_keys
+			.release_event_keys_in_room(event_id, room_id)
+			.await
+		{
 			warn!(
 				%event_id,
 				"Failed to release keys of removed outlier: {error}"
