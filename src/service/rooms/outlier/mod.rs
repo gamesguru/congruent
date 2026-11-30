@@ -42,9 +42,7 @@ impl crate::Service for Service {
 				eventid_metadata: args.db["eventid_metadata"].clone(),
 				shorteventid_shortprevevents: args.db["shorteventid_shortprevevents"].clone(),
 				mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
-				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
-					args.mtxdb.clone(),
-				),
+				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(args.mtxdb.clone()),
 			},
 			services: Services {
 				short: args.depend::<rooms::short::Service>("rooms::short"),
@@ -377,6 +375,14 @@ fn add_pdu_outlier_batch_impl<'a>(
 				return;
 			}
 		}
+		if let Err(error) =
+			self.db
+				.mtxdb_room_flags
+				.mark_present(room_id.as_bytes(), event_id.as_bytes(), true)
+		{
+			warn!(?error, %room_id, %event_id, "Failed to update room flags for outlier");
+			return;
+		}
 		// The mtxdb record is already committed with the create event (or was
 		// from an earlier write); this idempotent call refreshes the legacy map
 		// and the in-memory cache, and repairs a create stored before the
@@ -418,30 +424,6 @@ fn add_pdu_outlier_batch_impl<'a>(
 			.services
 			.short
 			.get_or_create_shorteventid_blocking(event_id);
-		let short_event_flag_id = match u32::try_from(short_event_id) {
-			| Ok(id) => id,
-			| Err(error) => {
-				warn!(?error, %room_id, %event_id, "Outlier short ID exceeds mtxdb room flag index range");
-				return;
-			},
-		};
-		if let Err(error) = self.db.mtxdb_room_flags.update(room_id.as_bytes(), &[
-			conduwuit_mtxdb::room_flags::FlagChange::set(
-				short_event_flag_id,
-				conduwuit_mtxdb::room_flags::Flag::Present,
-			),
-			conduwuit_mtxdb::room_flags::FlagChange::set(
-				short_event_flag_id,
-				conduwuit_mtxdb::room_flags::Flag::Outlier,
-			),
-			conduwuit_mtxdb::room_flags::FlagChange::clear(
-				short_event_flag_id,
-				conduwuit_mtxdb::room_flags::Flag::Timeline,
-			),
-		]) {
-			warn!(?error, %room_id, %event_id, "Failed to update room flags for outlier");
-			return;
-		}
 		let prev_shorts: Vec<rooms::short::ShortEventId> = parsed_pdu
 			.prev_events()
 			.map(|prev| {

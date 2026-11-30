@@ -31,6 +31,7 @@ pub(super) struct Data {
 	msc2836_children: Arc<Map>,
 	msc2836_reported_children: Arc<Map>,
 	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
+	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
 	services: Services,
 }
 
@@ -56,6 +57,9 @@ impl Data {
 			msc2836_children: db["msc2836_children"].clone(),
 			msc2836_reported_children: db["msc2836_reported_children"].clone(),
 			mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter::new(args.mtxdb.clone()),
+			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
+				args.mtxdb.clone(),
+			),
 			services: Services {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 			},
@@ -148,7 +152,34 @@ impl Data {
 			.update(event_id.as_bytes(), change)
 			.map_err(|error| {
 				err!(Database("Failed to persist mtxdb verdict for {event_id}: {error}"))
-			})
+			})?;
+		self.refresh_room_flags(event_id)
+	}
+
+	fn refresh_room_flags(&self, event_id: &EventId) -> Result<()> {
+		let Some(room_id) = self
+			.mtxdb_verdicts
+			.locate_event(event_id.as_bytes())
+			.map_err(|error| {
+				err!(Database("Failed to locate event for room flag update: {error}"))
+			})?
+		else {
+			return Ok(());
+		};
+		let room_id = RoomId::parse(std::str::from_utf8(&room_id).map_err(|error| {
+			err!(Database("Invalid room ID bytes for room flag update: {error}"))
+		})?)
+		.map_err(|error| err!(Database("Invalid room ID for room flag update: {error}")))?;
+		let verdict = self
+			.mtxdb_verdicts
+			.get(event_id.as_bytes())
+			.map_err(|error| {
+				err!(Database("Failed to read event verdict for room flags: {error}"))
+			})?;
+		self.mtxdb_room_flags
+			.refresh_verdict_flags(room_id.as_bytes(), event_id.as_bytes(), verdict.as_ref())
+			.map_err(|error| err!(Database("Failed to refresh room event flags: {error}")))?;
+		Ok(())
 	}
 
 	pub(super) fn mark_event_soft_failed(

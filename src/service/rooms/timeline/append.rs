@@ -184,6 +184,7 @@ where
 	// Without this, events upgraded via the federation path remain in both the
 	// timeline and outlier tables indefinitely (the "stuck" state bug).
 	self.clear_outlier_flag(pdu.event_id());
+	self.db.promote_room_event_flags(room_id, pdu.event_id())?;
 
 	// Clear any stale rejection flags now that the event is accepted into
 	// the timeline. Without this, events that were rejected during initial

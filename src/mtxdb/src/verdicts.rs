@@ -27,6 +27,18 @@ impl VerdictAdapter {
 	#[must_use]
 	pub fn new(store: Arc<MtxdbStore>) -> Self { Self { store } }
 
+	/// Resolve the room ID owning an event through the global event locator.
+	///
+	/// # Errors
+	/// Returns a storage error if the locator cannot be read or decoded.
+	pub fn locate_event(&self, event_id: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+		crate::events::EventAdapter::new(self.store.clone()).locate_event(event_id)
+	}
+
+	/// Access the underlying mtxdb database for coordinated domain adapters.
+	#[must_use]
+	pub fn database(&self) -> &Arc<mtxdb::Database> { self.store.database() }
+
 	/// Whether any verdict record exists, for startup's incomplete-import
 	/// check.
 	pub fn has_any_records(&self) -> Result<bool, StorageError> {

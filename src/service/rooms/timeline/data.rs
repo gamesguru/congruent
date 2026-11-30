@@ -66,15 +66,19 @@ fn legacy_forward_item_is_after_cursor(
 }
 
 impl Data {
+	pub(super) fn promote_room_event_flags(&self, room_id: &RoomId, event_id: &EventId) -> Result {
+		self.mtxdb_room_flags
+			.promote(room_id.as_bytes(), event_id.as_bytes())
+			.map_err(|error| err!(Database("Failed to promote room event flags for {event_id}: {error}")))
+	}
+
 	pub(super) fn new(args: &crate::Args<'_>) -> Self {
 		let db = &args.db;
 		Self {
 			mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
 			mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter::new(args.mtxdb.clone()),
 			mtxdb_timeline: conduwuit_mtxdb::timeline::TimelineAdapter::new(args.mtxdb.clone()),
-			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
-				args.mtxdb.clone(),
-			),
+			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(args.mtxdb.clone()),
 			eventid_pduid: db["eventid_pduid"].clone(),
 			userroomid_highlightcount: db["userroomid_highlightcount"].clone(),
 			userroomid_notificationcount: db["userroomid_notificationcount"].clone(),
@@ -1535,32 +1539,6 @@ impl Data {
 		count: PduCount,
 	) -> Result {
 		let event_id_bytes = pdu.event_id.as_bytes();
-		let room_id = pdu
-			.room_id_or_hash()
-			.ok_or_else(|| err!(Database("Event {} has no room ID", pdu.event_id)))?;
-		let short_event_id = self
-			.services
-			.short
-			.get_or_create_shorteventid(&pdu.event_id)
-			.await;
-		let short_event_id = u32::try_from(short_event_id)
-			.map_err(|_| err!(Database("Event short ID exceeds mtxdb room flag index range")))?;
-		self.mtxdb_room_flags
-			.update(room_id.as_bytes(), &[
-				conduwuit_mtxdb::room_flags::FlagChange::set(
-					short_event_id,
-					conduwuit_mtxdb::room_flags::Flag::Present,
-				),
-				conduwuit_mtxdb::room_flags::FlagChange::set(
-					short_event_id,
-					conduwuit_mtxdb::room_flags::Flag::Timeline,
-				),
-				conduwuit_mtxdb::room_flags::FlagChange::clear(
-					short_event_id,
-					conduwuit_mtxdb::room_flags::Flag::Outlier,
-				),
-			])
-			.map_err(|error| err!(Database("Failed to update room event flags: {error}")))?;
 		let existing_metadata = if let Ok(bytes) = self.eventid_metadata.get(event_id_bytes).await
 		{
 			rooms::timeline::EventMetadata::from_bincode(&bytes).ok()
@@ -1644,7 +1622,6 @@ impl Data {
 			self.eventid_metadata
 				.batch_put(batch, event_id_bytes, metadata_bytes);
 		}
-
 		let short_event_id = self
 			.services
 			.short
