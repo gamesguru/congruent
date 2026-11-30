@@ -40,16 +40,35 @@ impl super::Service {
 			return Ok((result, true));
 		}
 
+		let lock_wait_started = std::time::Instant::now();
 		let _dedup = self.resolving.lock(server_name.as_str());
+		let lock_wait = lock_wait_started.elapsed();
 		if let Ok(result) = self.cache.get_destination(server_name).await {
+			debug!(
+				target: "sender_debug",
+				server = %server_name,
+				lock_wait = ?lock_wait,
+				"federation destination became cached while waiting for resolver lock"
+			);
 			return Ok((result, true));
 		}
 
-		self.resolve_actual_dest(server_name, true)
+		let resolution_started = std::time::Instant::now();
+		let result = self
+			.resolve_actual_dest(server_name, true)
 			.inspect_ok(|result| self.cache.set_destination(server_name, result))
 			.map_ok(|result| (result, false))
 			.boxed()
-			.await
+			.await;
+		debug!(
+			target: "sender_debug",
+			server = %server_name,
+			lock_wait = ?lock_wait,
+			resolution = ?resolution_started.elapsed(),
+			ok = result.is_ok(),
+			"federation destination resolution finished"
+		);
+		result
 	}
 
 	/// Returns: `actual_destination`, host header

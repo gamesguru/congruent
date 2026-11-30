@@ -375,6 +375,7 @@ impl Service {
 					event: SendingEvent::Flush,
 					queue_id: Vec::new(),
 					abort_ack: None,
+					enqueued: Instant::now(),
 				})
 				.ok();
 		}));
@@ -430,7 +431,7 @@ impl Service {
 			}
 			let new_events_vec = new_events.into_iter().map(|(_, e)| e).collect();
 			statuses.insert(dest.clone(), TransactionStatus::Running);
-			futures.push(self.send_events(dest.clone(), new_events_vec, None, epoch));
+			futures.push(self.send_events(dest.clone(), new_events_vec, None, epoch, None));
 			return;
 		}
 
@@ -565,7 +566,21 @@ impl Service {
 				// take a row re-queued under the same key after a resume.
 				statuses.remove(&msg.dest);
 			} else if !events.is_empty() {
-				futures.push(self.send_events(msg.dest, events, edu_count, epoch));
+				debug!(
+					target: "send_latency",
+					dest = ?msg.dest,
+					is_flush,
+					events = events.len(),
+					queue_wait_ms = msg.enqueued.elapsed().as_millis(),
+					"starting queued send"
+				);
+				futures.push(self.send_events(
+					msg.dest,
+					events,
+					edu_count,
+					epoch,
+					Some(msg.enqueued),
+				));
 			} else {
 				statuses.remove(&msg.dest);
 			}
@@ -656,6 +671,7 @@ impl Service {
 							std::mem::take(&mut current_events),
 							None,
 							None,
+							None,
 						));
 					}
 				}
@@ -710,6 +726,7 @@ impl Service {
 							event: SendingEvent::Flush,
 							queue_id: Vec::new(),
 							abort_ack: None,
+							enqueued: Instant::now(),
 						})
 						.ok();
 				}
@@ -1259,6 +1276,7 @@ impl Service {
 		events: Vec<SendingEvent>,
 		edu_count: Option<u64>,
 		epoch: Option<u64>,
+		enqueued: Option<Instant>,
 	) -> SendingFuture<'_> {
 		debug_assert!(
 			!events.is_empty() || matches!(dest, Destination::Federation(_)),
@@ -1283,8 +1301,29 @@ impl Service {
 					}
 					let started = Instant::now();
 					let log_server = server.clone();
+					let pdu_ids: Vec<String> =
+						if log::log_enabled!(target: "sender_debug", log::Level::Debug) {
+							events
+								.iter()
+								.filter_map(|event| match event {
+									| SendingEvent::Pdu(pdu_id) => Some(format!("{pdu_id:?}")),
+									| SendingEvent::Edu(_) | SendingEvent::Flush => None,
+								})
+								.collect()
+						} else {
+							Vec::new()
+						};
+					debug!(
+						target: "sender_debug",
+						server = %server,
+						pdu_ids = ?pdu_ids,
+						events = count,
+						queue_wait_ms = enqueued.map(|at| at.elapsed().as_millis()),
+						ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+						"federation transaction picked up by sender"
+					);
 					let result = self
-						.send_events_dest_federation(server, events, edu_count, epoch)
+						.send_events_dest_federation(server, events, edu_count, epoch, enqueued)
 						.await;
 					info!(
 						target: "sender_debug",
@@ -1477,8 +1516,10 @@ impl Service {
 		events: Vec<SendingEvent>,
 		edu_count: Option<u64>,
 		epoch: u64,
+		enqueued: Option<Instant>,
 	) -> SendingResponse {
 		let started = Instant::now();
+		let stage_started = Instant::now();
 		let mut sender_db_calls = 0_u64;
 		let mut source_pdus: Vec<(OwnedEventId, CanonicalJsonObject)> = Vec::new();
 		for event in &events {
@@ -1505,18 +1546,47 @@ impl Service {
 			.metrics
 			.outbound
 			.record_db_calls(sender_db_calls);
+		debug!(
+			target: "sender_debug",
+			server = %server,
+			pdus = source_pdus.len(),
+			elapsed = ?stage_started.elapsed(),
+			"federation transaction loaded event PDUs"
+		);
 
+		let stage_started = Instant::now();
 		let state_hashes = compute_outbound_state_hashes(
 			&self.services,
 			&self.server.config.experimental_features,
 			&source_pdus,
 		)
 		.await;
+		debug!(
+			target: "sender_debug",
+			server = %server,
+			elapsed = ?stage_started.elapsed(),
+			"federation transaction computed state hashes"
+		);
 
+		let stage_started = Instant::now();
+		let event_ids: Vec<String> =
+			if log::log_enabled!(target: "sender_debug", log::Level::Debug) {
+				source_pdus.iter().map(|(id, _)| id.to_string()).collect()
+			} else {
+				Vec::new()
+			};
 		let mut outbound_pdus: Vec<RawJsonValue> = Vec::with_capacity(source_pdus.len());
 		for (_, pdu) in source_pdus {
 			outbound_pdus.push(self.convert_to_outgoing_federation_event(pdu).await);
 		}
+		debug!(
+			target: "sender_debug",
+			server = %server,
+			pdus = outbound_pdus.len(),
+			events = ?event_ids,
+			elapsed = ?stage_started.elapsed(),
+			"federation transaction converted outgoing PDUs"
+		);
 
 		let edus: Vec<Raw<Edu>> = events
 			.iter()
@@ -1587,6 +1657,7 @@ impl Service {
 		self.server.metrics.outbound.record_attempt();
 
 		let now = MilliSecondsSinceUnixEpoch::now();
+		let outbound_pdu_count = outbound_pdus.len();
 		// Monotonic counter seeded from unix-ms at startup, incremented per
 		// transaction -- same scheme Synapse's TransactionManager uses. Content
 		// hashing isn't needed for uniqueness: the counter alone guarantees each
@@ -1606,6 +1677,18 @@ impl Service {
 		conduwuit::debug!(target: "federation_debug", dest = ?server, "Sending federation request to server!");
 		let msc4500_req = Msc4500SendTransactionRequest { inner: request, state_hashes };
 
+		let request_started = Instant::now();
+		debug!(
+			target: "sender_debug",
+			server = %server,
+			txn_id = %txn_id,
+			pdus = outbound_pdu_count,
+			events = ?event_ids,
+			queue_wait_ms = enqueued.map(|at| at.elapsed().as_millis()),
+			prep_ms = started.elapsed().as_millis(),
+			ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+			"federation HTTP request starting"
+		);
 		let result = self
 			.send_federation_request_on_if_current(
 				&self.services.client.sender,
@@ -1614,6 +1697,14 @@ impl Service {
 				msc4500_req,
 			)
 			.await;
+		debug!(
+			target: "sender_debug",
+			server = %server,
+			txn_id = %txn_id,
+			elapsed = ?request_started.elapsed(),
+			ok = result.is_ok(),
+			"federation HTTP request completed"
+		);
 		conduwuit::debug!(target: "federation_debug", dest = ?server, "Finished sending federation request! Result: {:?}", result.is_ok());
 		let outcome = match &result {
 			| Ok(Some(_)) => SendOutcome::Ok,

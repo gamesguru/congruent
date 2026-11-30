@@ -10,7 +10,7 @@ use std::{
 	hash::{DefaultHasher, Hash, Hasher},
 	iter::once,
 	sync::Arc,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -91,6 +91,9 @@ struct Msg {
 	event: SendingEvent,
 	queue_id: Vec<u8>,
 	abort_ack: Option<tokio::sync::oneshot::Sender<()>>,
+	/// When this request entered a sender worker's channel. Used to report how
+	/// long a queued send waited before the worker started its transaction.
+	enqueued: Instant,
 }
 
 #[allow(clippy::module_name_repetitions)]
@@ -236,6 +239,7 @@ impl Service {
 			event,
 			queue_id: keys.into_iter().next().expect("request queue key"),
 			abort_ack: None,
+			enqueued: Instant::now(),
 		})
 	}
 
@@ -251,6 +255,7 @@ impl Service {
 			event,
 			queue_id: keys.into_iter().next().expect("request queue key"),
 			abort_ack: None,
+			enqueued: Instant::now(),
 		})
 	}
 
@@ -321,7 +326,19 @@ impl Service {
 		let keys = self.db.queue_requests(requests.iter().map(|(o, e)| (e, o)));
 
 		for ((dest, event), queue_id) in requests.into_iter().zip(keys) {
-			self.dispatch(Msg { dest, event, queue_id, abort_ack: None })?;
+			debug!(
+				target: "sender_debug",
+				destination = ?dest,
+				pdu_id = ?pdu_id,
+				"federation PDU persisted in destination queue; dispatching sender"
+			);
+			self.dispatch(Msg {
+				dest,
+				event,
+				queue_id,
+				abort_ack: None,
+				enqueued: Instant::now(),
+			})?;
 		}
 
 		Ok(num_servers)
@@ -347,6 +364,7 @@ impl Service {
 			event,
 			queue_id: keys.into_iter().next().expect("request queue key"),
 			abort_ack: None,
+			enqueued: Instant::now(),
 		})
 	}
 
@@ -377,6 +395,7 @@ impl Service {
 			event,
 			queue_id: keys.into_iter().next().expect("request queue key"),
 			abort_ack: None,
+			enqueued: Instant::now(),
 		})
 	}
 
@@ -429,7 +448,13 @@ impl Service {
 		let keys = self.db.queue_requests(requests.iter().map(|(o, e)| (e, o)));
 
 		for ((dest, event), queue_id) in requests.into_iter().zip(keys) {
-			self.dispatch(Msg { dest, event, queue_id, abort_ack: None })?;
+			self.dispatch(Msg {
+				dest,
+				event,
+				queue_id,
+				abort_ack: None,
+				enqueued: Instant::now(),
+			})?;
 		}
 
 		Ok(())
@@ -474,7 +499,7 @@ impl Service {
 			})
 			.collect();
 
-		let started_at = std::time::Instant::now();
+		let started_at = Instant::now();
 		let mut keys = keys;
 		loop {
 			let mut pending = Vec::new();
@@ -528,6 +553,7 @@ impl Service {
 					event: SendingEvent::Flush,
 					queue_id: Vec::<u8>::new(),
 					abort_ack: None,
+			enqueued: Instant::now(),
 				})
 			})
 			.await
@@ -771,6 +797,7 @@ impl Service {
 					event: SendingEvent::Flush,
 					queue_id: Vec::new(),
 					abort_ack: Some(ack),
+					enqueued: Instant::now(),
 				})
 				.is_ok()
 			{

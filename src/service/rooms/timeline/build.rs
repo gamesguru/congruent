@@ -280,11 +280,19 @@ pub async fn queue_pdu_federation(
 		"build_and_append_pdu: final destination set"
 	);
 	trace!("Sending PDU {} to {} servers", pdu.event_id(), servers.len());
+	let send_queued_at = std::time::Instant::now();
 	let num_sent = self
 		.services
 		.sending
 		.send_pdu_servers(servers.iter().cloned().stream(), &pdu_id)
 		.await?;
+	debug!(
+		target: "sender_debug",
+		event_id = %pdu.event_id(),
+		destinations = ?servers,
+		elapsed = ?send_queued_at.elapsed(),
+		"federation PDU queue dispatch completed"
+	);
 
 	if num_sent > 0 {
 		info!("Sending to federation");
