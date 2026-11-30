@@ -1352,6 +1352,75 @@ mod tests {
 		);
 	}
 
+	// A promotion queued before an administrator purged the outlier must not
+	// resurrect it from the retained body.
+	#[conduwuit_macros::async_test]
+	async fn purged_outlier_is_not_resurrected_by_deferred_promotion() {
+		let _serial = crate::DB_TEST_MUTEX.lock().await;
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+		let db_path = std::env::temp_dir().join(format!(
+			"conduwuit_deferred_purge_test_{}_{count}",
+			std::process::id()
+		));
+		let _ = std::fs::remove_dir_all(&db_path);
+		let _guard = TestDb(db_path.clone());
+		let config_raw = RawConfig::from_toml(&format!(
+			r#"
+				server_name = "test.conduwuit.local"
+				database_path = "{}"
+				"#,
+			db_path.to_string_lossy().replace('\\', "/")
+		))
+		.expect("failed to parse test config");
+		let config = Config::new(&config_raw).expect("failed to validate test config");
+		let runtime_handle = ();
+		let server = Arc::new(Server::new(config, Some(&runtime_handle), Log {
+			reload: LogLevelReloadHandles,
+			capture: Arc::new(capture::State),
+		}));
+		let services = Services::build(server).expect("failed to build test services");
+		let event_handler = &services.rooms.event_handler;
+
+		let room_id = slipstream::RoomId::parse("!room:origin.example").unwrap();
+		let event_id = EventId::parse("$purged:origin.example").unwrap();
+		let pdu: CanonicalJsonObject = slipstream::codec::from_str(
+			r#"{"auth_events":[],"content":{"creator":"@a:origin.example","room_version":"12"},
+				"depth":1,"origin_server_ts":1,"prev_events":[],"room_id":"!room:origin.example",
+				"sender":"@a:origin.example","type":"m.room.create"}"#,
+		)
+		.unwrap();
+		services
+			.rooms
+			.outlier
+			.add_pdu_outlier(&event_id, &pdu, Some(&room_id))
+			.await;
+		services.rooms.timeline.remove_outlier(&event_id).await;
+		assert!(
+			services
+				.rooms
+				.timeline
+				.get_event_metadata(&event_id)
+				.await
+				.is_err(),
+			"the outlier metadata should be gone"
+		);
+
+		event_handler
+			.retry_promotion(&room_id, &event_id, &pdu, &RoomVersionId::V12, &[])
+			.await
+			.unwrap();
+		assert!(
+			services
+				.rooms
+				.timeline
+				.get_pdu_id(&event_id)
+				.await
+				.is_err(),
+			"a purged outlier must not be promoted"
+		);
+	}
+
 	#[test]
 	fn ordinary_notary_fallback_is_only_for_bad_request() {
 		assert!(should_retry_legacy_notary_query(http::StatusCode::BAD_REQUEST));
