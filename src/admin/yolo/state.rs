@@ -1220,17 +1220,20 @@ pub(super) async fn audit_membership(
 							Some(&room_id),
 						);
 						self.services.rooms.timeline.apply_batch(demote_batch);
+						drop(insert_lock);
 					} else {
 						// No PDU JSON to demote to; fall back to the old
 						// delete-everything behavior for this unrecoverable event.
+						// Drop the insert lock before taking the federation lock:
+						// acceptance takes them in the opposite order, and
+						// `remove_from_timeline` takes the federation lock.
+						drop(insert_lock);
 						self.services
 							.rooms
 							.timeline
 							.remove_from_timeline(&event_id)
 							.await;
 					}
-
-					drop(insert_lock);
 
 					pass_purged = pass_purged.saturating_add(1);
 					total_purged = total_purged.saturating_add(1);

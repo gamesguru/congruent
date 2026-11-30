@@ -32,7 +32,7 @@ use slipstream::{
 };
 use tokio::sync::Notify;
 
-use crate::{Dep, globals, sending};
+use crate::{Dep, globals, rooms, sending};
 
 #[derive(Clone, Copy, Debug)]
 struct BackoffState {
@@ -82,6 +82,7 @@ pub struct Service {
 struct Services {
 	globals: Dep<globals::Service>,
 	sending: Dep<sending::Service>,
+	event_handler: Dep<rooms::event_handler::Service>,
 	server: Arc<Server>,
 }
 
@@ -163,6 +164,8 @@ impl crate::Service for Service {
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
 				sending: args.depend::<sending::Service>("sending"),
+				event_handler: args
+					.depend::<rooms::event_handler::Service>("rooms::event_handler"),
 				server: args.server.clone(),
 			},
 			db: Data {
@@ -467,7 +470,18 @@ pub fn add_signing_keys(
 	raw_new_keys: &Raw<ServerSigningKeys>,
 	source: FetchSource,
 ) -> std::future::Ready<Result<ServerSigningKeys>> {
-	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source))
+	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source, true))
+}
+
+/// Merge a response fetched by the deferred-key worker without waking the
+/// worker again for its own fetch.
+#[implement(Service)]
+pub fn add_signing_keys_for_deferred_retry(
+	&self,
+	raw_new_keys: &Raw<ServerSigningKeys>,
+	source: FetchSource,
+) -> std::future::Ready<Result<ServerSigningKeys>> {
+	std::future::ready(self.add_signing_keys_sync(raw_new_keys, source, false))
 }
 
 /// Turn a stored-verified response into pin evidence, so a body the retained
@@ -505,6 +519,7 @@ fn add_signing_keys_sync(
 	&self,
 	raw_new_keys: &Raw<ServerSigningKeys>,
 	source: FetchSource,
+	wake_deferred: bool,
 ) -> Result<ServerSigningKeys> {
 	let new_keys: ServerSigningKeys = raw_new_keys
 		.deserialize()
@@ -524,6 +539,27 @@ fn add_signing_keys_sync(
 	}
 
 	let observed = observed_keys(&new_keys);
+	// Only evidence this server did not already hold can prove an event that is
+	// waiting for key evidence. Waking on every identical notary response would
+	// retry unrelated events and spend their backoff for nothing. A refresh
+	// that keeps the body but extends its validity window, or widens a retired
+	// key's `expired_ts`, is new evidence too.
+	let changed = observed.iter().any(|key| {
+		match self.db.mtxdb_keys.read_key(origin.as_bytes(), &key.key_id) {
+			| Ok(Some(stored)) =>
+				stored.is_evicted()
+					|| stored.key != key.key
+					|| (key.expired_ts.is_none() && stored.valid_until_ts < key.valid_until_ts)
+					|| match (stored.expired_ts, key.expired_ts) {
+						| (_, None) => false,
+						| (None, Some(_)) => true,
+						| (Some(previous), Some(current)) => current > previous,
+					},
+			// A missing key is new evidence. A read failure must not suppress a
+			// wake either; the update below reports the real error.
+			| Ok(None) | Err(_) => true,
+		}
+	});
 	let sighting = source.sighting();
 	let update = conduwuit_mtxdb::server_keys::KeyUpdate {
 		origin: origin.as_bytes(),
@@ -553,6 +589,18 @@ fn add_signing_keys_sync(
 	let merged = merged.map_err(|error| {
 		err!(Database("Failed to update mtxdb signing keys for {origin}: {error}"))
 	})?;
+	// A declined payload is new evidence even when every body was already
+	// bound: it is available only as a pending copy that a pin can recover.
+	// A displaced body is likewise a body change the pre-read could not see.
+	let changed = changed
+		|| merged.issues.iter().any(|issue| {
+			matches!(
+				issue.kind,
+				conduwuit_mtxdb::server_keys::KeyIssueKind::PayloadDeclined
+					| conduwuit_mtxdb::server_keys::KeyIssueKind::PayloadNotStored
+					| conduwuit_mtxdb::server_keys::KeyIssueKind::Displaced
+			)
+		});
 	// `update_server_keys` stores this verbatim payload in the same transaction
 	// as the native key records and their merged Notary view.
 	for issue in &merged.issues {
@@ -596,6 +644,12 @@ fn add_signing_keys_sync(
 	let mut out = signing_keys_from_native(origin, &merged.keys)?;
 	out.signatures = new_keys.signatures;
 	out.valid_until_ts = new_keys.valid_until_ts;
+	// New bodies may prove an event the retry queue is holding. Wake only the
+	// entries for this origin, and only when the observation actually added a
+	// body or its signed payload.
+	if wake_deferred && changed {
+		self.services.event_handler.wake_deferred_pins(origin);
+	}
 	Ok(out)
 }
 

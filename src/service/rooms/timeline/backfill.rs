@@ -1344,6 +1344,23 @@ pub async fn backfill_pdu(
 		},
 	};
 
+	// Do not publish state-at-event until the signing bodies are durably pinned.
+	// If evidence is unavailable, keep the validated PDU as an outlier and retry
+	// this backfill operation later with its original server-assigned count.
+	if let Err(error) = self
+		.pin_signing_keys(&room_id, &event_id, &json_value)
+		.await
+	{
+		if !crate::server_keys::is_deferral(&error) {
+			return Err(error);
+		}
+		self.services
+			.event_handler
+			.defer_pin_backfill(&event_id, &room_id, origin, &json_value, &room_version_id, count)
+			.await?;
+		return Ok(());
+	}
+
 	// Compute the event's genuine state-at-event via real state resolution
 	// BEFORE acquiring insert_lock. This can involve federation I/O
 	// (/state_ids or single-hop /event fallback if local resolution can't
@@ -1389,9 +1406,6 @@ pub async fn backfill_pdu(
 		);
 		return Ok(());
 	}
-
-	self.pin_signing_keys(&room_id, &event_id, &json_value)
-		.await?;
 
 	let count: i64 = match count {
 		| Some(count) => count.try_into()?,
@@ -1579,7 +1593,26 @@ pub async fn promote_outlier_batch<'a>(
 	}
 	.into();
 
-	self.pin_signing_keys(room_id, event_id, &value).await?;
+	if let Err(error) = self.pin_signing_keys(room_id, event_id, &value).await {
+		if !crate::server_keys::is_deferral(&error) {
+			return Err(error);
+		}
+		// Keep the event as an outlier and queue the promotion. The retry pins
+		// with freshly fetched evidence and then re-enters this path from
+		// history.
+		let room_version = self.services.state.get_room_version(room_id).await?;
+		self.services
+			.event_handler
+			.defer_pin_promotion(
+				event_id,
+				room_id,
+				&pdu.sender.server_name(),
+				&value,
+				&room_version,
+			)
+			.await?;
+		return Ok(PromoteOutlierOutcome::Skipped);
+	}
 
 	self.associate_current_state(room_id, event_id).await?;
 	self.db
@@ -1972,6 +2005,12 @@ fn topo_sort_by_prev_events(
 /// Force-insert a PDU directly into the timeline, bypassing all auth checks.
 /// The caller provides the already-parsed PDU and its canonical JSON.
 /// Returns the assigned PduId on success.
+///
+/// No signing keys are pinned here. This path exists to repair or import data
+/// whose signatures and authorization were deliberately not verified, so there
+/// is no verified key binding to retain. Events admitted through validation pin
+/// in [`Self::append_pdu`], [`Self::backfill_pdu`] and
+/// [`Self::promote_outlier_batch`].
 #[implement(super::Service)]
 pub async fn force_insert_pdu(
 	&self,

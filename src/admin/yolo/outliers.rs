@@ -154,7 +154,7 @@ pub(super) async fn purge_outliers(
 ) -> Result {
 	// Fast path: single event by ID
 	if let Some(ref eid) = event_id {
-		self.services.rooms.outlier.remove_outlier(eid).await;
+		self.services.rooms.timeline.remove_outlier(eid).await;
 		return self.write_str(&format!("Purged outlier {eid}")).await;
 	}
 
@@ -203,7 +203,7 @@ pub(super) async fn purge_outliers(
 			let skipped = std::sync::Arc::clone(&skipped);
 			async move {
 				if force {
-					self.services.rooms.outlier.remove_outlier(&event_id).await;
+					self.services.rooms.timeline.remove_outlier(&event_id).await;
 					purged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				} else if self
 					.services

@@ -39,6 +39,7 @@ use conduwuit_core::{
 		pdu::{PduCount, PduEvent},
 	},
 	utils::{MutexMap, MutexMapGuard, stream::TryIgnore},
+	warn,
 };
 use futures::{Future, Stream, StreamExt, TryStreamExt, pin_mut};
 use slipstream::{
@@ -439,7 +440,49 @@ impl Service {
 
 	#[inline]
 	pub async fn remove_from_timeline(&self, event_id: &EventId) {
+		let room_id = self
+			.get_pdu_json(event_id)
+			.or_else(|_| self.get_outlier_pdu_json(event_id))
+			.ok()
+			.and_then(|json| {
+				json.get("room_id")
+					.and_then(|value| value.as_str())
+					.and_then(|id| RoomId::parse(id).ok())
+			});
+		let _room_guard = if let Some(room_id) = &room_id {
+			Some(
+				self.services
+					.event_handler
+					.mutex_federation
+					.lock(room_id)
+					.await,
+			)
+		} else {
+			None
+		};
 		self.db.remove_from_timeline(event_id).await;
+		// `db::remove_from_timeline` drops the metadata row when no outlier copy
+		// remains, so a missing row here means the event is no longer retained
+		// anywhere and can no longer authorize anything. An outlier (for example
+		// a soft-failed event) keeps its metadata and its pins. A row that is not
+		// an outlier is a demotion in progress (`remove_timeline_pointers` is the
+		// demotion path), so keep its pins too.
+		match self.get_event_metadata(event_id).await {
+			| Ok(_) => (),
+			| Err(error) if error.is_not_found() => {
+				if let Err(error) = self.services.server_keys.release_event_keys(event_id).await {
+					warn!(
+						%event_id,
+						"Failed to release signing-key pins after timeline deletion: {error}"
+					);
+				}
+			},
+			| Err(error) => warn!(
+				%event_id,
+				"Cannot tell whether a timeline-deleted event is still an outlier; keeping its \
+				 pins: {error}"
+			),
+		}
 	}
 
 	/// Strips only the event's timeline pointers plus its now-stale
@@ -619,6 +662,26 @@ impl Service {
 
 	#[inline]
 	pub async fn remove_outlier(&self, event_id: &EventId) {
+		let room_id = self
+			.get_pdu_json(event_id)
+			.or_else(|_| self.get_outlier_pdu_json(event_id))
+			.ok()
+			.and_then(|json| {
+				json.get("room_id")
+					.and_then(|value| value.as_str())
+					.and_then(|id| RoomId::parse(id).ok())
+			});
+		let _room_guard = if let Some(room_id) = &room_id {
+			Some(
+				self.services
+					.event_handler
+					.mutex_federation
+					.lock(room_id)
+					.await,
+			)
+		} else {
+			None
+		};
 		self.services.outlier.remove_outlier(event_id).await;
 	}
 

@@ -880,6 +880,14 @@ async fn join_room_by_id_helper_remote_process(
 	// context when the state root is published below. Pin their signing bodies
 	// first: later timeline promotion also pins, but it happens after publishing
 	// this state and currently logs promotion failures without undoing the join.
+	// One call batches the verification and uses a single disk sync.
+	//
+	// A missing body (deferral) or storage failure aborts the join rather than
+	// publishing state whose evidence could be evicted while it is served. The
+	// client can retry the join; carrying on and queueing would leave the new
+	// room's authorization context unprotected. Pins already written before a
+	// storage failure remain, which only retains those keys for longer.
+	let mut pin_events = Vec::new();
 	let mut pin_event_ids = BTreeSet::new();
 	for event_id in &outlier_event_ids {
 		if !pin_event_ids.insert(event_id.clone()) {
@@ -892,16 +900,15 @@ async fn join_room_by_id_helper_remote_process(
 			.map_err(|error| {
 				err!(Database("Cannot read validated send_join event {event_id}: {error}"))
 			})?;
-		services
-			.server_keys
-			.pin_accepted_event(event_id, &value, &room_version_id)
-			.await
-			.map_err(|error| {
-				err!(Database(
-					"Cannot retain signing keys for send_join event {event_id}: {error}"
-				))
-			})?;
+		pin_events.push((event_id.clone(), value));
 	}
+	services
+		.server_keys
+		.pin_accepted_events(&pin_events, &room_version_id)
+		.await
+		.map_err(|error| {
+			err!(Database("Cannot retain signing keys for send_join state: {error}"))
+		})?;
 
 	let mut entries = Vec::with_capacity(state.len());
 	for (&shortstatekey, event_id) in &state {

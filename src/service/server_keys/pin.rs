@@ -3,13 +3,13 @@
 
 use std::sync::RwLock;
 
-use conduwuit::{Result, err, implement};
+use conduwuit::{Result, err, implement, warn};
 use conduwuit_mtxdb::{
 	StorageError,
 	server_keys::{KeySighting, ObservedKey, PinEvidence, PinnedKey, ServerKeysAdapter},
 };
 use slipstream::{
-	CanonicalJsonObject, EventId, OwnedServerName, RoomVersionId,
+	CanonicalJsonObject, EventId, OwnedEventId, OwnedServerName, RoomVersionId,
 	signatures::{required_keys, verify_event},
 };
 
@@ -112,6 +112,59 @@ pub async fn pin_accepted_event_with_evidence(
 	room_version: &RoomVersionId,
 	evidence: &[KeyPinEvidence],
 ) -> Result {
+	let Some(pins) = self
+		.event_key_pins(event_id, json, room_version, evidence)
+		.await?
+	else {
+		return Ok(());
+	};
+	self.commit_event_pins(vec![pins], evidence).await
+}
+
+/// Pin the key bodies of several accepted events with one disk sync.
+///
+/// Every event is verified and its pins computed before anything is written,
+/// so a missing body defers the whole call and a caller cannot publish state
+/// whose authorization evidence was only partly verified. The pins are then
+/// written one event at a time; a storage failure part-way can leave the
+/// earlier events' pins in place. That only retains keys longer than necessary
+/// and the caller still sees the failure.
+#[implement(super::Service)]
+pub async fn pin_accepted_events(
+	&self,
+	events: &[(OwnedEventId, CanonicalJsonObject)],
+	room_version: &RoomVersionId,
+) -> Result {
+	let mut pins = Vec::with_capacity(events.len());
+	for (event_id, json) in events {
+		if let Some(event_pins) = self
+			.event_key_pins(event_id, json, room_version, &[])
+			.await?
+		{
+			pins.push(event_pins);
+		}
+	}
+	self.commit_event_pins(pins, &[]).await
+}
+
+/// The key bodies one event needs pinned.
+struct EventKeyPins {
+	event_id: OwnedEventId,
+	pins: Vec<PinnedKey>,
+	origins: Vec<OwnedServerName>,
+}
+
+/// Verify `json` and collect the pins it needs. `None` means the event needs
+/// no pins: it is bypassed, signed only by this server, or carries no
+/// signatures.
+#[implement(super::Service)]
+async fn event_key_pins(
+	&self,
+	event_id: &EventId,
+	json: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	evidence: &[KeyPinEvidence],
+) -> Result<Option<EventKeyPins>> {
 	if self
 		.services
 		.server
@@ -120,7 +173,7 @@ pub async fn pin_accepted_event_with_evidence(
 		.iter()
 		.any(|bypassed| bypassed.as_str() == event_id.as_str())
 	{
-		return Ok(());
+		return Ok(None);
 	}
 
 	let mut event = json.clone();
@@ -129,13 +182,13 @@ pub async fn pin_accepted_event_with_evidence(
 	}
 	let event = isolate_origin_signatures(&event, room_version);
 	let Ok(required) = required_keys(&event, room_version) else {
-		return Ok(());
+		return Ok(None);
 	};
 	if required
 		.keys()
 		.all(|origin| self.services.globals.server_is_ours(origin))
 	{
-		return Ok(());
+		return Ok(None);
 	}
 
 	// The bound bodies; the retained alternatives are added by the search.
@@ -196,34 +249,76 @@ pub async fn pin_accepted_event_with_evidence(
 		})
 		.collect();
 	if pins.is_empty() {
-		return Ok(());
+		return Ok(None);
 	}
 
-	let adapter = self.db.mtxdb_keys.clone();
-	let id = event_id.to_owned();
-	let key_history = self.key_history.clone();
-	let origins: Vec<_> = required
+	let origins = required
 		.keys()
 		.filter(|origin| !self.services.globals.server_is_ours(origin))
 		.cloned()
 		.collect();
+	Ok(Some(EventKeyPins {
+		event_id: event_id.to_owned(),
+		pins,
+		origins,
+	}))
+}
+
+/// Commit `events` in one blocking task. Every event's evidence is offered to
+/// its own pin, and the key-history cache is cleared for every origin after
+/// the batch, whatever it returns.
+#[implement(super::Service)]
+async fn commit_event_pins(
+	&self,
+	events: Vec<EventKeyPins>,
+	evidence: &[KeyPinEvidence],
+) -> Result {
+	if events.is_empty() {
+		return Ok(());
+	}
+	let adapter = self.db.mtxdb_keys.clone();
+	let key_history = self.key_history.clone();
 	let evidence = evidence.to_vec();
 	self.services
 		.server
 		.runtime()
 		.spawn_blocking(move || {
+			if evidence.is_empty() {
+				// No fresh response to offer: every event can use the plain
+				// native pin, and one sync covers the whole batch.
+				let batch: Vec<(Vec<u8>, Vec<PinnedKey>)> = events
+					.iter()
+					.map(|event| (event.event_id.as_bytes().to_vec(), event.pins.clone()))
+					.collect();
+				let result = adapter.pin_events(&batch);
+				for event in &events {
+					for origin in &event.origins {
+						invalidate_key_history_cache(&key_history, origin);
+					}
+				}
+				return result;
+			}
 			let evidence: Vec<PinEvidence<'_>> =
 				evidence.iter().map(KeyPinEvidence::view).collect();
-			pin_and_invalidate(&adapter, &key_history, id.as_bytes(), &pins, &origins, &evidence)
+			events.iter().try_for_each(|event| {
+				pin_and_invalidate(
+					&adapter,
+					&key_history,
+					event.event_id.as_bytes(),
+					&event.pins,
+					&event.origins,
+					&evidence,
+				)
+			})
 		})
 		.await?
 		.map_err(|error| match error {
 			// Only missing evidence is a deferral. A failed commit, sync or
 			// corrupt record must still abort the transaction.
 			| StorageError::NotFound(_) => conduwuit::Error::ServerKeyEvidenceDeferred(
-				format!("{event_id}: cannot pin its keys: {error}").into(),
+				format!("cannot pin accepted event keys: {error}").into(),
 			),
-			| other => err!(Database("Failed to pin keys for {event_id}: {other}")),
+			| other => err!(Database("Failed to pin accepted event keys: {other}")),
 		})
 }
 
@@ -237,25 +332,121 @@ pub async fn release_event_keys(&self, event_id: &EventId) -> Result {
 	let adapter = self.db.mtxdb_keys.clone();
 	let key_history = self.key_history.clone();
 	let id = event_id.to_owned();
+	let result = self
+		.services
+		.server
+		.runtime()
+		.spawn_blocking(move || release_event_keys_blocking(&adapter, &key_history, &id))
+		.await?;
+	if let Err(error) = &result {
+		self.defer_pin_release(event_id, error);
+	}
+	result.map_err(|error| err!(Database("Failed to release keys for {event_id}: {error}")))
+}
+
+/// Release an event's pins without queueing another retry on failure.
+///
+/// The deferred worker already owns this event's retry schedule. Calling
+/// [`Self::release_event_keys`] from the worker would write a fresh entry that
+/// the worker immediately replaces with its own reschedule, so the extra write
+/// is redundant; if the worker's write then failed, the fresh record would also
+/// have reset the attempt count and delay.
+#[implement(super::Service)]
+pub async fn release_event_keys_for_retry(&self, event_id: &EventId) -> Result {
+	let adapter = self.db.mtxdb_keys.clone();
+	let key_history = self.key_history.clone();
+	let id = event_id.to_owned();
 	self.services
 		.server
 		.runtime()
-		.spawn_blocking(move || {
-			let pins = adapter.read_event_pins(id.as_bytes())?;
-			adapter.release_event_keys(id.as_bytes())?;
-			for pin in &pins {
-				let Ok(origin) = std::str::from_utf8(&pin.origin) else {
-					continue;
-				};
-				let Ok(origin) = OwnedServerName::parse(origin) else {
-					continue;
-				};
-				invalidate_key_history_cache(&key_history, &origin);
-			}
-			Ok::<(), StorageError>(())
-		})
+		.spawn_blocking(move || release_event_keys_blocking(&adapter, &key_history, &id))
 		.await?
 		.map_err(|error| err!(Database("Failed to release keys for {event_id}: {error}")))
+}
+
+impl super::Service {
+	/// Persist a release request for [`mark_event_rejected`], which is itself
+	/// synchronous. The worker performs the release under the room lock after
+	/// rechecking that the event is still rejected or no longer retained.
+	///
+	/// Events that never had pins are the common case and are left alone, so
+	/// rejections cannot fill the release queue. If the pin lookup fails, the
+	/// release is queued to be safe; if the queue itself is full, the release
+	/// is attempted synchronously instead of being dropped.
+	///
+	/// That synchronous fallback deliberately takes no room lock and does not
+	/// re-check retention. It runs only when queuing fails. If it also fails,
+	/// the failure is not retried, so the pins may be retained indefinitely.
+	///
+	/// [`mark_event_rejected`]: crate::rooms::pdu_metadata::Service::mark_event_rejected
+	pub fn release_event_keys_now(&self, event_id: &EventId) -> Result {
+		// Most rejected events were never pinned. Queueing a release for every
+		// one would let unrelated rejections fill the release queue and compete
+		// with events waiting for key evidence, so check first. A read failure
+		// means we cannot tell and must queue to be safe.
+		match self.db.mtxdb_keys.read_event_pins(event_id.as_bytes()) {
+			| Ok(pins) if pins.is_empty() => return Ok(()),
+			| Ok(_) => (),
+			| Err(error) => warn!(
+				%event_id,
+				"Cannot read signing-key pins before rejecting; queueing a release: {error}"
+			),
+		}
+		if let Err(error) = self.services.event_handler.defer_pin_release(event_id) {
+			// If the release queue is full or storage failed, try the release
+			// now instead of leaking the pins with no retry.
+			warn!(
+				%event_id,
+				"Could not queue signing-key pin release; releasing synchronously: {error}"
+			);
+			return release_event_keys_blocking(
+				&self.db.mtxdb_keys,
+				self.key_history.as_ref(),
+				event_id,
+			)
+			.map_err(|error| {
+				err!(Database(
+					"Failed to release keys for {event_id} after queueing failed: {error}"
+				))
+			});
+		}
+		Ok(())
+	}
+
+	fn defer_pin_release(&self, event_id: &EventId, cause: &StorageError) {
+		if let Err(error) = self.services.event_handler.defer_pin_release(event_id) {
+			warn!(
+				%event_id,
+				?cause,
+				"Could not queue a retry for failed signing-key pin release: {error}"
+			);
+		}
+	}
+}
+
+/// Shared body of the blocking and synchronous release paths.
+fn release_event_keys_blocking(
+	adapter: &ServerKeysAdapter,
+	key_history: &RwLock<KeyHistoryCache>,
+	event_id: &EventId,
+) -> Result<(), StorageError> {
+	let pins = adapter.read_event_pins(event_id.as_bytes())?;
+	// Most rejected events were never pinned, and skipping the sync keeps that
+	// common case cheap.
+	if pins.is_empty() {
+		return Ok(());
+	}
+	adapter.release_event_keys(event_id.as_bytes())?;
+	for pin in &pins {
+		let Ok(origin) = std::str::from_utf8(&pin.origin) else {
+			continue;
+		};
+		let Ok(origin) = OwnedServerName::parse(origin) else {
+			continue;
+		};
+		invalidate_key_history_cache(key_history, &origin);
+	}
+	Ok(())
 }
 
 /// Pin `pins`, which may move pending copies into the history, then drop the
@@ -422,5 +613,38 @@ mod tests {
 		// The copy has moved, so a stale cache would find nothing here.
 		assert_eq!(lookup().as_slice(), expected);
 		pin(b"$two").unwrap();
+
+		// Releasing one event's pins must drop only its reference: the other
+		// event still needs the same body.
+		let event_id = slipstream::EventId::parse("$one").unwrap();
+		assert_eq!(
+			service
+				.db
+				.mtxdb_keys
+				.read_event_pins(event_id.as_bytes())
+				.unwrap()
+				.len(),
+			1
+		);
+		service.release_event_keys(&event_id).await.unwrap();
+		assert!(
+			service
+				.db
+				.mtxdb_keys
+				.read_event_pins(event_id.as_bytes())
+				.unwrap()
+				.is_empty()
+		);
+		// The other event still references the body, so its pin must survive.
+		assert_eq!(
+			service
+				.db
+				.mtxdb_keys
+				.read_event_pins(b"$two")
+				.unwrap()
+				.len(),
+			1
+		);
+		assert_eq!(lookup().as_slice(), expected);
 	}
 }

@@ -33,7 +33,7 @@ use database::Map;
 use futures::{FutureExt, StreamExt, pin_mut};
 pub use handle_outlier_pdu::AuthRecoveryStage;
 use slipstream::{
-	OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, RoomVersionId,
+	OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, RoomVersionId, ServerName,
 	events::room::create::RoomCreateEventContent,
 };
 use tokio::sync::Notify;
@@ -45,11 +45,24 @@ struct Data {
 	deferred_pins: Arc<Map>,
 	/// Serializes the queue capacity check with insertion.
 	deferred_pin_lock: async_lock::Mutex<()>,
+	/// Running `(count, bytes)` of queued processing entries, so a new
+	/// deferral never has to scan the queue. Rebuilt from storage when the
+	/// service starts.
+	deferred_totals: std::sync::Mutex<(usize, usize)>,
+	/// Running `(count, bytes)` of queued pin releases. Kept separate from
+	/// `deferred_totals` so rejected events cannot displace events waiting for
+	/// key evidence.
+	deferred_release_totals: std::sync::Mutex<(usize, usize)>,
+	/// Origins whose new key evidence should bypass retry backoff.
+	deferred_wake_origins: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 pub struct Service {
 	db: Data,
 	interrupt: Notify,
+	/// Wakes the retry worker when new key evidence is stored, so a deferred
+	/// event does not wait out its backoff.
+	pub(super) wake: Notify,
 	pub mutex_federation: RoomMutexMap,
 	/// Coalesces recovery attempts for the same state snapshot anchor.
 	fetch_state_mutex: MutexMap<OwnedEventId, ()>,
@@ -121,12 +134,30 @@ type StateIdsResponse =
 #[async_trait]
 impl crate::Service for Service {
 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
+		let deferred_pins = args.db["event_handler_deferred_pins"].clone();
+		// Rebuild the running totals once, so enqueuing never has to scan.
+		let entries = deferred_pins.raw_entries()?;
+		let (mut deferred_totals, mut deferred_release_totals) =
+			((0_usize, 0_usize), (0_usize, 0_usize));
+		for (key, value) in &entries {
+			let totals = if deferred_pin::is_release_key(key) {
+				&mut deferred_release_totals
+			} else {
+				&mut deferred_totals
+			};
+			totals.0 = totals.0.saturating_add(1);
+			totals.1 = totals.1.saturating_add(value.len());
+		}
 		Ok(Arc::new(Self {
 			db: Data {
-				deferred_pins: args.db["event_handler_deferred_pins"].clone(),
+				deferred_pins,
 				deferred_pin_lock: async_lock::Mutex::new(()),
+				deferred_totals: std::sync::Mutex::new(deferred_totals),
+				deferred_release_totals: std::sync::Mutex::new(deferred_release_totals),
+				deferred_wake_origins: std::sync::Mutex::new(std::collections::BTreeSet::new()),
 			},
 			interrupt: Notify::new(),
+			wake: Notify::new(),
 			mutex_federation: RoomMutexMap::new(),
 			fetch_state_mutex: MutexMap::new(),
 			fetch_state_cache: dashmap::DashMap::new(),
@@ -175,15 +206,26 @@ impl crate::Service for Service {
 		let mut delay = Duration::from_secs(10);
 		loop {
 			let interrupt = self.interrupt.notified();
+			let wake = self.wake.notified();
 			let tick = async move { smol::Timer::after(delay).await };
-			pin_mut!(interrupt, tick);
-			futures::select_biased! {
+			pin_mut!(interrupt, wake, tick);
+			let woke_for_keys = futures::select_biased! {
 				() = interrupt.fuse() => break,
-				_ = tick.fuse() => (),
-			}
+				() = wake.fuse() => true,
+				_ = tick.fuse() => false,
+			};
 			delay = Duration::from_secs(30);
+			let wake_origins = woke_for_keys.then(|| {
+				std::mem::take(
+					&mut *self
+						.db
+						.deferred_wake_origins
+						.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner),
+				)
+			});
 
-			if let Err(error) = self.retry_deferred_pins().await {
+			if let Err(error) = self.retry_deferred_pins(wake_origins.as_ref()).await {
 				debug_warn!("Deferred key-pin retry pass failed: {error}");
 			}
 		}
@@ -197,6 +239,20 @@ impl crate::Service for Service {
 }
 
 impl Service {
+	/// Retry entries for this origin soon, even if their backoff deadline is in
+	/// the future. Origins are collected before the pass, so a wake received
+	/// during a pass remains pending for the next one.
+	pub fn wake_deferred_pins(&self, origin: &ServerName) {
+		self.db
+			.deferred_wake_origins
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(origin.to_string());
+		self.wake.notify_one();
+	}
+}
+
+impl Service {
 	/// Build a prioritized list of federation servers for fetching events:
 	///  1. origin (the server that sent the transaction)
 	///  2. event sender's homeserver (structurally guaranteed to have the
@@ -206,7 +262,7 @@ impl Service {
 	pub async fn build_federation_server_list(
 		&self,
 		room_id: &RoomId,
-		origin: &slipstream::ServerName,
+		origin: &ServerName,
 		room_server_cap: usize,
 	) -> Vec<OwnedServerName> {
 		self.build_federation_server_list_with_sender(room_id, origin, None, room_server_cap)
@@ -219,8 +275,8 @@ impl Service {
 	pub async fn build_federation_server_list_with_sender(
 		&self,
 		room_id: &RoomId,
-		origin: &slipstream::ServerName,
-		event_sender_server: Option<&slipstream::ServerName>,
+		origin: &ServerName,
+		event_sender_server: Option<&ServerName>,
 		room_server_cap: usize,
 	) -> Vec<OwnedServerName> {
 		let mut room_servers: Vec<OwnedServerName> = self
@@ -284,12 +340,7 @@ impl Service {
 		servers
 	}
 
-	pub fn update_peer_stats(
-		&self,
-		server: &slipstream::ServerName,
-		success: bool,
-		latency: Duration,
-	) {
+	pub fn update_peer_stats(&self, server: &ServerName, success: bool, latency: Duration) {
 		let latency_ms = u32::try_from(latency.as_millis()).unwrap_or(u32::MAX);
 		let stats = self.peer_scorer.entry(server.to_owned()).or_default();
 		if success {
@@ -317,7 +368,7 @@ impl Service {
 	pub async fn build_server_pool(
 		&self,
 		room_id: &RoomId,
-		primary: &slipstream::ServerName,
+		primary: &ServerName,
 		room_server_cap: usize,
 	) -> server_pool::ServerPool {
 		let ranked = self

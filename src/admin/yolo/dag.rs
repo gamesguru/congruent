@@ -1849,7 +1849,7 @@ pub(super) async fn dedup_room(&self, room_id: OwnedRoomId, dry_run: bool) -> Re
 					.await;
 				self.services
 					.rooms
-					.outlier
+					.timeline
 					.remove_outlier(stored_event_id)
 					.await;
 			}

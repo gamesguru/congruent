@@ -12,6 +12,7 @@ use self::data::Data;
 use crate::{
 	Dep,
 	rooms::{self, timeline::PdusIterItem},
+	server_keys,
 };
 
 pub struct Service {
@@ -23,6 +24,7 @@ struct Services {
 	short: Dep<rooms::short::Service>,
 	timeline: Dep<rooms::timeline::Service>,
 	state_accessor: Dep<rooms::state_accessor::Service>,
+	server_keys: Dep<server_keys::Service>,
 }
 
 /// Machine-checkable classification of why an event was rejected during
@@ -302,6 +304,7 @@ impl crate::Service for Service {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 				state_accessor: args
 					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
+				server_keys: args.depend::<server_keys::Service>("server_keys"),
 			},
 			db: Data::new(&args),
 		}))
@@ -457,7 +460,8 @@ impl Service {
 	pub fn mark_event_rejected(&self, event_id: &EventId, reason: &str) -> Result<()> {
 		// Resolution caches events together with their verdict.
 		self.services.short.leanevent_cache.invalidate(event_id);
-		self.db.mark_event_rejected(event_id, reason)
+		self.db.mark_event_rejected(event_id, reason)?;
+		self.release_pins_if_permanent(event_id)
 	}
 
 	/// Batch variant of [`Self::mark_event_rejected`]: same verdict merge
@@ -467,7 +471,11 @@ impl Service {
 		for &event_id in event_ids {
 			self.services.short.leanevent_cache.invalidate(event_id);
 		}
-		self.db.mark_events_rejected(event_ids, reason)
+		self.db.mark_events_rejected(event_ids, reason)?;
+		for &event_id in event_ids {
+			self.release_pins_if_permanent(event_id)?;
+		}
+		Ok(())
 	}
 
 	/// Directly marks an event as rejected, bypassing timeline checks.
@@ -477,7 +485,27 @@ impl Service {
 		reason: &str,
 	) -> Result<()> {
 		self.services.short.leanevent_cache.invalidate(event_id);
-		self.db.mark_event_rejected(event_id, reason)
+		self.db.mark_event_rejected(event_id, reason)?;
+		self.release_pins_if_permanent(event_id)
+	}
+
+	/// A permanently rejected event must not keep its key bodies pinned. A
+	/// retryable rejection may still be undone, and an accepted or soft-failed
+	/// event still uses its keys for authorization, so those keep their pins.
+	///
+	/// A failed release is logged, not returned: the rejection must persist,
+	/// and a leaked pin only retains a key for longer than necessary.
+	fn release_pins_if_permanent(&self, event_id: &EventId) -> Result<()> {
+		if !self.is_event_permanently_rejected(event_id)? {
+			return Ok(());
+		}
+		if let Err(error) = self.services.server_keys.release_event_keys_now(event_id) {
+			warn!(
+				%event_id,
+				"Failed to release keys of permanently rejected event: {error}"
+			);
+		}
+		Ok(())
 	}
 
 	pub fn unmark_event_soft_failed(&self, event_id: &EventId) -> Result<()> {

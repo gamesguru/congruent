@@ -208,6 +208,16 @@ impl ServerKeysAdapter {
 		self.store.sync(ShardType::ServerInfo)
 	}
 
+	/// Pin several events' key bodies, then sync once. Each event is written
+	/// with the native per-event pin, so the batch only saves the disk sync.
+	/// `NotFound` aborts before the sync so the caller can defer.
+	pub fn pin_events(&self, events: &[(Vec<u8>, Vec<PinnedKey>)]) -> Result<(), StorageError> {
+		for (event_id, keys) in events {
+			native::pin_event_keys(self.store.database(), event_id, keys)?;
+		}
+		self.store.sync(ShardType::ServerInfo)
+	}
+
 	/// The bodies an event still pins.
 	pub fn read_event_pins(&self, event_id: &[u8]) -> Result<Vec<PinnedKey>, StorageError> {
 		native::read_event_pins(self.store.database().server_info(), event_id)
@@ -294,6 +304,9 @@ impl ServerKeysAdapter {
 	pub fn update(&self, update: &KeyUpdate<'_>) -> Result<KeyMerge, StorageError> {
 		let merged = native::update_server_keys(self.store.database(), update)?;
 		self.record_origin(update.origin)?;
+		// Key records and their signed payload must be durable before an
+		// acceptance relies on them: the pin that follows reads this history.
+		self.store.sync(ShardType::ServerInfo)?;
 		Ok(merged)
 	}
 

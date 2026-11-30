@@ -15,7 +15,7 @@ use slipstream::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, RoomId,
 };
 
-use crate::{Dep, rooms, rooms::short::ShortRoomId};
+use crate::{Dep, rooms, rooms::short::ShortRoomId, server_keys};
 
 pub struct Service {
 	db: Data,
@@ -31,6 +31,7 @@ struct Data {
 struct Services {
 	short: Dep<rooms::short::Service>,
 	timeline: Dep<rooms::timeline::Service>,
+	server_keys: Dep<server_keys::Service>,
 }
 
 impl crate::Service for Service {
@@ -44,6 +45,7 @@ impl crate::Service for Service {
 			services: Services {
 				short: args.depend::<rooms::short::Service>("rooms::short"),
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
+				server_keys: args.depend::<server_keys::Service>("server_keys"),
 			},
 		}))
 	}
@@ -440,8 +442,12 @@ pub fn apply_outlier_batch(&self, batch: database::Batch<'_>) {
 }
 
 /// Remove the PDU from the outlier tree.
+///
+/// Returns `true` when the event was actually removed, meaning it can no longer
+/// be used for authorization. That releases its key pins. An event that is in
+/// the timeline is only unflagged and keeps them.
 #[implement(Service)]
-pub async fn remove_outlier(&self, event_id: &EventId) {
+pub async fn remove_outlier(&self, event_id: &EventId) -> bool {
 	if !self
 		.services
 		.timeline
@@ -449,8 +455,16 @@ pub async fn remove_outlier(&self, event_id: &EventId) {
 		.await
 	{
 		self.db.eventid_metadata.remove(event_id.as_bytes());
+		if let Err(error) = self.services.server_keys.release_event_keys(event_id).await {
+			warn!(
+				%event_id,
+				"Failed to release keys of removed outlier: {error}"
+			);
+		}
+		true
 	} else {
 		self.clear_outlier_flag(event_id);
+		false
 	}
 }
 

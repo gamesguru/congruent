@@ -5,7 +5,7 @@ use conduwuit::{
 };
 use slipstream::{
 	CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, RoomVersionId,
-	ServerName, UserId, signatures::Verified,
+	ServerName, ServerSigningKeyId, UserId, signatures::Verified, sswire::Base64,
 };
 
 /// Extract the origin server(s) from an event and strip all non-origin
@@ -375,6 +375,53 @@ pub(super) async fn verify_with_retained_key_bodies_and_evidence(
 		.flatten()
 }
 
+/// Whether `body` validates `event`'s signature from `origin` under `key_id`.
+fn body_verifies_signature(
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	body: &Base64,
+) -> bool {
+	let mut event = event.clone();
+	if !matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2) {
+		event.remove("event_id");
+	}
+	let mut keys = super::PubKeyMap::new();
+	let mut set = super::PubKeys::new();
+	set.insert(key_id.to_owned(), body.clone());
+	keys.insert(origin.to_owned(), set);
+	slipstream::signatures::verify_json(&keys, event).is_ok()
+}
+
+/// Whether `event` has a signature from `origin` under `key_id` that a
+/// payload-backed body can prove. Candidate bodies come from retained signed
+/// payloads, pending copies, or `evidence`, and must be eligible at the event's
+/// timestamp. Unlike a whole-event check, this is scoped to one origin, so the
+/// deferred worker can decide whether to query notaries for that origin alone.
+#[implement(super::Service)]
+pub fn event_signature_is_backed(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	evidence: &[super::KeyPinEvidence],
+) -> bool {
+	let Some(event_ts) = event
+		.get("origin_server_ts")
+		.and_then(slipstream::json::Value::as_i64)
+		.and_then(|ts| u64::try_from(ts).ok())
+		.map(slipstream::MilliSecondsSinceUnixEpoch)
+	else {
+		return false;
+	};
+	let validity_policy = super::get::validity_policy_for_version(room_version);
+	self.retained_event_key_bodies(origin, key_id, event_ts, validity_policy, evidence)
+		.iter()
+		.any(|body| body_verifies_signature(event, room_version, origin, key_id, body))
+}
+
 #[implement(super::Service)]
 pub async fn verify_json(
 	&self,
@@ -418,4 +465,54 @@ where
 				res.unwrap_or_else(|e| Err(conduwuit::err!(Database("Join task failed: {e}"))))
 			},
 		)
+}
+
+#[cfg(test)]
+mod tests {
+	use slipstream::{
+		CanonicalJsonObject, OwnedServerSigningKeyId, RoomVersionId, ServerName,
+		signatures::{Ed25519KeyPair, sign_json},
+		sswire::Base64,
+	};
+
+	use super::body_verifies_signature;
+
+	fn signed_event() -> (CanonicalJsonObject, Ed25519KeyPair, OwnedServerSigningKeyId) {
+		let der = Ed25519KeyPair::generate().unwrap();
+		let pair = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
+		let key_id =
+			OwnedServerSigningKeyId::parse(&format!("ed25519:{}", pair.version())).unwrap();
+		let mut event: CanonicalJsonObject = slipstream::codec::from_str(
+			r#"{"type":"m.test","sender":"@a:origin.example","origin_server_ts":1}"#,
+		)
+		.unwrap();
+		sign_json("origin.example", &pair, &mut event).unwrap();
+		(event, pair, key_id)
+	}
+
+	#[test]
+	fn the_matching_body_verifies_the_signature() {
+		let (event, pair, key_id) = signed_event();
+		let origin = ServerName::parse("origin.example").unwrap();
+		assert!(body_verifies_signature(
+			&event,
+			&RoomVersionId::V12,
+			&origin,
+			&key_id,
+			&Base64::new(pair.public_key().to_vec()),
+		));
+	}
+
+	#[test]
+	fn another_body_does_not_verify_the_signature() {
+		let (event, _pair, key_id) = signed_event();
+		let origin = ServerName::parse("origin.example").unwrap();
+		assert!(!body_verifies_signature(
+			&event,
+			&RoomVersionId::V12,
+			&origin,
+			&key_id,
+			&Base64::new(vec![9; 32]),
+		));
+	}
 }
