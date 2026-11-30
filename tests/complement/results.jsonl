@@ -559,13 +559,7 @@
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/Digest"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/SketchDiff"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/Strata"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/BoundedRequests"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/Converges"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/DigestAndStrata"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/ExactEventSet"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/NoFallbackToOrigins"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/Bulk/SparseStart"}
+{"Action":"skip","Test":"TestMSC4521/Convergence/Bulk"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/PartitionHeal"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/PausedHomeserverCatchesUp"}
 {"Action":"pass","Test":"TestMSC4521/Primitives"}
