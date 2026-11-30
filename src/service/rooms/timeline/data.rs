@@ -1721,9 +1721,12 @@ impl Data {
 			})?;
 		// Redaction is cold, so refresh even when the verdict already matched:
 		// this repairs a flag write that failed on an earlier attempt.
-		let verdict = self.mtxdb_verdicts.get(event_id.as_bytes()).map_err(|error| {
-			err!(Database("Failed to read mtxdb verdict for redaction {event_id}: {error}"))
-		})?;
+		let verdict = self
+			.mtxdb_verdicts
+			.get(event_id.as_bytes())
+			.map_err(|error| {
+				err!(Database("Failed to read mtxdb verdict for redaction {event_id}: {error}"))
+			})?;
 		// The flags are derived from the verdict, which is already durable, so
 		// a failed refresh must not fail the redaction.
 		if let Err(error) = self.mtxdb_room_flags.refresh_verdict_flags(
