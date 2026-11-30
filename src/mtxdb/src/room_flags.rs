@@ -2,11 +2,8 @@
 
 use std::sync::Arc;
 
-use mtxdb::{
-	csr_adjacency::CsrAdjacency,
-	room_flag::RoomFlagIndex,
-};
 pub use mtxdb::room_flag::{Flag, FlagChange};
+use mtxdb::{csr_adjacency::CsrAdjacency, room_flag::RoomFlagIndex};
 
 use crate::{StorageError, store::MtxdbStore};
 
@@ -47,17 +44,7 @@ impl RoomFlagsAdapter {
 		else {
 			return Ok(());
 		};
-		let verdict = verdict.cloned().unwrap_or_default();
-		let changes = [
-			(verdict.rejection.is_some(), Flag::Rejected),
-			(verdict.soft_fail.is_some(), Flag::SoftFailed),
-			(verdict.redacted_by.is_some(), Flag::Redacted),
-		]
-		.into_iter()
-		.map(|(set, flag)| {
-			if set { FlagChange::set(short_id, flag) } else { FlagChange::clear(short_id, flag) }
-		})
-		.collect::<Vec<_>>();
+		let changes = verdict_flag_changes(short_id, verdict);
 		self.update(room_id, &changes)
 	}
 
@@ -83,11 +70,14 @@ impl RoomFlagsAdapter {
 			.ok_or_else(|| {
 				StorageError::Corrupt("present event has no CSR short id".to_owned())
 			})?;
+		let verdict =
+			crate::verdicts::VerdictAdapter::new(self.store.clone()).get(event.as_bytes())?;
 		let mut changes = vec![FlagChange::set(short_id, Flag::Present)];
 		if outlier {
 			changes.push(FlagChange::set(short_id, Flag::Outlier));
 			changes.push(FlagChange::clear(short_id, Flag::Timeline));
 		}
+		changes.extend(verdict_flag_changes(short_id, verdict.as_ref()));
 		self.update(room_id, &changes)?;
 		Ok(())
 	}
@@ -107,27 +97,35 @@ impl RoomFlagsAdapter {
 			.ok_or_else(|| {
 				StorageError::Corrupt("promoted event has no CSR short id".to_owned())
 			})?;
-		self.update(room_id, &[
+		let verdict =
+			crate::verdicts::VerdictAdapter::new(self.store.clone()).get(event.as_bytes())?;
+		let mut changes = vec![
 			FlagChange::set(short_id, Flag::Present),
 			FlagChange::set(short_id, Flag::Timeline),
 			FlagChange::clear(short_id, Flag::Outlier),
-		])
+		];
+		changes.extend(verdict_flag_changes(short_id, verdict.as_ref()));
+		self.update(room_id, &changes)
 	}
+}
 
-	/// Record an outlier body and edges, then mark its flags.
-	///
-	/// # Errors
-	/// Returns an error if either the event or flag update fails.
-	pub fn record_outlier(
-		&self,
-		events: &crate::events::EventAdapter,
-		room_id: &[u8],
-		event_id: &[u8],
-		event_body: &[u8],
-		prev_events: &[&[u8]],
-		auth_events: &[&[u8]],
-	) -> Result<(), StorageError> {
-		events.write_event_with_edges(room_id, event_id, event_body, prev_events, auth_events)?;
-		self.mark_present(room_id, event_id, true)
-	}
+fn verdict_flag_changes(
+	short_id: u32,
+	verdict: Option<&mtxdb::interop::Verdict>,
+) -> Vec<FlagChange> {
+	let verdict = verdict.cloned().unwrap_or_default();
+	[
+		(verdict.rejection.is_some(), Flag::Rejected),
+		(verdict.soft_fail.is_some(), Flag::SoftFailed),
+		(verdict.redacted_by.is_some(), Flag::Redacted),
+	]
+	.into_iter()
+	.map(|(set, flag)| {
+		if set {
+			FlagChange::set(short_id, flag)
+		} else {
+			FlagChange::clear(short_id, flag)
+		}
+	})
+	.collect()
 }

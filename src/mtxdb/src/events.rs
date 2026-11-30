@@ -351,29 +351,6 @@ impl EventAdapter {
 		Ok(())
 	}
 
-	/// Record event edges and return their room-local CSR short IDs.
-	///
-	/// # Errors
-	/// Returns an error if IDs are invalid or CSR recording fails.
-	pub fn record_edges_with_short_ids(
-		&self,
-		room_id: &[u8],
-		events: &[EventWrite<'_>],
-	) -> Result<Vec<u32>, StorageError> {
-		let room = CsrAdjacency::new(utf8(room_id, "room id")?);
-		self.record_edges(room_id, events)?;
-		events
-			.iter()
-			.map(|event| {
-				let event_id = utf8(event.event_id, "event id")?;
-				room.short_id(self.store.database().as_ref(), event_id)?
-					.ok_or_else(|| {
-						StorageError::Corrupt("recorded event has no CSR short id".to_owned())
-					})
-			})
-			.collect()
-	}
-
 	/// Fail if a committed locator for a different event shares this event's
 	/// 128-bit record id; shadowing it would lose that event.
 	fn check_locator_collision(&self, event_id: &[u8]) -> Result<(), StorageError> {
@@ -484,25 +461,6 @@ impl EventAdapter {
 			Self::stage_body(&tx, room_id, event.event_id, event.event_body)?;
 		}
 		tx.commit()
-	}
-
-	/// Write one event's body and edges and return its room-local CSR short ID.
-	///
-	/// # Errors
-	/// Returns an error if the event, edges, or body cannot be stored.
-	pub fn write_event_with_edges_and_short_id(
-		&self,
-		room_id: &[u8],
-		event_id: &[u8],
-		event_body: &[u8],
-		prev_events: &[&[u8]],
-		auth_events: &[&[u8]],
-	) -> Result<u32, StorageError> {
-		self.write_event_with_edges(room_id, event_id, event_body, prev_events, auth_events)?;
-		let room = CsrAdjacency::new(utf8(room_id, "room id")?);
-		room.events_index()
-			.lookup(self.store.database().as_ref(), event_id)?
-			.ok_or_else(|| StorageError::Corrupt("recorded event has no CSR short id".to_owned()))
 	}
 }
 

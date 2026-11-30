@@ -10,6 +10,7 @@ use conduwuit::{
 		stream::{TryIgnore, WidebandExt},
 		string_from_bytes, u64_from_u8,
 	},
+	warn,
 };
 use database::{Interfix, Map};
 use futures::{Stream, StreamExt};
@@ -153,7 +154,10 @@ impl Data {
 			.map_err(|error| {
 				err!(Database("Failed to persist mtxdb verdict for {event_id}: {error}"))
 			})?;
-		self.refresh_room_flags(event_id)
+		if let Err(error) = self.refresh_room_flags(event_id) {
+			warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");
+		}
+		Ok(())
 	}
 
 	fn refresh_room_flags(&self, event_id: &EventId) -> Result<()> {

@@ -35,10 +35,6 @@ impl VerdictAdapter {
 		crate::events::EventAdapter::new(self.store.clone()).locate_event(event_id)
 	}
 
-	/// Access the underlying mtxdb database for coordinated domain adapters.
-	#[must_use]
-	pub fn database(&self) -> &Arc<mtxdb::Database> { self.store.database() }
-
 	/// Whether any verdict record exists, for startup's incomplete-import
 	/// check.
 	pub fn has_any_records(&self) -> Result<bool, StorageError> {

@@ -42,7 +42,9 @@ impl crate::Service for Service {
 				eventid_metadata: args.db["eventid_metadata"].clone(),
 				shorteventid_shortprevevents: args.db["shorteventid_shortprevevents"].clone(),
 				mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
-				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(args.mtxdb.clone()),
+				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
+					args.mtxdb.clone(),
+				),
 			},
 			services: Services {
 				short: args.depend::<rooms::short::Service>("rooms::short"),
@@ -381,7 +383,6 @@ fn add_pdu_outlier_batch_impl<'a>(
 				.mark_present(room_id.as_bytes(), event_id.as_bytes(), true)
 		{
 			warn!(?error, %room_id, %event_id, "Failed to update room flags for outlier");
-			return;
 		}
 		// The mtxdb record is already committed with the create event (or was
 		// from an earlier write); this idempotent call refreshes the legacy map
