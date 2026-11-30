@@ -1359,10 +1359,8 @@ mod tests {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
 		let _ = rustls::crypto::ring::default_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-		let db_path = std::env::temp_dir().join(format!(
-			"conduwuit_deferred_purge_test_{}_{count}",
-			std::process::id()
-		));
+		let db_path = std::env::temp_dir()
+			.join(format!("conduwuit_deferred_purge_test_{}_{count}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&db_path);
 		let _guard = TestDb(db_path.clone());
 		let config_raw = RawConfig::from_toml(&format!(
@@ -1395,6 +1393,46 @@ mod tests {
 			.outlier
 			.add_pdu_outlier(&event_id, &pdu, Some(&room_id))
 			.await;
+		let adapter = ServerKeysAdapter::new(services.mtxdb.clone());
+		let origin: OwnedServerName = "origin.example".try_into().unwrap();
+		let key_id: OwnedServerSigningKeyId = "ed25519:test".try_into().unwrap();
+		let body = Base64::new(vec![42_u8; 32]);
+		let now = MilliSecondsSinceUnixEpoch::now().0;
+		let valid_until_ts = now.saturating_add(60_000);
+		let mut response =
+			ServerSigningKeys::new(origin.clone(), MilliSecondsSinceUnixEpoch(valid_until_ts));
+		response
+			.verify_keys
+			.insert(key_id.clone(), VerifyKey::new(body.clone()));
+		let raw = Raw::new(&response).unwrap();
+		let observed = [ObservedKey {
+			key_id: key_id.as_str().as_bytes().to_vec(),
+			key: body.as_bytes().to_vec(),
+			valid_until_ts,
+			expired_ts: None,
+		}];
+		adapter
+			.update(&KeyUpdate {
+				origin: origin.as_bytes(),
+				sighting: KeySighting::Notary,
+				source: b"notary",
+				observed: &observed,
+				now_ms: now,
+				notary: Some(raw.get().as_bytes()),
+				promotion_window_ms: 1_000,
+				snapshot: false,
+				limits: KeyLimits::default(),
+			})
+			.unwrap();
+		adapter
+			.pin_event_keys(event_id.as_bytes(), &[PinnedKey {
+				origin: origin.as_bytes().to_vec(),
+				key_id: key_id.as_str().as_bytes().to_vec(),
+				body: body.as_bytes().to_vec(),
+			}])
+			.unwrap();
+		assert_eq!(adapter.read_event_pins(event_id.as_bytes()).unwrap().len(), 1);
+
 		services.rooms.timeline.remove_outlier(&event_id).await;
 		assert!(
 			services
@@ -1413,19 +1451,28 @@ mod tests {
 				.is_ok(),
 			"the purged event body should remain"
 		);
+		assert!(
+			adapter
+				.read_event_pins(event_id.as_bytes())
+				.unwrap()
+				.is_empty(),
+			"purging the outlier should release its pins"
+		);
 
 		event_handler
 			.retry_promotion(&room_id, &event_id, &pdu, &RoomVersionId::V12, &[])
 			.await
 			.unwrap();
 		assert!(
-			services
-				.rooms
-				.timeline
-				.get_pdu_id(&event_id)
-				.await
-				.is_err(),
+			services.rooms.timeline.get_pdu_id(&event_id).await.is_err(),
 			"a purged outlier must not be promoted"
+		);
+		assert!(
+			adapter
+				.read_event_pins(event_id.as_bytes())
+				.unwrap()
+				.is_empty(),
+			"retrying a purged promotion must not recreate its key pins"
 		);
 	}
 
