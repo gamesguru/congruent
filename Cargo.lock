@@ -2116,7 +2116,7 @@ dependencies = [
 [[package]]
 name = "mtx-slipstream"
 version = "0.1.0"
-source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=dev#aea46514cf1d99c58ab19dcdd2acd52bbbf4ad15"
+source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=dev#3efec64828634cad9f72601156b9176bee1809d4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2492,7 +2492,7 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2507,7 +2507,7 @@ dependencies = [
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
 dependencies = [
  "ryu",
 ]
@@ -2515,7 +2515,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
 dependencies = [
  "tracing",
 ]
@@ -2523,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
 dependencies = [
  "base64 0.23.1",
  "blake3",

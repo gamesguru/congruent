@@ -794,13 +794,36 @@ impl Service {
 			return evidence;
 		}
 		for notary in self.services.globals.trusted_servers() {
-			let Ok(responses) = self
+			let responses = match self
 				.services
 				.server_keys
-				.notary_request(notary, origin)
+				.notary_request_historical(notary, origin, needed)
 				.await
-			else {
-				continue;
+			{
+				| Ok(responses) => responses,
+				// An older notary may reject the historical field. Fall back to
+				// its ordinary answer once rather than losing its evidence.
+				| Err(error) => {
+					debug_warn!(
+						%event_id,
+						"Historical key query to {notary} failed: {error}"
+					);
+					match self
+						.services
+						.server_keys
+						.notary_request(notary, origin)
+						.await
+					{
+						| Ok(responses) => responses.collect(),
+						| Err(error) => {
+							debug_warn!(
+								%event_id,
+								"Deferred key query to {notary} failed: {error}"
+							);
+							continue;
+						},
+					}
+				},
 			};
 			for raw in responses {
 				let received_ms = MilliSecondsSinceUnixEpoch::now().0;

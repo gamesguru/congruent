@@ -44,6 +44,7 @@ where
 			.extend(key_ids.map(|key_id| {
 				(key_id.into(), QueryCriteria {
 					minimum_valid_until_ts: Some(self.minimum_valid_ts()),
+					include_historical: None,
 				})
 			}));
 
@@ -116,6 +117,43 @@ pub async fn notary_request(
 		.cloned()
 		.collect::<Vec<_>>()
 		.into_iter())
+}
+
+/// Query a notary for all retained signed payloads that may prove a deferred
+/// event. Historical payloads are essential when the origin has rotated or
+/// reused a key ID since the event was signed.
+#[implement(super::Service)]
+pub async fn notary_request_historical(
+	&self,
+	notary: &ServerName,
+	target: &ServerName,
+	key_ids: &[OwnedServerSigningKeyId],
+) -> Result<Vec<Raw<ServerSigningKeys>>> {
+	use get_remote_server_keys_batch::v2::{QueryCriteria, Request};
+
+	let criteria = QueryCriteria {
+		minimum_valid_until_ts: Some(self.minimum_valid_ts()),
+		include_historical: Some(true),
+	};
+	let server_keys = BTreeMap::from([(
+		target.to_owned(),
+		key_ids
+			.iter()
+			.cloned()
+			.map(|key_id| (key_id, criteria.clone()))
+			.collect(),
+	)]);
+	let response = self
+		.services
+		.sending
+		.send_synapse_request(notary, Request { server_keys })
+		.await?;
+
+	Ok(response
+		.server_keys
+		.into_iter()
+		.filter(|raw| validate_raw(raw, self.services.server.config.msc4499_strict_caching))
+		.collect())
 }
 
 #[implement(super::Service)]

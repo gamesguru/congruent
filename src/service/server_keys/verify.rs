@@ -481,7 +481,7 @@ mod tests {
 		let der = Ed25519KeyPair::generate().unwrap();
 		let pair = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
 		let key_id =
-			OwnedServerSigningKeyId::parse(&format!("ed25519:{}", pair.version())).unwrap();
+			OwnedServerSigningKeyId::parse(format!("ed25519:{}", pair.version())).unwrap();
 		let mut event: CanonicalJsonObject = slipstream::codec::from_str(
 			r#"{"type":"m.test","sender":"@a:origin.example","origin_server_ts":1}"#,
 		)
