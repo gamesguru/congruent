@@ -95,14 +95,21 @@ where
 		return Ok((Vec::new(), HashMap::new(), None, false));
 	}
 
-	let servers = self
-		.build_federation_server_list_with_sender(
-			room_id,
-			origin,
-			event_sender_server,
-			self.services.server.config.federation_fallback_room_servers,
-		)
-		.await;
+	// Gap-fill requests must go to servers with a direct reason to have this
+	// event: the transaction origin or the event's sender. Asking every room
+	// member causes unrelated servers (including test origins that only joined
+	// the room) to be probed for history they never served.
+	let mut servers = Vec::with_capacity(2);
+	if !self.services.globals.server_is_ours(origin) {
+		servers.push(origin.to_owned());
+	}
+	if let Some(sender_server) = event_sender_server {
+		if !self.services.globals.server_is_ours(sender_server)
+			&& !servers.contains(&sender_server.to_owned())
+		{
+			servers.push(sender_server.to_owned());
+		}
+	}
 
 	let earliest: Vec<OwnedEventId> = self
 		.services
