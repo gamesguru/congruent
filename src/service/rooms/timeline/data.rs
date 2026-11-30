@@ -30,6 +30,7 @@ pub(super) struct Data {
 	mtxdb_events: conduwuit_mtxdb::events::EventAdapter,
 	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
 	mtxdb_timeline: conduwuit_mtxdb::timeline::TimelineAdapter,
+	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
 	eventid_pduid: Arc<Map>,
 	userroomid_highlightcount: Arc<Map>,
 	userroomid_notificationcount: Arc<Map>,
@@ -71,6 +72,9 @@ impl Data {
 			mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
 			mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter::new(args.mtxdb.clone()),
 			mtxdb_timeline: conduwuit_mtxdb::timeline::TimelineAdapter::new(args.mtxdb.clone()),
+			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
+				args.mtxdb.clone(),
+			),
 			eventid_pduid: db["eventid_pduid"].clone(),
 			userroomid_highlightcount: db["userroomid_highlightcount"].clone(),
 			userroomid_notificationcount: db["userroomid_notificationcount"].clone(),
@@ -1531,6 +1535,32 @@ impl Data {
 		count: PduCount,
 	) -> Result {
 		let event_id_bytes = pdu.event_id.as_bytes();
+		let room_id = pdu
+			.room_id_or_hash()
+			.ok_or_else(|| err!(Database("Event {} has no room ID", pdu.event_id)))?;
+		let short_event_id = self
+			.services
+			.short
+			.get_or_create_shorteventid(&pdu.event_id)
+			.await;
+		let short_event_id = u32::try_from(short_event_id)
+			.map_err(|_| err!(Database("Event short ID exceeds mtxdb room flag index range")))?;
+		self.mtxdb_room_flags
+			.update(room_id.as_bytes(), &[
+				conduwuit_mtxdb::room_flags::FlagChange::set(
+					short_event_id,
+					conduwuit_mtxdb::room_flags::Flag::Present,
+				),
+				conduwuit_mtxdb::room_flags::FlagChange::set(
+					short_event_id,
+					conduwuit_mtxdb::room_flags::Flag::Timeline,
+				),
+				conduwuit_mtxdb::room_flags::FlagChange::clear(
+					short_event_id,
+					conduwuit_mtxdb::room_flags::Flag::Outlier,
+				),
+			])
+			.map_err(|error| err!(Database("Failed to update room event flags: {error}")))?;
 		let existing_metadata = if let Ok(bytes) = self.eventid_metadata.get(event_id_bytes).await
 		{
 			rooms::timeline::EventMetadata::from_bincode(&bytes).ok()
