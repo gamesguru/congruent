@@ -179,6 +179,7 @@ pub struct Service {
 	/// MSC4521 per-room reconciliation snapshots. Short-lived by design; see
 	/// the `reconciliation` module docs.
 	pub reconciliation_cache: moka::sync::Cache<OwnedRoomId, Arc<RoomReconciliationState>>,
+	reconciliation_generations: reconciliation::SnapshotGenerations,
 	/// Frame IDs advertised to peers in the last minute. A `room_diff` may name
 	/// one of these after the frame has since moved: the responder sketches its
 	/// current set, which is the old set plus whatever arrived meanwhile.
@@ -319,6 +320,7 @@ impl crate::Service for Service {
 				.max_capacity(RECONCILIATION_CACHE_EVENTS)
 				.time_to_live(std::time::Duration::from_secs(10))
 				.build(),
+			reconciliation_generations: reconciliation::SnapshotGenerations::default(),
 			activity: tokio::sync::broadcast::channel(256).0,
 			advertised_frames: moka::sync::Cache::builder()
 				.max_capacity(ADVERTISED_FRAMES_MAX)

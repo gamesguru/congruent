@@ -1460,7 +1460,7 @@ pub async fn backfill_pdu(
 	self.db
 		.append_pdu(&pdu_id, &pdu_event, &json_value, pdu_id.pdu_count())
 		.await?;
-	self.reconciliation_cache.invalidate(&room_id);
+	self.invalidate_reconciliation(&room_id);
 	drop(reconciliation_lock);
 
 	info!(target: "backfill_debug", %event_id, count, "backfill_pdu: insert complete");

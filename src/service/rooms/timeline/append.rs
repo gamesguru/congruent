@@ -552,6 +552,9 @@ where
 	if let Some(batch) = pending_batch {
 		self.db.apply_batch(batch);
 	}
+	// Only now is the timeline row visible to a reconciliation scan. A snapshot
+	// cached, or still being built, may lack this event.
+	self.invalidate_reconciliation(room_id);
 	if let Some(guard) = count_cache_guard.as_mut() {
 		guard.armed = false;
 	}
@@ -590,12 +593,6 @@ where
 	}
 
 	drop(insert_lock);
-
-	// The cached reconciliation snapshot predates this event. Drop it so the
-	// next digest request reflects the write, rather than serving a stale set
-	// until the cache TTL passes; a scan that raced the write re-checks the
-	// timeline position before and after it publishes its snapshot.
-	self.reconciliation_cache.invalidate(room_id);
 
 	// See if the event matches any known pushers via power level
 	let power_levels: RoomPowerLevelsEventContent = match state_root_handle {
