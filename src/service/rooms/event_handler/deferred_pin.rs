@@ -1352,8 +1352,8 @@ mod tests {
 		);
 	}
 
-	// A promotion queued before an administrator purged the outlier must not
-	// resurrect it from the retained body.
+	// A deferred-promotion retry must not resurrect an outlier after an
+	// administrator purges its metadata, even while the saved body remains.
 	#[conduwuit_macros::async_test]
 	async fn purged_outlier_is_not_resurrected_by_deferred_promotion() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
