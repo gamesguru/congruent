@@ -1405,6 +1405,14 @@ mod tests {
 				.is_err(),
 			"the outlier metadata should be gone"
 		);
+		assert!(
+			services
+				.rooms
+				.timeline
+				.get_outlier_pdu_json(&event_id)
+				.is_ok(),
+			"the purged event body should remain"
+		);
 
 		event_handler
 			.retry_promotion(&room_id, &event_id, &pdu, &RoomVersionId::V12, &[])
