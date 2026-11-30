@@ -553,7 +553,7 @@ impl Service {
 					event: SendingEvent::Flush,
 					queue_id: Vec::<u8>::new(),
 					abort_ack: None,
-			enqueued: Instant::now(),
+					enqueued: Instant::now(),
 				})
 			})
 			.await

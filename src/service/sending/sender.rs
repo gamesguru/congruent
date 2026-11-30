@@ -225,7 +225,16 @@ impl Service {
 				// while the in-flight set is empty; that must not terminate the
 				// sender. Wait for the next queued message instead.
 				match receiver.recv_async().await {
-					| Ok(request) => self.handle_request(request, futures, statuses).await,
+					| Ok(request) => {
+						let started = Instant::now();
+						self.handle_request(request, futures, statuses).await;
+						debug!(
+							target: "sender_debug",
+							id, elapsed = ?started.elapsed(),
+							ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+							"sender handled request"
+						);
+					},
 					| Err(_) => return,
 				}
 			} else if has_space {
@@ -237,15 +246,38 @@ impl Service {
 				// messages can starve the other.
 				futures::select! {
 					response = response => if let Some(response) = response {
+						let started = Instant::now();
 						self.handle_response(response, futures, statuses).await;
+						debug!(
+							target: "sender_debug",
+							id, elapsed = ?started.elapsed(),
+							ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+							"sender handled response"
+						);
 					},
 					request = request => match request {
-						Ok(request) => self.handle_request(request, futures, statuses).await,
+						Ok(request) => {
+							let started = Instant::now();
+							self.handle_request(request, futures, statuses).await;
+							debug!(
+								target: "sender_debug",
+								id, elapsed = ?started.elapsed(),
+								ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+								"sender handled request"
+							);
+						},
 						Err(_) => return,
 					},
 				}
 			} else if let Some(response) = futures.next().await {
+				let started = Instant::now();
 				self.handle_response(response, futures, statuses).await;
+				debug!(
+					target: "sender_debug",
+					id, elapsed = ?started.elapsed(),
+					ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+					"sender handled response"
+				);
 			}
 			smol::future::yield_now().await;
 		}
@@ -572,6 +604,7 @@ impl Service {
 					is_flush,
 					events = events.len(),
 					queue_wait_ms = msg.enqueued.elapsed().as_millis(),
+					ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
 					"starting queued send"
 				);
 				futures.push(self.send_events(
@@ -874,8 +907,22 @@ impl Service {
 		// Wait out in-flight writers so every count <= `since_upper` is visible to the
 		// scans below (see `Service::edu_barrier`).
 		let since_upper = {
-			let _barrier = self.services.globals.edu_barrier.write().await;
-			self.services.globals.current_count()?
+			let barrier_started = Instant::now();
+			let barrier = self.services.globals.edu_barrier.write().await;
+			let barrier_wait = barrier_started.elapsed();
+			let held_started = Instant::now();
+			let count = self.services.globals.current_count();
+			let barrier_held = held_started.elapsed();
+			drop(barrier);
+			debug!(
+				target: "sender_debug",
+				%server_name,
+				wait = ?barrier_wait,
+				held = ?barrier_held,
+				ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+				"edu_barrier acquired"
+			);
+			count?
 		};
 		let batch = (since, since_upper);
 		debug_assert!(batch.0 <= batch.1, "since range must not be negative");

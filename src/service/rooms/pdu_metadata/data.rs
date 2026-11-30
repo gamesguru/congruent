@@ -3,6 +3,7 @@ use std::{mem::size_of, sync::Arc};
 use conduwuit::{
 	Result,
 	arrayvec::ArrayVec,
+	debug,
 	err,
 	matrix::{Event, PduCount},
 	utils::{
@@ -149,20 +150,36 @@ impl Data {
 	where
 		F: FnMut(&mut conduwuit_mtxdb::verdicts::Verdict),
 	{
+		let started = std::time::Instant::now();
 		let changed = self
 			.mtxdb_verdicts
 			.update(event_id.as_bytes(), change)
 			.map_err(|error| {
 				err!(Database("Failed to persist mtxdb verdict for {event_id}: {error}"))
 			})?;
+		debug!(
+			target: "timeline_debug",
+			%event_id, changed,
+			elapsed = ?started.elapsed(),
+			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+			"verdict update committed"
+		);
 		// Every accepted event clears its (usually absent) rejection, so skip
 		// the flag lookups and transaction when nothing changed.
 		if !changed {
 			return Ok(());
 		}
+		let flags_started = std::time::Instant::now();
 		if let Err(error) = self.refresh_room_flags(event_id) {
 			warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");
 		}
+		debug!(
+			target: "timeline_debug",
+			%event_id,
+			elapsed = ?flags_started.elapsed(),
+			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+			"room flags refreshed after verdict update"
+		);
 		Ok(())
 	}
 

@@ -6,7 +6,7 @@ use std::{
 use conduwuit::{Err, Result, debug, debug_info, err, error, trace};
 use futures::{FutureExt, TryFutureExt};
 use hickory_resolver::net::NetError;
-use slipstream::ServerName;
+use slipstream::{MilliSecondsSinceUnixEpoch, ServerName};
 
 use super::{
 	cache::{CachedDest, CachedOverride, MAX_IPS},
@@ -41,14 +41,15 @@ impl super::Service {
 		}
 
 		let lock_wait_started = std::time::Instant::now();
-		let _dedup = self.resolving.lock(server_name.as_str());
+		let _dedup = self.resolving.lock(server_name.as_str()).await;
 		let lock_wait = lock_wait_started.elapsed();
 		if let Ok(result) = self.cache.get_destination(server_name).await {
 			debug!(
 				target: "sender_debug",
 				server = %server_name,
 				lock_wait = ?lock_wait,
-				"federation destination became cached while waiting for resolver lock"
+				ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+				"federation destination became cached while waiting for in-flight resolution"
 			);
 			return Ok((result, true));
 		}
@@ -66,6 +67,7 @@ impl super::Service {
 			lock_wait = ?lock_wait,
 			resolution = ?resolution_started.elapsed(),
 			ok = result.is_ok(),
+			ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
 			"federation destination resolution finished"
 		);
 		result
@@ -311,8 +313,27 @@ impl super::Service {
 	) -> Result {
 		self.services.server.check_running()?;
 
-		debug!("querying IP for {untername:?} ({hostname:?}:{port})");
-		match self.resolver.lookup_ip(hostname.to_owned()).await {
+		debug!(
+			target: "sender_debug",
+			untername,
+			hostname,
+			port,
+			ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+			"IP lookup starting"
+		);
+		let lookup_started = std::time::Instant::now();
+		let lookup = self.resolver.lookup_ip(hostname.to_owned()).await;
+		debug!(
+			target: "sender_debug",
+			untername,
+			hostname,
+			port,
+			elapsed = ?lookup_started.elapsed(),
+			ok = lookup.is_ok(),
+			ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+			"IP lookup finished"
+		);
+		match lookup {
 			| Err(e) => Self::handle_resolve_error(&e, hostname, "IP"),
 			| Ok(override_ip) => {
 				self.cache.set_override(untername, &CachedOverride {
@@ -338,9 +359,24 @@ impl super::Service {
 		for hostname in hostnames {
 			self.services.server.check_running()?;
 
-			debug!("querying SRV for {hostname:?}");
+			debug!(
+				target: "sender_debug",
+				hostname,
+				ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+				"SRV lookup starting"
+			);
 			let hostname = hostname.trim_end_matches('.');
-			match self.resolver.srv_lookup(hostname).await {
+			let lookup_started = std::time::Instant::now();
+			let lookup = self.resolver.srv_lookup(hostname).await;
+			debug!(
+				target: "sender_debug",
+				hostname,
+				elapsed = ?lookup_started.elapsed(),
+				ok = lookup.is_ok(),
+				ts_ms = MilliSecondsSinceUnixEpoch::now().get(),
+				"SRV lookup finished"
+			);
+			match lookup {
 				| Err(e) => Self::handle_resolve_error(&e, hostname, "SRV")?,
 				| Ok(result) => {
 					return Ok(result.answers().iter().find_map(|record| {

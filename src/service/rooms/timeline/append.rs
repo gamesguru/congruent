@@ -325,10 +325,13 @@ where
 	// does a compare-and-swap on the room-global auth-closure collection, so
 	// same-room appends must be serialized before it, not just before the
 	// timeline row, or they race and rely on the StaleRead retry loop.
+	let insert_lock_started = std::time::Instant::now();
 	let insert_lock = self.mutex_insert.lock(room_id).await;
 	info!(
 		target: "watermark_debug",
 		%room_id, event_id = %pdu.event_id(),
+		lock_wait = ?insert_lock_started.elapsed(),
+		ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
 		"append_pdu: acquired insert_lock"
 	);
 
@@ -447,13 +450,27 @@ where
 		// Sync snapshots `current_count()` under the barrier's write side. Hold
 		// the read side from count allocation until this PDU is visible, so sync
 		// cannot advance past a count whose event is still being written.
+		let barrier_started = std::time::Instant::now();
 		sync_barrier = Some(self.services.globals.edu_barrier.read().await);
+		conduwuit_core::debug!(
+			target: "timeline_debug",
+			event_id = %pdu.event_id(),
+			wait = ?barrier_started.elapsed(),
+			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+			"append_pdu: acquired edu_barrier read"
+		);
 		let count = self.services.globals.next_count()?;
 		let pdu_count = PduCount::Normal(count);
 		let pdu_id: RawPduId = PduId { shortroomid, shorteventid: pdu_count }.into();
 
 		// TEMPORARY diagnostic only
-		info!(target: "timeline_debug", event_id = %pdu.event_id(), ?pdu_count, "append_pdu: about to insert");
+		let insert_started = std::time::Instant::now();
+		info!(
+			target: "timeline_debug",
+			event_id = %pdu.event_id(), ?pdu_count,
+			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+			"append_pdu: about to insert"
+		);
 
 		// Write the timeline row now, but hold the legacy batch until every
 		// other write has landed. See the apply below.
@@ -462,7 +479,13 @@ where
 			.append_pdu_prewritten(&pdu_id, pdu, &pdu_json, pdu_count)
 			.await?;
 		pending_batch = Some(batch);
-		info!(target: "timeline_debug", event_id = %pdu.event_id(), ?pdu_count, "append_pdu: insert complete");
+		info!(
+			target: "timeline_debug",
+			event_id = %pdu.event_id(), ?pdu_count,
+			elapsed = ?insert_started.elapsed(),
+			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+			"append_pdu: insert complete"
+		);
 
 		info!(
 			target: "watermark_debug",
