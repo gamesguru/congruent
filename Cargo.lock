@@ -2116,7 +2116,7 @@ dependencies = [
 [[package]]
 name = "mtx-slipstream"
 version = "0.1.0"
-source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=dev#3efec64828634cad9f72601156b9176bee1809d4"
+source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=dev#15eb2a91b2ac4ae851702e7427cbc1277f76b031"
 dependencies = [
  "base64 0.23.1",
  "bytes",
