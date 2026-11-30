@@ -375,23 +375,40 @@ pub(super) async fn verify_with_retained_key_bodies_and_evidence(
 		.flatten()
 }
 
-/// Whether `body` validates `event`'s signature from `origin` under `key_id`.
-fn body_verifies_signature(
+/// The object `event`'s signatures cover: its redacted form, with the
+/// signatures restored for `verify_json`, which checks what it is given.
+fn redacted_for_signature_check(
 	event: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
-	origin: &ServerName,
-	key_id: &ServerSigningKeyId,
-	body: &Base64,
-) -> bool {
+) -> Option<CanonicalJsonObject> {
 	let mut event = event.clone();
 	if !matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2) {
 		event.remove("event_id");
 	}
+	let signatures = event.get("signatures")?.clone();
+	let redacted = rezzy::try_canonical_redacted_json(
+		&slipstream::json::Value::Object(event),
+		room_version.as_str(),
+	)
+	.ok()?;
+	let mut redacted: CanonicalJsonObject = slipstream::codec::from_str(&redacted).ok()?;
+	redacted.insert("signatures".to_owned(), signatures);
+	Some(redacted)
+}
+
+/// Whether `body` validates the signature from `origin` under `key_id` on
+/// `redacted`, as returned by `redacted_for_signature_check`.
+fn body_verifies_signature(
+	redacted: &CanonicalJsonObject,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	body: &Base64,
+) -> bool {
 	let mut keys = super::PubKeyMap::new();
 	let mut set = super::PubKeys::new();
 	set.insert(key_id.to_owned(), body.clone());
 	keys.insert(origin.to_owned(), set);
-	slipstream::signatures::verify_json(&keys, event).is_ok()
+	slipstream::signatures::verify_json(&keys, redacted).is_ok()
 }
 
 /// Whether `event` has a signature from `origin` under `key_id` that a
@@ -416,10 +433,13 @@ pub fn event_signature_is_backed(
 	else {
 		return false;
 	};
+	let Some(redacted) = redacted_for_signature_check(event, room_version) else {
+		return false;
+	};
 	let validity_policy = super::get::validity_policy_for_version(room_version);
 	self.retained_event_key_bodies(origin, key_id, event_ts, validity_policy, evidence)
 		.iter()
-		.any(|body| body_verifies_signature(event, room_version, origin, key_id, body))
+		.any(|body| body_verifies_signature(&redacted, origin, key_id, body))
 }
 
 #[implement(super::Service)]
@@ -471,22 +491,26 @@ where
 mod tests {
 	use slipstream::{
 		CanonicalJsonObject, OwnedServerSigningKeyId, RoomVersionId, ServerName,
-		signatures::{Ed25519KeyPair, sign_json},
+		signatures::{Ed25519KeyPair, hash_and_sign_event},
 		sswire::Base64,
 	};
 
-	use super::body_verifies_signature;
+	use super::{body_verifies_signature, redacted_for_signature_check};
 
 	fn signed_event() -> (CanonicalJsonObject, Ed25519KeyPair, OwnedServerSigningKeyId) {
 		let der = Ed25519KeyPair::generate().unwrap();
 		let pair = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
 		let key_id =
 			OwnedServerSigningKeyId::parse(format!("ed25519:{}", pair.version())).unwrap();
+		// Redaction drops `content.body` and the unknown top-level key, so the
+		// signature does not cover the event as written.
 		let mut event: CanonicalJsonObject = slipstream::codec::from_str(
-			r#"{"type":"m.test","sender":"@a:origin.example","origin_server_ts":1}"#,
+			r#"{"type":"m.room.message","room_id":"!r:origin.example",
+				"sender":"@a:origin.example","origin_server_ts":1,
+				"content":{"msgtype":"m.text","body":"hello"},"extra":true}"#,
 		)
 		.unwrap();
-		sign_json("origin.example", &pair, &mut event).unwrap();
+		hash_and_sign_event("origin.example", &pair, &mut event, &RoomVersionId::V12).unwrap();
 		(event, pair, key_id)
 	}
 
@@ -494,9 +518,9 @@ mod tests {
 	fn the_matching_body_verifies_the_signature() {
 		let (event, pair, key_id) = signed_event();
 		let origin = ServerName::parse("origin.example").unwrap();
+		let redacted = redacted_for_signature_check(&event, &RoomVersionId::V12).unwrap();
 		assert!(body_verifies_signature(
-			&event,
-			&RoomVersionId::V12,
+			&redacted,
 			&origin,
 			&key_id,
 			&Base64::new(pair.public_key().to_vec()),
@@ -507,12 +531,14 @@ mod tests {
 	fn another_body_does_not_verify_the_signature() {
 		let (event, _pair, key_id) = signed_event();
 		let origin = ServerName::parse("origin.example").unwrap();
+		let redacted = redacted_for_signature_check(&event, &RoomVersionId::V12).unwrap();
+		let der = Ed25519KeyPair::generate().unwrap();
+		let other = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
 		assert!(!body_verifies_signature(
-			&event,
-			&RoomVersionId::V12,
+			&redacted,
 			&origin,
 			&key_id,
-			&Base64::new(vec![9; 32]),
+			&Base64::new(other.public_key().to_vec()),
 		));
 	}
 }
