@@ -482,7 +482,7 @@
 {"Action":"pass","Test":"TestMSC4429ProfileUpdates/Initial_sync_includes_requested_profile_fields_and_filters_others"}
 {"Action":"pass","Test":"TestMSC4429ProfileUpdates/No_updates_without_profile_fields_filter"}
 {"Action":"pass","Test":"TestMSC4429ProfileUpdates/Widening_profile_fields_filter_does_not_return_old_filtered_updates"}
-{"Action":"fail","Test":"TestMSC4499Key"}
+{"Action":"pass","Test":"TestMSC4499Key"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/current_key_id_with_wrong_private_key"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/current_verify_key"}
@@ -500,7 +500,7 @@
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a74/ConflictingHistoricalQueryFlagsRejected"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a74/HistoricalQueryReturnsRetainedPayloads"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/\u00a74/TrialVerificationEventPath"}
-{"Action":"fail","Test":"TestMSC4499Key/System"}
+{"Action":"pass","Test":"TestMSC4499Key/System"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a73"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a73/BackoffClearedOnSuccess"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a73/FetchCoalescing"}
@@ -509,8 +509,8 @@
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a74/PersistentBodiesAcrossRestart"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a76"}
 {"Action":"skip","Test":"TestMSC4499Key/System/\u00a76/AdminStartupGuardrails"}
-{"Action":"fail","Test":"TestMSC4499Key/System/\u00a79"}
-{"Action":"fail","Test":"TestMSC4499Key/System/\u00a79/EventBackedKeyRetention"}
+{"Action":"pass","Test":"TestMSC4499Key/System/\u00a79"}
+{"Action":"pass","Test":"TestMSC4499Key/System/\u00a79/EventBackedKeyRetention"}
 {"Action":"pass","Test":"TestMSC4499Key/System/\u00a79/StorageQuotaResilience"}
 {"Action":"pass","Test":"TestMSC4499Key/Temporal"}
 {"Action":"pass","Test":"TestMSC4499Key/Temporal/\u00a75"}
@@ -554,14 +554,14 @@
 {"Action":"pass","Test":"TestMSC4521/Authorization/NonMembersAndACLBlocked"}
 {"Action":"pass","Test":"TestMSC4521/Compatibility"}
 {"Action":"pass","Test":"TestMSC4521/Compatibility/NonAdvertisingPeerFallsBack"}
-{"Action":"pass","Test":"TestMSC4521/Convergence"}
+{"Action":"fail","Test":"TestMSC4521/Convergence"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/Digest"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/SketchDiff"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/ActiveRoom/Strata"}
 {"Action":"skip","Test":"TestMSC4521/Convergence/Bulk"}
 {"Action":"pass","Test":"TestMSC4521/Convergence/PartitionHeal"}
-{"Action":"pass","Test":"TestMSC4521/Convergence/PausedHomeserverCatchesUp"}
+{"Action":"fail","Test":"TestMSC4521/Convergence/PausedHomeserverCatchesUp"}
 {"Action":"pass","Test":"TestMSC4521/Primitives"}
 {"Action":"pass","Test":"TestMSC4521/Primitives/Plumbing"}
 {"Action":"pass","Test":"TestMSC4521/Primitives/Plumbing/Buckets"}
