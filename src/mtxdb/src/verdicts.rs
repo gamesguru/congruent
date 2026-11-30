@@ -104,7 +104,9 @@ impl VerdictAdapter {
 	/// Read-modify-write the event's verdict atomically. The record is removed
 	/// when `change` leaves it empty. A concurrent writer to the same bucket
 	/// fails the commit, and the whole read-modify-write is redone.
-	pub fn update<F>(&self, event_id: &[u8], mut change: F) -> Result<(), StorageError>
+	///
+	/// Returns whether the verdict changed. Nothing is written if it did not.
+	pub fn update<F>(&self, event_id: &[u8], mut change: F) -> Result<bool, StorageError>
 	where
 		F: FnMut(&mut Verdict),
 	{
@@ -199,7 +201,7 @@ impl VerdictAdapter {
 		Ok(())
 	}
 
-	fn update_once<F>(&self, event_id: &[u8], change: &mut F) -> Result<(), StorageError>
+	fn update_once<F>(&self, event_id: &[u8], change: &mut F) -> Result<bool, StorageError>
 	where
 		F: FnMut(&mut Verdict),
 	{
@@ -221,10 +223,21 @@ impl VerdictAdapter {
 			},
 			| None => Verdict::default(),
 		};
+		let previous = verdict.clone();
 		change(&mut verdict);
+		if verdict == previous {
+			// Preserve the read-modify-write's collection fence even when this
+			// call is a no-op. Another process may update the verdict after our
+			// read; without validating the version, this call could return while
+			// silently skipping a change that became necessary concurrently.
+			tx.expect_collection_version(ShardType::EventDag, collection, version)?;
+			tx.commit()?;
+			return Ok(false);
+		}
 		tx.expect_collection_version(ShardType::EventDag, collection, version)?;
 		self.stage(&tx, event_id, &verdict)?;
-		tx.commit()
+		tx.commit()?;
+		Ok(true)
 	}
 
 	/// Stage the event's whole verdict in `tx`, replacing any stored one, so an
@@ -288,6 +301,22 @@ mod tests {
 		assert!(!adapter.has_any_records().unwrap());
 		tx.commit().unwrap();
 		assert!(adapter.has_any_records().unwrap());
+		fs::remove_dir_all(&path).unwrap();
+	}
+
+	#[test]
+	fn update_reports_whether_the_verdict_changed() {
+		let path = test_path("unchanged");
+		let _ = fs::remove_dir_all(&path);
+		let store = Arc::new(MtxdbStore::open(&path).unwrap());
+		let adapter = VerdictAdapter::new(store);
+		let event = b"$event:example.com";
+
+		assert!(!adapter.update(event, |v| v.rejection = None).unwrap());
+		assert!(adapter.update(event, |v| v.rejection = Some(1)).unwrap());
+		assert!(!adapter.update(event, |v| v.rejection = Some(1)).unwrap());
+		assert!(adapter.update(event, |v| v.rejection = None).unwrap());
+		assert!(adapter.get(event).unwrap().is_none());
 		fs::remove_dir_all(&path).unwrap();
 	}
 

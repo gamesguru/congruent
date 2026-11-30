@@ -1,12 +1,16 @@
 use std::{error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use conduwuit_core::{Result, Server, SmolIo, debug, err, info, warn};
-use futures::future::Either;
+use conduwuit_core::{JoinSet, Result, Server, SmolIo, debug, err, info, warn};
+use futures::{FutureExt, future::Either};
 use futures_rustls::{TlsAcceptor, rustls::ServerConfig};
 use http::{Request, Response};
 use http_body::Body;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{
+	body::Incoming,
+	server::conn::http1,
+	service::{HttpService, service_fn},
+};
 use rustls_pemfile::{certs, private_key};
 use tower::{Service, ServiceExt};
 
@@ -76,6 +80,36 @@ async fn looks_like_tls(stream: &async_net::TcpStream) -> bool {
 	peeked && first[0] == TLS_HANDSHAKE_RECORD
 }
 
+/// Serve one connection. On shutdown, close it as soon as it is idle: an open
+/// keep-alive connection holds the application state alive and stalls teardown.
+async fn drive<I, S>(
+	server: &Arc<Server>,
+	connection: http1::Connection<I, S>,
+) -> hyper::Result<()>
+where
+	I: hyper::rt::Read + hyper::rt::Write + Unpin,
+	S: HttpService<Incoming>,
+	S::Error: Into<Box<dyn Error + Send + Sync>>,
+	S::ResBody: 'static,
+	<S::ResBody as Body>::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+	let mut connection = std::pin::pin!(connection);
+	futures::select! {
+		result = connection.as_mut().fuse() => return result,
+		() = server.until_shutdown().fuse() => {},
+	}
+	connection.as_mut().graceful_shutdown();
+	connection.await
+}
+
+async fn reap(connections: &mut JoinSet<()>) {
+	if connections.is_empty() {
+		futures::future::pending::<()>().await;
+	} else {
+		let _ = connections.join_next().await;
+	}
+}
+
 async fn listener<S, B, F>(
 	server: Arc<Server>,
 	service_factory: F,
@@ -95,37 +129,75 @@ where
 		.await
 		.map_err(|e| err!(error!("Failed to bind direct TLS listener on {addr}: {e}")))?;
 	let acceptor = TlsAcceptor::from(config);
-	let runtime = server.runtime().clone();
+	let mut connections = JoinSet::new();
 
 	loop {
-		let (stream, peer) = match listener.accept().await {
-			| Ok(connection) => connection,
-			| Err(error) => {
-				warn!(%error, %addr, "Direct TLS accept failed; retrying");
-				smol::Timer::after(ACCEPT_RETRY_DELAY).await;
-				continue;
+		let (stream, peer) = futures::select! {
+			() = server.until_shutdown().fuse() => break,
+			() = reap(&mut connections).fuse() => continue,
+			accepted = listener.accept().fuse() => match accepted {
+				| Ok(connection) => connection,
+				| Err(error) => {
+					warn!(%error, %addr, "Direct TLS accept failed; retrying");
+					smol::Timer::after(ACCEPT_RETRY_DELAY).await;
+					continue;
+				},
 			},
 		};
 
 		let acceptor = acceptor.clone();
 		let app = service_factory(peer);
-		drop(runtime.spawn(async move {
-			let service = service_fn(move |request| app.clone().oneshot(request));
-			let result = if dual_protocol && !looks_like_tls(&stream).await {
-				http1::Builder::new()
-					.serve_connection(SmolIo(stream), service)
-					.await
-			} else {
-				let Some(stream) = accept_tls(acceptor, stream).await else { return };
-				http1::Builder::new()
-					.serve_connection(SmolIo(stream), service)
-					.await
-			};
-			if let Err(error) = result {
-				debug!(%error, %peer, "Direct TLS connection closed with error");
-			}
-		}));
+		let connection_server = Arc::clone(&server);
+		connections.spawn_on(
+			async move {
+				let service = service_fn(move |request| app.clone().oneshot(request));
+				// A silent client must not hold up shutdown while it is negotiating.
+				let negotiate = async {
+					if dual_protocol && !looks_like_tls(&stream).await {
+						return Some(Either::Left(stream));
+					}
+					accept_tls(acceptor, stream).await.map(Either::Right)
+				};
+				let negotiated = futures::select! {
+					negotiated = negotiate.fuse() => negotiated,
+					() = connection_server.until_shutdown().fuse() => None,
+				};
+				let Some(stream) = negotiated else { return };
+				let result = match stream {
+					| Either::Left(stream) => {
+						let connection =
+							http1::Builder::new().serve_connection(SmolIo(stream), service);
+						drive(&connection_server, connection).await
+					},
+					| Either::Right(stream) => {
+						let connection =
+							http1::Builder::new().serve_connection(SmolIo(stream), service);
+						drive(&connection_server, connection).await
+					},
+				};
+				if let Err(error) = result {
+					debug!(%error, %peer, "Direct TLS connection closed with error");
+				}
+			},
+			server.runtime(),
+		);
 	}
+
+	// Stop accepting while the open connections drain.
+	drop(listener);
+	let timeout = Duration::from_secs(server.config.client_shutdown_timeout);
+	let drained = conduwuit_core::timeout(timeout, async {
+		while connections.join_next().await.is_some() {}
+	})
+	.await;
+	if drained.is_err() {
+		warn!(
+			remaining = connections.len(),
+			"Timed out draining direct TLS connections; cancelling them"
+		);
+		connections.abort_all();
+	}
+	Ok(())
 }
 
 pub async fn serve<S, B, F>(
@@ -175,8 +247,13 @@ where
 	}
 
 	server.until_shutdown().await;
-	for mut listener in listeners {
-		listener.abort();
+	// Each listener exits on shutdown once its connections have drained.
+	for listener in listeners {
+		match listener.await {
+			| Ok(Ok(())) => {},
+			| Ok(Err(error)) => warn!(%error, "Direct TLS listener terminated with error"),
+			| Err(error) => warn!(%error, "Direct TLS listener task failed"),
+		}
 	}
 	Ok(())
 }

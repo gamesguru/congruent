@@ -149,11 +149,17 @@ impl Data {
 	where
 		F: FnMut(&mut conduwuit_mtxdb::verdicts::Verdict),
 	{
-		self.mtxdb_verdicts
+		let changed = self
+			.mtxdb_verdicts
 			.update(event_id.as_bytes(), change)
 			.map_err(|error| {
 				err!(Database("Failed to persist mtxdb verdict for {event_id}: {error}"))
 			})?;
+		// Every accepted event clears its (usually absent) rejection, so skip
+		// the flag lookups and transaction when nothing changed.
+		if !changed {
+			return Ok(());
+		}
 		if let Err(error) = self.refresh_room_flags(event_id) {
 			warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");
 		}

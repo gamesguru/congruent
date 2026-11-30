@@ -1704,15 +1704,36 @@ impl Data {
 		}
 	}
 
-	/// Persist the redaction edge in the authoritative mtxdb verdict.
-	pub(super) fn persist_redaction(&self, event_id: &EventId, redacted_by: &EventId) -> Result {
+	/// Persist the redaction edge in the authoritative mtxdb verdict and refresh
+	/// the derived room flags.
+	pub(super) fn persist_redaction(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+		redacted_by: &EventId,
+	) -> Result {
 		self.mtxdb_verdicts
 			.update(event_id.as_bytes(), |verdict| {
 				verdict.redacted_by = Some(redacted_by.as_bytes().to_vec());
 			})
 			.map_err(|error| {
 				err!(Database("Failed to persist mtxdb redaction for {event_id}: {error}"))
-			})
+			})?;
+		// Redaction is cold, so refresh even when the verdict already matched:
+		// this repairs a flag write that failed on an earlier attempt.
+		let verdict = self.mtxdb_verdicts.get(event_id.as_bytes()).map_err(|error| {
+			err!(Database("Failed to read mtxdb verdict for redaction {event_id}: {error}"))
+		})?;
+		// The flags are derived from the verdict, which is already durable, so
+		// a failed refresh must not fail the redaction.
+		if let Err(error) = self.mtxdb_room_flags.refresh_verdict_flags(
+			room_id.as_bytes(),
+			event_id.as_bytes(),
+			verdict.as_ref(),
+		) {
+			warn!(?error, %room_id, %event_id, "Failed to refresh room flags after redaction");
+		}
+		Ok(())
 	}
 
 	/// Removes a pdu and creates a new one with the same id.
