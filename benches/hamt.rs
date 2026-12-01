@@ -235,10 +235,11 @@ struct ReadSample {
 /// decoded-node cache hit rates.
 ///
 /// Compares the current per-node resolver (`get_node` per discovered node)
-/// against `Store::prefetch_subtree`, which probes `moka` for a whole breadth
-/// level, batches the misses into one `StateAdapter::get_nodes` call, verifies
-/// and inserts them, then advances. Both are run with `random_advice()` over
-/// bulk and per-node-fragmented packfile builds.
+/// against `Store::collect_entries_batched`, which probes `moka` for a whole
+/// breadth level, batches the misses into one `StateAdapter::get_nodes` call,
+/// verifies and decodes them once, and collects their leaves as it advances.
+/// Both paths clone every leaf, and both run with `random_advice()` over bulk
+/// and per-node-fragmented packfile builds.
 fn bench_store_prefetch(measure_iters: bool) {
 	use conduwuit_mtxdb::{ReadPlanPolicy, ShardType, store::MtxdbStore};
 	use conduwuit_service::rooms::state_hamt::{build_root, room_structural_key, store::Store};
@@ -254,7 +255,7 @@ fn bench_store_prefetch(measure_iters: bool) {
 
 	for fragmented in [false, true] {
 		let dir = std::env::temp_dir().join(format!(
-			"congruent-hamt-prefetch-{}-{}",
+			"congruent-hamt-read-{}-{}",
 			std::process::id(),
 			if fragmented { "fragmented" } else { "bulk" },
 		));
@@ -289,7 +290,7 @@ fn bench_store_prefetch(measure_iters: bool) {
 
 		let shape = if fragmented { "fragmented" } else { "bulk" };
 		println!(
-			"hamt_store_prefetch shape={shape} records={records} nodes={} iters={}",
+			"hamt_store_read shape={shape} records={records} nodes={} iters={}",
 			nodes.len(),
 			if measure_iters { 3 } else { 1 }
 		);
@@ -298,13 +299,13 @@ fn bench_store_prefetch(measure_iters: bool) {
 			let wanted = nodes.len().saturating_mul(hit) / 100;
 			let iters = if measure_iters { 3 } else { 1 };
 			let mut point = ReadSample::default();
-			let mut prefetch = ReadSample::default();
+			let mut collect = ReadSample::default();
 
 			for _ in 0..iters {
 				// Fresh store per iteration: seeding outside the timed region
 				// keeps each sample at the requested hit rate.
 				let point_store = Store::new(Arc::clone(&mtxdb));
-				let prefetch_store = Store::new(Arc::clone(&mtxdb));
+				let collect_store = Store::new(Arc::clone(&mtxdb));
 				// Seed through the read path, not `put_node`: seeding must not
 				// append records between hit-rate loops, or the packfile layout
 				// (and therefore span_bytes) shifts under the benchmark.
@@ -316,9 +317,9 @@ fn bench_store_prefetch(measure_iters: bool) {
 				point_store
 					.prefetch_nodes(room_id.as_bytes(), &structural_key, &seed_hashes)
 					.expect("seed point cache");
-				prefetch_store
+				collect_store
 					.prefetch_nodes(room_id.as_bytes(), &structural_key, &seed_hashes)
-					.expect("seed prefetch cache");
+					.expect("seed collect cache");
 
 				let pool = mtxdb.database().pool(ShardType::State);
 				pool.set_stats_enabled(true);
@@ -335,10 +336,10 @@ fn bench_store_prefetch(measure_iters: bool) {
 					.expect("root read");
 				let mut resolver =
 					point_store.get_room_resolver(room_id.as_bytes(), &structural_key);
-				let mut visited = 0_usize;
+				let mut visited = Vec::new();
 				root_node
-					.visit_entries(&mut resolver, &mut |_, _| {
-						visited = visited.saturating_add(1);
+					.visit_entries(&mut resolver, &mut |key, value| {
+						visited.push((key.clone(), value.clone()));
 						Ok::<(), std::convert::Infallible>(())
 					})
 					.expect("visit tree");
@@ -357,26 +358,30 @@ fn bench_store_prefetch(measure_iters: bool) {
 				pool.reset_stats();
 				let reads_before = mtxdb.operation_stats().reads;
 				let start = Instant::now();
-				prefetch_store
-					.prefetch_subtree(room_id.as_bytes(), &structural_key, &root.structural_hash)
-					.expect("prefetch subtree");
-				prefetch.elapsed = prefetch.elapsed.saturating_add(start.elapsed());
-				prefetch.reads = prefetch
+				let collected = collect_store
+					.collect_entries_batched(
+						room_id.as_bytes(),
+						&structural_key,
+						&root.structural_hash,
+					)
+					.expect("collect tree");
+				black_box(collected);
+				collect.elapsed = collect.elapsed.saturating_add(start.elapsed());
+				collect.reads = collect
 					.reads
 					.saturating_add(mtxdb.operation_stats().reads.saturating_sub(reads_before));
 				let stats = pool.stats();
-				prefetch.get_many_calls = stats.get_many_calls;
-				prefetch.runs = stats.read_many_runs;
-				prefetch.span_bytes = stats.read_many_span_bytes;
-				prefetch.prefetch_bytes = stats.read_plan_prefetch_bytes;
+				collect.get_many_calls = stats.get_many_calls;
+				collect.runs = stats.read_many_runs;
+				collect.span_bytes = stats.read_many_span_bytes;
+				collect.prefetch_bytes = stats.read_plan_prefetch_bytes;
 			}
 
-			for (mode, sample) in [("sequential", &point), ("collect", &prefetch)] {
+			for (mode, sample) in [("sequential", &point), ("collect", &collect)] {
 				let samples = u32::try_from(iters).unwrap_or(1);
 				println!(
-					"  {shape:<10} hit={hit:>3}% {mode:<10} \
-					 {:>10.1} us  reads={:<5} get_many={:<5} runs={:<5} \
-					 span={:<10} prefetch={:<10}",
+					"  {shape:<10} hit={hit:>3}% {mode:<10} {:>10.1} us  reads={:<5} \
+					 get_many={:<5} runs={:<5} span={:<10} prefetch={:<10}",
 					sample.elapsed.as_secs_f64() * 1_000_000.0 / f64::from(samples),
 					sample.reads.checked_div(u64::from(samples)).unwrap_or(0),
 					sample.get_many_calls,

@@ -90,9 +90,7 @@ impl Store {
 
 	/// Returns the redundant-write counters for this store.
 	#[must_use]
-	pub fn write_stats(&self) -> &WriteStats {
-		&self.write_stats
-	}
+	pub fn write_stats(&self) -> &WriteStats { &self.write_stats }
 
 	/// Returns true when `hash` is provably already stored in `room_id`.
 	///
@@ -897,10 +895,7 @@ mod tests {
 				.expect("point read");
 		}
 		let point_reads = mtxdb.operation_stats().reads - before;
-		assert_eq!(
-			point_reads,
-			u64::try_from(all.len()).expect("node count fits u64")
-		);
+		assert_eq!(point_reads, u64::try_from(all.len()).expect("node count fits u64"));
 
 		// Batched: one read per breadth-first frontier.
 		let batched = super::Store::new(Arc::clone(&mtxdb));
@@ -979,9 +974,10 @@ mod tests {
 		leaves.sort_unstable();
 		assert_eq!(leaves, expected);
 
+		let probe_store = super::Store::new(Arc::clone(&mtxdb));
 		let before = mtxdb.operation_stats().reads;
 		assert!(
-			store
+			probe_store
 				.contains_type_batched(
 					room_id.as_bytes(),
 					&structural_key,
@@ -1005,7 +1001,8 @@ mod tests {
 		let cold_reads = mtxdb.operation_stats().reads.saturating_sub(before);
 		assert!(
 			probe_reads <= cold_reads,
-			"a present-type probe ({probe_reads}) must not read more than a full collect ({cold_reads})"
+			"a present-type probe ({probe_reads}) must not read more than a full collect \
+			 ({cold_reads})"
 		);
 
 		assert!(
