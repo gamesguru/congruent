@@ -2077,8 +2077,7 @@ pub async fn force_insert_pdu(
 		return Err!(Database("PDU {event_id} already in timeline"));
 	}
 
-	let (pdu_count, pdu_id, value) =
-		self.prepare_pdu_insert(shortroomid, value, backfill)?;
+	let (pdu_count, pdu_id, value) = self.prepare_pdu_insert(shortroomid, value, backfill)?;
 
 	self.db.append_pdu(&pdu_id, pdu, &value, pdu_count).await?;
 
@@ -2104,8 +2103,7 @@ pub async fn force_insert_pdu_batch<'a>(
 
 	let shortroomid = self.services.short.get_or_create_shortroomid(room_id).await;
 
-	let (pdu_count, pdu_id, value) =
-		self.prepare_pdu_insert(shortroomid, value, backfill)?;
+	let (pdu_count, pdu_id, value) = self.prepare_pdu_insert(shortroomid, value, backfill)?;
 
 	self.db
 		.append_pdu_batch(batch, &pdu_id, pdu, &value, pdu_count)
