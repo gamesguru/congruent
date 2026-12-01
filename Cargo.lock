@@ -334,9 +334,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -1004,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1135,9 +1135,9 @@ dependencies = [
 
 [[package]]
 name = "ed25519-zebra"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa764ad1bb0a84aaed1575b6d426ce927f610225bd9aeee88d02e08a6fea8215"
+checksum = "e7cc44d81ace493d36571686a2969bc2c69158d502fa85d54c5b6355fce8f4fc"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
@@ -2128,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#fe38c6e76f7c0474433951cbc9a24fe4cdbc8ba2"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#378ca190e4407d01e609732c39c59a96135f0089"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -2492,7 +2492,7 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#9b6ac01c9ad5fc05f149f6f8313052b8f3cf5555"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2507,7 +2507,7 @@ dependencies = [
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#9b6ac01c9ad5fc05f149f6f8313052b8f3cf5555"
 dependencies = [
  "ryu",
 ]
@@ -2515,7 +2515,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#9b6ac01c9ad5fc05f149f6f8313052b8f3cf5555"
 dependencies = [
  "tracing",
 ]
@@ -2523,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#95aaf047c73b0d0b8640db7b93c7f40a98677135"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#9b6ac01c9ad5fc05f149f6f8313052b8f3cf5555"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2776,9 +2776,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
