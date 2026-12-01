@@ -8,7 +8,11 @@ closures from the imported events; those derived structures are not serialized.
 The importer must finish the complete import, including all derived state, and
 write the import marker as the final transaction. The server refuses to start
 without a compatible marker when it detects legacy or imported event data.
-Startup does not derive or backfill imported state.
+During upgrades from older database versions, server startup may also rebuild
+room state from the imported timeline (including the v23 and v29 state
+migrations). It does not repair a missing timeline mirror; required legacy
+timeline indexes must be included in the metadata import until all read paths
+use `TimelineAdapter`.
 
 ## Room export
 

@@ -10,11 +10,11 @@ whose database format is no longer readable by the current server.
 
 ## Verdict
 
-The migration path is usable after one exporter fix. Before that fix an imported
-room had no readable timeline, even though mtxdb's importer had built the
-authoritative timeline index.
+The migration path is not ready for cutover. The missing timeline mirrors have
+been addressed in the exporter, but the v19 metadata migration order also had to
+be corrected before the server could safely rebuild its indexes.
 
-The fix has two parts.
+The fixes now have three parts.
 
 - `tools/conduwuit-db-migrate` now exports the legacy redb timeline mirrors
   `eventid_pduid`, `room_pducount_eventid`, `roomid_pduleaves`,
@@ -29,7 +29,17 @@ The fix has two parts.
   `eventid_pduid` has 52,967 rows while the stream index has 654,682; walking
   only the locator map would leave most stream keys in the pre-v20 layout and
   make normal timeline ranges unreadable. The locator map is normalized first
-  and then the stream pass writes canonical keys and locators.
+  and then the stream pass writes canonical keys and locators. Rewrites and the
+  completion marker are committed in one batch, so an interrupted start can
+  safely retry from the original keys.
+- The v21 `eventid_metadata` layout conversion now runs before the topological
+  index and PDU-count migrations read metadata using the current layout. It
+  selects the v19 or v20 decoder from the source database version, preventing
+  valid v19 rows from being misread and overwritten with incorrect positions or
+  lost redaction links. The rewrite and its marker are one transaction, so an
+  interrupted start re-converts from the original legacy rows. The topological
+  rebuild also stores `pdu_count` from each converted stream key, because the
+  older locator-based backfill cannot cover the partial `eventid_pduid` map.
 
 A new rehearsal and an open test are still required before cutover.
 
@@ -111,6 +121,11 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
 8. **Key history.** A raw SST strings scan for `servernamekeyid_response` has
    not been done. No such column family exists in any snapshot; this is optional
    recovery for events whose keys cannot be corroborated.
+9. **SSOT restart limitation.** If a source still needs the event-store SSOT
+   migration and startup stops after that migration but before v21, the next
+   start can decode its current-layout metadata rows as v19. The 10-14 source
+   has already completed SSOT, so it is unaffected. Add a durable row-format
+   marker, or exact-layout validation, before upgrading any other source.
 
 ## Runbook
 
@@ -184,8 +199,30 @@ export MIGRATE_NO_STATE_HAMTS=1
 - `metadata.redb` contains the five timeline mirrors; rows for
   `room_pducount_eventid` are non-zero.
 - Startup logs `RawPduId unification complete` with roughly 654,682 stream rows
-  for this source, not just the ~52,967 locator rows.
+  for this source, not just the ~52,967 locator rows. That migration writes
+  every key rewrite and its completion marker in one transaction, so an
+  interrupted start leaves the keys untouched and may be retried; discard the
+  copy only if it was first opened by an older build.
+- Startup logs `Rewrote eventid_metadata rows in status-less layout.` before
+  `Successfully populated topological index`, and the 257 soft-failed events are
+  present in the rebuilt index rather than skipped. The topological step also
+  stores `pdu_count` from each stream key, so normal events are not hidden from
+  `/messages`; backfilled events keep it empty. About 61 timeline events have no
+  metadata in this source and therefore no topological entry; confirm that is
+  the known set.
+- Sampled events that were redacted still resolve their redaction link, and
+  stored timeline positions survive the conversion.
+- A room-by-room `/messages` comparison against the copied timeline matches.
+  Startup completing without errors does not catch missing positions.
 - Startup reaches `DATABASE_VERSION` 29 with no schema-fingerprint error.
+- For sampled rooms, the event ids in the copied `room_pducount_eventid` mirror
+  match mtxdb's timeline for that room. If the import reports any new or forced
+  rejections, confirm those events are absent from the copied timeline: the
+  v23/v29 rebuild can clear rejection flags on timeline events.
+- Backward `/messages` paging across the backfilled join point and a
+  jump-to-date still resolve, which exercises the copied
+  `roomid_topologicalorder_pducount` and `roomid_timestamp_pducount` indexes
+  after the v20 key conversion.
 - No room logs `Missing state`, `Failed to rebuild state`, or
   `mark_state_rebuild_pending` during v23/v29.
 - Sampled rooms return `/messages`, current state, and sync results; forward

@@ -132,8 +132,9 @@ are not a substitute for this server-side acceptance check.
   history or event-level comparison whether it is the authoritative source
   before exporting.
 - The June 15, June 16, and June 23 backups are historical evidence only.
-- `.wombatx-restore/export` is a Jun 30-era 139-room / 1,036,611-event export,
-  lacks `metadata.jsonl`, and predates exporter fixes. Recreate both metadata
+- `.wombatx-restore/export` is a Jun 30-era 138-room / 1,036,611-event export
+  with a 749 MB `metadata.jsonl`, but it predates the timeline-mirror and
+  verdict-flag fixes and has no import target beside it. Recreate both metadata
   and mtxdb exports from the selected source.
 - `.mtxdb-export-minic10y-2026-11-08` is a 17-room smoke-test set, not WombatX
   production data. Its import log includes a room without `m.room.create`; it
