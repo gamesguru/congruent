@@ -432,76 +432,75 @@ where
 	// batch lands. Safe under `insert_lock`: no other append in this room can
 	// have published a newer count meanwhile.
 	let mut count_cache_guard: Option<CountCacheGuard<'_>> = None;
-	let (pdu_id, pdu_count, private_read_count) = if let Some((existing_id, existing_count)) =
-		existing_pdu
-	{
-		if needs_legacy_batch {
+	let (pdu_id, pdu_count, private_read_count) =
+		if let Some((existing_id, existing_count)) = existing_pdu {
+			if needs_legacy_batch {
+				let batch = self
+					.db
+					.append_pdu_prewritten(&existing_id, pdu, &pdu_json, existing_count)
+					.await?;
+				pending_batch = Some(batch);
+			}
+			(existing_id, existing_count, match existing_count {
+				| PduCount::Normal(count) => Some(count),
+				| PduCount::Backfilled(_) => None,
+			})
+		} else {
+			// Sync snapshots `current_count()` under the barrier's write side. Hold
+			// the read side from count allocation until this PDU is visible, so sync
+			// cannot advance past a count whose event is still being written.
+			let barrier_started = std::time::Instant::now();
+			sync_barrier = Some(self.services.globals.edu_barrier.read().await);
+			conduwuit_core::debug!(
+				target: "timeline_debug",
+				event_id = %pdu.event_id(),
+				wait = ?barrier_started.elapsed(),
+				ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+				"append_pdu: acquired edu_barrier read"
+			);
+			let count = self.services.globals.next_count()?;
+			let pdu_count = PduCount::Normal(count);
+			let pdu_id: RawPduId = PduId { shortroomid, shorteventid: pdu_count }.into();
+
+			// TEMPORARY diagnostic only
+			let insert_started = std::time::Instant::now();
+			info!(
+				target: "timeline_debug",
+				event_id = %pdu.event_id(), ?pdu_count,
+				ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+				"append_pdu: about to insert"
+			);
+
+			// Write the timeline row now, but hold the legacy batch until every
+			// other write has landed. See the apply below.
 			let batch = self
 				.db
-				.append_pdu_prewritten(&existing_id, pdu, &pdu_json, existing_count)
+				.append_pdu_prewritten(&pdu_id, pdu, &pdu_json, pdu_count)
 				.await?;
 			pending_batch = Some(batch);
-		}
-		(existing_id, existing_count, match existing_count {
-			| PduCount::Normal(count) => Some(count),
-			| PduCount::Backfilled(_) => None,
-		})
-	} else {
-		// Sync snapshots `current_count()` under the barrier's write side. Hold
-		// the read side from count allocation until this PDU is visible, so sync
-		// cannot advance past a count whose event is still being written.
-		let barrier_started = std::time::Instant::now();
-		sync_barrier = Some(self.services.globals.edu_barrier.read().await);
-		conduwuit_core::debug!(
-			target: "timeline_debug",
-			event_id = %pdu.event_id(),
-			wait = ?barrier_started.elapsed(),
-			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
-			"append_pdu: acquired edu_barrier read"
-		);
-		let count = self.services.globals.next_count()?;
-		let pdu_count = PduCount::Normal(count);
-		let pdu_id: RawPduId = PduId { shortroomid, shorteventid: pdu_count }.into();
+			info!(
+				target: "timeline_debug",
+				event_id = %pdu.event_id(), ?pdu_count,
+				elapsed = ?insert_started.elapsed(),
+				ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+				"append_pdu: insert complete"
+			);
 
-		// TEMPORARY diagnostic only
-		let insert_started = std::time::Instant::now();
-		info!(
-			target: "timeline_debug",
-			event_id = %pdu.event_id(), ?pdu_count,
-			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
-			"append_pdu: about to insert"
-		);
+			info!(
+				target: "watermark_debug",
+				%room_id, event_id = %pdu.event_id(), ?pdu_count,
+				"append_pdu: publishing last_timeline_count_cache"
+			);
+			self.last_timeline_count_cache
+				.insert(room_id.to_owned(), pdu_count);
+			count_cache_guard = Some(CountCacheGuard {
+				cache: &self.last_timeline_count_cache,
+				room_id,
+				armed: true,
+			});
 
-		// Write the timeline row now, but hold the legacy batch until every
-		// other write has landed. See the apply below.
-		let batch = self
-			.db
-			.append_pdu_prewritten(&pdu_id, pdu, &pdu_json, pdu_count)
-			.await?;
-		pending_batch = Some(batch);
-		info!(
-			target: "timeline_debug",
-			event_id = %pdu.event_id(), ?pdu_count,
-			elapsed = ?insert_started.elapsed(),
-			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
-			"append_pdu: insert complete"
-		);
-
-		info!(
-			target: "watermark_debug",
-			%room_id, event_id = %pdu.event_id(), ?pdu_count,
-			"append_pdu: publishing last_timeline_count_cache"
-		);
-		self.last_timeline_count_cache
-			.insert(room_id.to_owned(), pdu_count);
-		count_cache_guard = Some(CountCacheGuard {
-			cache: &self.last_timeline_count_cache,
-			room_id,
-			armed: true,
-		});
-
-		(pdu_id, pdu_count, Some(count))
-	};
+			(pdu_id, pdu_count, Some(count))
+		};
 
 	trace!("setting forward extremities");
 	self.services

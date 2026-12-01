@@ -3,8 +3,7 @@ use std::{mem::size_of, sync::Arc};
 use conduwuit::{
 	Result,
 	arrayvec::ArrayVec,
-	debug,
-	err,
+	debug, err,
 	matrix::{Event, PduCount},
 	utils::{
 		ReadyExt,

@@ -1348,18 +1348,18 @@ impl Service {
 					}
 					let started = Instant::now();
 					let log_server = server.clone();
-					let pdu_ids: Vec<String> =
-						if log::log_enabled!(target: "sender_debug", log::Level::Debug) {
-							events
-								.iter()
-								.filter_map(|event| match event {
-									| SendingEvent::Pdu(pdu_id) => Some(format!("{pdu_id:?}")),
-									| SendingEvent::Edu(_) | SendingEvent::Flush => None,
-								})
-								.collect()
-						} else {
-							Vec::new()
-						};
+					let pdu_ids: Vec<String> = if log::log_enabled!(target: "sender_debug", log::Level::Debug)
+					{
+						events
+							.iter()
+							.filter_map(|event| match event {
+								| SendingEvent::Pdu(pdu_id) => Some(format!("{pdu_id:?}")),
+								| SendingEvent::Edu(_) | SendingEvent::Flush => None,
+							})
+							.collect()
+					} else {
+						Vec::new()
+					};
 					debug!(
 						target: "sender_debug",
 						server = %server,
@@ -1616,12 +1616,12 @@ impl Service {
 		);
 
 		let stage_started = Instant::now();
-		let event_ids: Vec<String> =
-			if log::log_enabled!(target: "sender_debug", log::Level::Debug) {
-				source_pdus.iter().map(|(id, _)| id.to_string()).collect()
-			} else {
-				Vec::new()
-			};
+		let event_ids: Vec<String> = if log::log_enabled!(target: "sender_debug", log::Level::Debug)
+		{
+			source_pdus.iter().map(|(id, _)| id.to_string()).collect()
+		} else {
+			Vec::new()
+		};
 		let mut outbound_pdus: Vec<RawJsonValue> = Vec::with_capacity(source_pdus.len());
 		for (_, pdu) in source_pdus {
 			outbound_pdus.push(self.convert_to_outgoing_federation_event(pdu).await);
