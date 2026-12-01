@@ -115,9 +115,12 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
    the source. Rebuild it before exporting.
 6. **Non-database payload.** Carry `media/` (918 MB), `archive/` (65 MB), the
    config, and the signing key. The runbook below only covers the database.
-7. **Validation tooling.** There is still no source-vs-import comparison tool.
-   The open test must compare room timelines, extremities, current state,
-   membership, rejected/soft-failed sets, `/messages`, and sync.
+7. **Validation tooling.** `scripts/check-mtxdb-import.py` checks export
+   completeness, the metadata version and migration markers, per-room
+   event/verdict counts, signing-key rows, and `mtxdb room check` findings
+   offline. It does not compare event identity or order, room state,
+   extremities, `/messages`, or sync; the open test must. `mtxdb room check`
+   prints findings and can still exit 0, so read the parsed report.
 8. **Key history.** A raw SST strings scan for `servernamekeyid_response` has
    not been done. No such column family exists in any snapshot; this is optional
    recovery for events whose keys cannot be corroborated.
@@ -131,14 +134,29 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
 
 Paths below are examples. Do not point `MIGRATE_SRC` at a running server.
 
+`make` includes `.env`, which sets `MIGRATE_SRC`, `MIGRATE_OUT`,
+`MIGRATE_SERVER`, and `MIGRATE_SKIP_ROOMS`. The `export`/`make` commands below
+therefore target whatever `.env` says unless the values are passed on the
+command line. Run the sequence in one shell with `umask 077`: the export
+contains the server keypair and login state.
+
 ```sh
 cd /run/media/shane/shane4tb-ent/repos/congruent
+umask 077
 
-export MIGRATE_SRC=/run/media/shane/shane4tb-ent/vps/wombatx/var/lib/_conduwuit.bak-2026-10-14-original-maybe-but-idk
-export MIGRATE_OUT=/run/media/shane/shane4tb-ent/.wombatx-migrate-2026-11-30
-export MIGRATE_SERVER=wombatx.me
-export MIGRATE_SKIP_ROOMS='!GmViaerQkRWufXAOKV:matrix.koolant.net,!KJCvzPiZICmWXQywiv:matrix.org,!mefQhZzgTaxNCNzAeK:kde.org'
-export MIGRATE_NO_STATE_HAMTS=1
+SRC=/run/media/shane/shane4tb-ent/vps/wombatx/var/lib/_conduwuit.bak-2026-10-14-original-maybe-but-idk
+OUT=/run/media/shane/shane4tb-ent/.wombatx-migrate-2026-11-30
+SERVER=wombatx.me
+SKIP='!GmViaerQkRWufXAOKV:matrix.koolant.net,!KJCvzPiZICmWXQywiv:matrix.org,!mefQhZzgTaxNCNzAeK:kde.org'
+
+M=(
+  MIGRATE_SRC=$SRC
+  MIGRATE_OUT=$OUT
+  MIGRATE_SERVER=$SERVER
+  "MIGRATE_SKIP_ROOMS=$SKIP"
+  MIGRATE_NO_STATE_HAMTS=1
+)
+test ! -e "$OUT" && echo "ok: $OUT does not exist"
 ```
 
 1. Confirm `mtxdb --version` matches the `mtxdb` commit in `Cargo.lock`
@@ -153,14 +171,15 @@ export MIGRATE_NO_STATE_HAMTS=1
    `redb candidate`, not `mtxdb`:
 
     ```sh
-    tools/conduwuit-db-migrate/target/release/conduwuit-db-migrate list "$MIGRATE_SRC" \
+    tools/conduwuit-db-migrate/target/release/conduwuit-db-migrate list "$SRC" \
       | grep -E 'eventid_pduid|room_pducount_eventid|roomid_pduleaves|roomid_topologicalorder_pducount|roomid_timestamp_pducount'
     ```
 
-4. Export. The output directory must not exist:
+4. Export. Preview first; the output directory must not exist:
 
     ```sh
-    make migrate/export
+    make -n migrate/export "${M[@]}"
+    make migrate/export "${M[@]}"
     ```
 
     Check the metadata header includes the five mirrors, and check the mtxdb
@@ -169,30 +188,57 @@ export MIGRATE_NO_STATE_HAMTS=1
 5. Import metadata, then rooms and keys:
 
     ```sh
-    make migrate/import-meta
-    make migrate/import-rooms
+    make migrate/import "${M[@]}"
     ```
 
-    `migrate/import-meta` creates `metadata.redb` and `mtxdb/`. The room import
+    `migrate/import` runs `import-meta` then `import-rooms`. The room import
     must finish with `import complete` and no failed input files. A failed room
     means no completion marker; do not start the server.
 
-6. Copy `media/`, `archive/`, the config, and the signing key into the new
+6. Run the offline checks. Exit 0 is clean, 1 is a broken export or failed
+   command, and 2 lists differences that need review:
+
+    ```sh
+    python3 -I scripts/check-mtxdb-import.py \
+      --export-dir "$OUT/export" \
+      --mtxdb-dir "$OUT/new/var/lib/conduwuit/mtxdb" \
+      --log "$OUT/import.log" \
+      --skip-room "$SKIP"
+    ```
+
+    Expect review items for timeline, rejected, or soft-failed counts and for
+    `mtxdb room check` findings; explain each against the source. The script
+    never prints metadata row contents. It does not check event identity or
+    order, room state, extremities, `/messages`, or sync.
+
+7. Copy `media/`, `archive/`, the config, and the signing key into the new
    deployment. Do not copy the stale `metadata.redb`/`mtxdb/` from the source
    directory.
 
-7. Open a copy of the new database, not the artifact intended for cutover:
+8. Open a copy of the new database, not the artifact intended for cutover:
 
     ```sh
-    cp -a "$MIGRATE_OUT/new" /tmp/wombatx-open-test
+    cp -a "$OUT/new" "$OUT/open-test"
+    cat > "$OUT/open-test.toml" <<EOF
+    [global]
+    server_name = "$SERVER"
+    database_path = "$OUT/open-test/var/lib/conduwuit"
+    address = ["127.0.0.1"]
+    port = 18008
+    allow_federation = false
+    EOF
     ```
 
-    Start the server with `database_path` pointing at
-    `/tmp/wombatx-open-test/var/lib/conduwuit`, an alternate socket/port, and
-    federation disabled. Let v20→v29 run to completion.
+    Run the server with no route to the network where possible (for example
+    `unshare -r -n`, then `ip link set lo up`); otherwise at least disable
+    federation. Point the log at `"$OUT/startup.log"`, record startup time and
+    peak memory, and let v20→v29 finish. Check the migration messages in the
+    acceptance checks below.
 
 ## Acceptance checks
 
+- `scripts/check-mtxdb-import.py` exits 0, or every review item is explained.
+  A pass covers only offline files, markers, counts, and graph findings.
 - `mtxdb meta` opens the imported database without fatal format errors.
 - The import marker is present and the room count matches the export minus the
   three skipped rooms.

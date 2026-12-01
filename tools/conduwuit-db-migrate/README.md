@@ -125,6 +125,11 @@ Rebuild the exporter from the current checkout, export both metadata and
 room/key JSONL from the chosen source, import into an empty target, and start an
 isolated server copy with federation disabled before cutting over.
 
+After the import, `scripts/check-mtxdb-import.py` (read-only) validates the
+export files, metadata version and markers, per-room counts, signing-key rows,
+the import log, and `mtxdb room check` findings. It does not replace the
+room-by-room `/messages`, state, extremity, and sync comparison.
+
 ## Rooms that cannot be imported
 
 `mtxdb import` refuses a room file with no valid `m.room.create` event, and
