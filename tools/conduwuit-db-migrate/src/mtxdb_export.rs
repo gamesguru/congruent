@@ -29,6 +29,10 @@ struct Event {
 	depth: Option<i64>,
 	/// Read from `eventid_outlierpdu`: never part of the timeline.
 	outlier: bool,
+	/// Boolean verdicts from v18/v19 `eventid_metadata`. They carry no reason
+	/// code, so they are exported as flags without a code.
+	rejected: bool,
+	soft_failed: bool,
 	/// Legacy verdict codes are migration metadata, not facts inferred from the PDU.
 	rejection_code: Option<u8>,
 	soft_fail_code: Option<u8>,
@@ -74,10 +78,10 @@ fn infer_server_name(db: &DB) -> Result<String, Box<dyn std::error::Error>> {
 	let mut names = std::collections::BTreeSet::new();
 	for row in db.iterator_cf(cf, IteratorMode::Start) {
 		let (key, _) = row?;
-		if let Ok(raw_id) = std::str::from_utf8(&key) {
-			if let Ok(user_id) = OwnedUserId::parse(raw_id) {
-				names.insert(user_id.server_name().to_string());
-			}
+		if let Ok(raw_id) = std::str::from_utf8(&key)
+			&& let Ok(user_id) = OwnedUserId::parse(raw_id)
+		{
+			names.insert(user_id.server_name().to_string());
 		}
 	}
 	match names.len() {
@@ -147,19 +151,19 @@ fn parse_pdu(
 				.or_else(|| {
 					if let Some(auths) = object.get("auth_events").and_then(Value::as_array) {
 						for auth in auths {
-							if let Some(id) = auth.as_str() {
-								if let Some(r) = event_to_room.get(id) {
-									return Some(r.clone());
-								}
+							if let Some(id) = auth.as_str()
+								&& let Some(r) = event_to_room.get(id)
+							{
+								return Some(r.clone());
 							}
 						}
 					}
 					if let Some(prevs) = object.get("prev_events").and_then(Value::as_array) {
 						for prev in prevs {
-							if let Some(id) = prev.as_str() {
-								if let Some(r) = event_to_room.get(id) {
-									return Some(r.clone());
-								}
+							if let Some(id) = prev.as_str()
+								&& let Some(r) = event_to_room.get(id)
+							{
+								return Some(r.clone());
 							}
 						}
 					}
@@ -214,6 +218,8 @@ fn parse_pdu(
 			stream_ordering: None,
 			depth,
 			outlier: false,
+			rejected: false,
+			soft_failed: false,
 			rejection_code: None,
 			soft_fail_code: None,
 		},
@@ -248,12 +254,16 @@ fn event_line(out: &mut impl Write, event: &Event) -> Result<(), Box<dyn std::er
 	if event.outlier {
 		record.insert("outlier".into(), Value::Bool(true));
 	}
-	if let Some(code) = event.rejection_code {
+	if event.rejected || event.rejection_code.is_some() {
 		record.insert("rejected".into(), Value::Bool(true));
+	}
+	if let Some(code) = event.rejection_code {
 		record.insert("rejection_code".into(), codec::to_value(&code));
 	}
-	if let Some(code) = event.soft_fail_code {
+	if event.soft_failed || event.soft_fail_code.is_some() {
 		record.insert("soft_failed".into(), Value::Bool(true));
+	}
+	if let Some(code) = event.soft_fail_code {
 		record.insert("soft_fail_code".into(), codec::to_value(&code));
 	}
 	if let Some(stream_ordering) = event.stream_ordering {
@@ -314,6 +324,52 @@ fn metadata_outlier_ids(db: &DB) -> ExportResult<HashSet<String>> {
 		.filter(|(_, value)| value.get(8) == Some(&1))
 		.filter_map(|(event_id, _)| String::from_utf8(event_id).ok())
 		.collect())
+}
+
+/// Whether the source predates v20's `EventStatus` layout.
+fn legacy_metadata_verdicts_enabled(db: &DB) -> bool {
+	let Some(cf) = db.cf_handle("global") else {
+		return false;
+	};
+	for row in db.iterator_cf(cf, IteratorMode::Start) {
+		let Ok((key, value)) = row else {
+			continue;
+		};
+		if key.as_ref() != b"version" {
+			continue;
+		}
+		let value: &[u8] = value.as_ref();
+		return value.len() == 8
+			&& u64::from_be_bytes(value.try_into().expect("eight-byte version")) < 20;
+	}
+	false
+}
+
+/// Boolean soft-fail and rejection flags from v18/v19 `eventid_metadata`.
+///
+/// The legacy layout is fixed-width bincode: `short_room_id` (8),
+/// `is_outlier` (1), `origin_server_ts` (8), `depth` (8), then
+/// `soft_failed` (1) and `rejected` (1). v20 replaced those two flags with a
+/// status enum, so this is gated on the source schema version.
+fn metadata_verdict_ids(db: &DB) -> ExportResult<(HashSet<String>, HashSet<String>)> {
+	if !legacy_metadata_verdicts_enabled(db) {
+		return Ok((HashSet::new(), HashSet::new()));
+	}
+
+	let mut rejected = HashSet::new();
+	let mut soft_failed = HashSet::new();
+	for (event_id, value) in rows(db, "eventid_metadata")? {
+		let Ok(event_id) = String::from_utf8(event_id) else {
+			continue;
+		};
+		if value.get(26) == Some(&1) {
+			rejected.insert(event_id.clone());
+		}
+		if value.get(25) == Some(&1) {
+			soft_failed.insert(event_id);
+		}
+	}
+	Ok((rejected, soft_failed))
 }
 
 /// `eventid_pdu` carries every body, including events the source kept only as
@@ -601,8 +657,8 @@ fn write_keys(
 	}
 	if metadata_rows > 0 {
 		eprintln!(
-			"warning: skipped {metadata_rows} legacy provisional/corroborated key-metadata rows; \
-			 that evidence is re-derived from signed events"
+			"warning: skipped {metadata_rows} legacy provisional/corroborated key-metadata \
+			 rows; that evidence is re-derived from signed events"
 		);
 	}
 	for record in records.into_values() {
@@ -680,6 +736,7 @@ pub fn export(
 	let mut event_to_stream_order: HashMap<String, i64> = HashMap::new();
 	let rejection_codes = event_codes(&db, "eventid_rejections")?;
 	let soft_fail_codes = event_codes(&db, "eventid_softfailed")?;
+	let (metadata_rejected, metadata_soft_failed) = metadata_verdict_ids(&db)?;
 	let mut timeline_ids: HashSet<String> = HashSet::new();
 	for (event_id, pdu_id) in rows(&db, "eventid_pduid")? {
 		if let Ok(event_id_str) = std::str::from_utf8(&event_id) {
@@ -715,12 +772,16 @@ pub fn export(
 	let mut outlier_ids: HashSet<String> = HashSet::new();
 	let mut id_mismatches = 0usize;
 	let mut add = |mut event: Event| {
+		event.rejected = metadata_rejected.contains(&event.id)
+			|| rejection_codes.contains_key(event.id.as_bytes());
+		event.soft_failed = metadata_soft_failed.contains(&event.id)
+			|| soft_fail_codes.contains_key(event.id.as_bytes());
 		event.rejection_code = rejection_codes.get(event.id.as_bytes()).copied();
 		event.soft_fail_code = soft_fail_codes.get(event.id.as_bytes()).copied();
-		if event.stream_ordering.is_none() {
-			if let Some(&stream_ord) = event_to_stream_order.get(&event.id) {
-				event.stream_ordering = Some(stream_ord);
-			}
+		if event.stream_ordering.is_none()
+			&& let Some(&stream_ord) = event_to_stream_order.get(&event.id)
+		{
+			event.stream_ordering = Some(stream_ord);
 		}
 		events
 			.entry(event.room.clone())
@@ -738,12 +799,7 @@ pub fn export(
 		// A stale secondary index can disagree with the body's authoritative
 		// event ID. If the row's key is still indexed as a timeline event, carry
 		// its membership and stream ordering over to the parsed ID.
-		adopt_stale_index_entry(
-			&mut event,
-			fallback,
-			&mut timeline_ids,
-			&event_to_stream_order,
-		);
+		adopt_stale_index_entry(&mut event, fallback, &mut timeline_ids, &event_to_stream_order);
 		id_mismatches += usize::from(mismatch);
 		add(event);
 	}
@@ -789,9 +845,9 @@ pub fn export(
 	let synthesized = synthesize_stream_orderings(&mut events, &timeline_ids, &outlier_ids);
 	if synthesized > 0 {
 		eprintln!(
-			"warning: {synthesized} events proven to be timeline events by a legacy index had no \
-			 usable stream ordering; assigned synthetic orderings so the state rebuild includes \
-			 them"
+			"warning: {synthesized} events proven to be timeline events by a legacy index had \
+			 no usable stream ordering; assigned synthetic orderings so the state rebuild \
+			 includes them"
 		);
 	}
 	let unpositioned_outliers = events
@@ -801,8 +857,8 @@ pub fn export(
 		.count();
 	if unpositioned_outliers > 0 {
 		eprintln!(
-			"note: {unpositioned_outliers} outlier events have no timeline position and stay out \
-			 of the timeline index"
+			"note: {unpositioned_outliers} outlier events have no timeline position and stay \
+			 out of the timeline index"
 		);
 	}
 	if events.is_empty() {
@@ -883,6 +939,8 @@ mod tests {
 			stream_ordering: stream,
 			depth: None,
 			outlier: false,
+			rejected: false,
+			soft_failed: false,
 			rejection_code: None,
 			soft_fail_code: None,
 		};
@@ -898,10 +956,7 @@ mod tests {
 		apply_outlier_claims(&mut events, &outlier_ids);
 
 		let claimed = &events["!room:example.org"];
-		assert!(
-			claimed["$outlier"].outlier,
-			"an unpositioned event keeps its outlier claim"
-		);
+		assert!(claimed["$outlier"].outlier, "an unpositioned event keeps its outlier claim");
 		assert!(
 			!claimed["$timeline"].outlier,
 			"a timeline position wins over a stale outlier row"
@@ -919,6 +974,8 @@ mod tests {
 			stream_ordering: None,
 			depth: None,
 			outlier: false,
+			rejected: false,
+			soft_failed: false,
 			rejection_code: None,
 			soft_fail_code: None,
 		};
@@ -953,6 +1010,8 @@ mod tests {
 			stream_ordering: None,
 			depth: None,
 			outlier: false,
+			rejected: false,
+			soft_failed: false,
 			rejection_code: None,
 			soft_fail_code: None,
 		};
@@ -972,8 +1031,8 @@ mod tests {
 
 	#[test]
 	fn metadata_outlier_flag_is_read_from_byte_eight() {
-		let dir = std::env::temp_dir()
-			.join(format!("mtxdb-export-outliers-{}", std::process::id()));
+		let dir =
+			std::env::temp_dir().join(format!("mtxdb-export-outliers-{}", std::process::id()));
 		let _ = fs::remove_dir_all(&dir);
 		let mut options = Options::default();
 		options.create_if_missing(true);
@@ -992,6 +1051,68 @@ mod tests {
 		let _ = fs::remove_dir_all(&dir);
 
 		assert_eq!(ids, HashSet::from(["$outlier".to_owned()]));
+	}
+
+	#[test]
+	fn metadata_verdict_flags_are_read_from_bytes_25_and_26() {
+		let dir = std::env::temp_dir()
+			.join(format!("mtxdb-export-metadata-verdicts-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &dir, ["eventid_metadata", "global"]).unwrap();
+		let cf = db.cf_handle("eventid_metadata").unwrap();
+		let global = db.cf_handle("global").unwrap();
+		db.put_cf(global, b"version", 19_u64.to_be_bytes()).unwrap();
+
+		let mut row = vec![0_u8; 37];
+		row[25] = 1;
+		db.put_cf(cf, "$soft", &row).unwrap();
+		row[25] = 0;
+		row[26] = 1;
+		db.put_cf(cf, "$rejected", &row).unwrap();
+		row[26] = 0;
+		db.put_cf(cf, "$accepted", &row).unwrap();
+
+		let (rejected, soft_failed) = metadata_verdict_ids(&db).unwrap();
+		assert_eq!(rejected, HashSet::from(["$rejected".to_owned()]));
+		assert_eq!(soft_failed, HashSet::from(["$soft".to_owned()]));
+
+		db.put_cf(global, b"version", 20_u64.to_be_bytes()).unwrap();
+		let (rejected, soft_failed) = metadata_verdict_ids(&db).unwrap();
+		drop(db);
+		let _ = fs::remove_dir_all(&dir);
+
+		assert!(rejected.is_empty(), "v20 metadata uses a status enum");
+		assert!(soft_failed.is_empty(), "v20 metadata uses a status enum");
+	}
+
+	#[test]
+	fn boolean_metadata_verdicts_are_exported_without_codes() {
+		let event = Event {
+			id: "$event".to_owned(),
+			room: "!room:example.org".to_owned(),
+			pdu: Value::Object(Object::new()),
+			prev: Value::Array(Vec::new()),
+			auth: Value::Array(Vec::new()),
+			stream_ordering: None,
+			depth: None,
+			outlier: false,
+			rejected: true,
+			soft_failed: true,
+			rejection_code: None,
+			soft_fail_code: None,
+		};
+		let mut line = Vec::new();
+		event_line(&mut line, &event).unwrap();
+		let Value::Object(record) = Value::parse_bytes(&line).unwrap() else {
+			panic!("event record is not an object");
+		};
+		assert_eq!(record.get("rejected").and_then(Value::as_bool), Some(true));
+		assert_eq!(record.get("soft_failed").and_then(Value::as_bool), Some(true));
+		assert!(!record.contains_key("rejection_code"));
+		assert!(!record.contains_key("soft_fail_code"));
 	}
 
 	#[test]
@@ -1025,6 +1146,8 @@ mod tests {
 			stream_ordering: None,
 			depth: None,
 			outlier: false,
+			rejected: false,
+			soft_failed: false,
 			rejection_code: rejections.get(b"$event".as_slice()).copied(),
 			soft_fail_code: soft_fails.get(b"$event".as_slice()).copied(),
 		};

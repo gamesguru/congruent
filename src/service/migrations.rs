@@ -2282,6 +2282,38 @@ async fn db_lt_21(services: &Services) -> Result<()> {
 
 const UNIFY_RAW_PDU_ID_MARKER: &[u8] = b"unify_raw_pdu_id_16_byte";
 
+/// Convert a pre-v20 raw PDU id into the canonical 16-byte offset-binary key.
+///
+/// The old normal layout was `[room(8) | two's-complement count(8)]`; the old
+/// backfilled layout was `[room(8) | 0(8) | two's-complement count(8)]`. New
+/// normal keys have a high count byte of at least `0x80`, so a 16-byte key with
+/// a lower high byte is an old normal key. Returns `None` for already-canonical
+/// or malformed keys.
+fn migrate_raw_pdu_key(old_raw_id_bytes: &[u8]) -> Option<[u8; 16]> {
+	if old_raw_id_bytes.len() != 16 && old_raw_id_bytes.len() != 24 {
+		return None;
+	}
+	if old_raw_id_bytes.len() == 16 && old_raw_id_bytes[8] >= 0x80 {
+		return None;
+	}
+
+	let mut shortroomid = [0_u8; 8];
+	shortroomid.copy_from_slice(&old_raw_id_bytes[0..8]);
+
+	let mut count_bytes = [0_u8; 8];
+	if old_raw_id_bytes.len() == 24 {
+		count_bytes.copy_from_slice(&old_raw_id_bytes[16..24]);
+	} else {
+		count_bytes.copy_from_slice(&old_raw_id_bytes[8..16]);
+	}
+
+	let encoded_count = conduwuit::matrix::pdu::Count::offset_binary_encoding(count_bytes);
+	let mut new_raw_id_bytes = [0_u8; 16];
+	new_raw_id_bytes[0..8].copy_from_slice(&shortroomid);
+	new_raw_id_bytes[8..16].copy_from_slice(&encoded_count);
+	Some(new_raw_id_bytes)
+}
+
 async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	info!("Starting database migration (RawPduId 16-byte unification)...");
 	let db = &services.db;
@@ -2289,89 +2321,84 @@ async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	let room_pducount_eventid = db["room_pducount_eventid"].clone();
 
 	let _cork = db.cork_and_sync();
+
+	// Normalize locator rows first. This pass sees only pre-v20 values, which
+	// avoids mistaking a newly written backfilled key (also below `0x80` in its
+	// high byte) for an old normal key on a second visit.
+	let mut batch = database::Batch::new();
 	let stream = eventid_pduid.raw_stream();
 	pin_mut!(stream);
+	let mut repaired = 0_usize;
 
+	while let Some(Ok((event_id_bytes, old_raw_id_bytes))) = stream.next().await {
+		let Some(new_raw_id_bytes) = migrate_raw_pdu_key(old_raw_id_bytes) else {
+			continue;
+		};
+
+		eventid_pduid.batch_put(&mut batch, event_id_bytes, new_raw_id_bytes);
+		repaired = repaired.saturating_add(1);
+		if repaired.is_multiple_of(10_000) {
+			eventid_pduid.apply_batch(batch);
+			batch = database::Batch::new();
+			info!("RawPduId unification: Repaired {repaired} locator rows...");
+		}
+	}
+
+	eventid_pduid.apply_batch(batch);
+
+	// `room_pducount_eventid` is the authoritative timeline set. `eventid_pduid`
+	// was already partially retired in some v19 databases, so walking it alone
+	// leaves most stream keys in the pre-v20 layout and makes normal timeline
+	// ranges unreadable.
 	let mut total = 0_usize;
 	let mut migrated = 0_usize;
 	let mut skipped = 0_usize;
 	let mut batch = database::Batch::new();
 
-	while let Some(Ok((event_id_bytes, old_raw_id_bytes))) = stream.next().await {
+	let stream = room_pducount_eventid.raw_stream();
+	pin_mut!(stream);
+
+	while let Some(Ok((old_raw_id_bytes, event_id_bytes))) = stream.next().await {
 		total = total.saturating_add(1);
 
-		let needs_migration = if old_raw_id_bytes.len() == 24 {
-			// Old backfilled 24-byte format
-			true
-		} else if old_raw_id_bytes.len() == 16 {
-			// Old normal format (or already migrated)
-			// Old normal counts were positive, so their high byte was < 0x80.
-			// Migrated normal counts use offset binary encoding, so their high byte is >=
-			// 0x80. Migrated backfilled counts use offset binary encoding, so their high
-			// byte is < 0x80. Wait, how do we know if it's already migrated?
-			// Actually, we don't know if an existing 16-byte key is old Normal or new
-			// Backfilled just by looking at it, but this migration runs precisely ONCE
-			// during the bump to v20. If we process it during the v20 bump, it MUST be
-			// an old key. Old Normal has high byte < 0x80.
-			// Old Backfilled is 24 bytes.
-			// So if it's 16 bytes and high byte is < 0x80, it's an old Normal key.
-			let high_byte = old_raw_id_bytes[8];
-			high_byte < 0x80
-		} else {
-			false
+		// A `None` for a 16-byte key means it is already canonical (a new
+		// backfilled key also has a high byte below `0x80`), so keep it and
+		// still refresh the locator row.
+		let canonical = match migrate_raw_pdu_key(old_raw_id_bytes) {
+			| Some(key) => key,
+			| None if old_raw_id_bytes.len() == 16 => {
+				let mut key = [0_u8; 16];
+				key.copy_from_slice(old_raw_id_bytes);
+				key
+			},
+			| None => {
+				skipped = skipped.saturating_add(1);
+				continue;
+			},
 		};
 
-		if !needs_migration {
+		if old_raw_id_bytes == canonical.as_slice() {
 			skipped = skipped.saturating_add(1);
-			continue;
-		}
-
-		// It is an old format key (either 24 byte backfilled, or 16 byte normal).
-		// We can decode it using the OLD decoding rules implicitly.
-		// Wait! The `RawId::from` is already updated to the NEW 16-byte rules.
-		// So we CANNOT use `RawId::from` to decode old 24-byte keys, nor can we use
-		// `RawId::from` for old 16-byte keys!
-		// We must manually extract the `shortroomid` and `shorteventid` using the old
-		// logic.
-		let mut shortroomid = [0_u8; 8];
-		shortroomid.copy_from_slice(&old_raw_id_bytes[0..8]);
-
-		let mut count_bytes = [0_u8; 8];
-		if old_raw_id_bytes.len() == 24 {
-			// Old backfilled format: [room(8) | 0x00(8) | count(8)]
-			count_bytes.copy_from_slice(&old_raw_id_bytes[16..24]);
 		} else {
-			// Old normal format: [room(8) | count(8)]
-			count_bytes.copy_from_slice(&old_raw_id_bytes[8..16]);
+			room_pducount_eventid.batch_delete(&mut batch, old_raw_id_bytes);
+			room_pducount_eventid.batch_put(&mut batch, &canonical, event_id_bytes);
+			migrated = migrated.saturating_add(1);
 		}
 
-		// Apply offset binary encoding to the old two's complement count
-		let encoded_count = conduwuit::matrix::pdu::Count::offset_binary_encoding(count_bytes);
+		eventid_pduid.batch_put(&mut batch, event_id_bytes, canonical);
 
-		// Build the new 16 byte key
-		let mut new_raw_id_bytes = [0_u8; 16];
-		new_raw_id_bytes[0..8].copy_from_slice(&shortroomid);
-		new_raw_id_bytes[8..16].copy_from_slice(&encoded_count);
-
-		// Apply updates
-		room_pducount_eventid.batch_delete(&mut batch, old_raw_id_bytes);
-		room_pducount_eventid.batch_put(&mut batch, &new_raw_id_bytes, event_id_bytes);
-		eventid_pduid.batch_put(&mut batch, event_id_bytes, new_raw_id_bytes);
-
-		migrated = migrated.saturating_add(1);
-
-		if migrated.is_multiple_of(10000) {
+		if total.is_multiple_of(10_000) {
 			room_pducount_eventid.apply_batch(batch);
 			batch = database::Batch::new();
-			info!("RawPduId unification: Processed {} PDUs...", migrated);
+			info!("RawPduId unification: Processed {total} stream rows...");
 		}
 	}
 
 	room_pducount_eventid.apply_batch(batch);
 
 	info!(
-		"RawPduId unification complete. Migrated {} PDUs ({} skipped, {} total).",
-		migrated, skipped, total
+		"RawPduId unification complete. Migrated {migrated} stream rows, repaired {repaired} \
+		 locators ({skipped} skipped, {total} total)."
 	);
 	db["global"].insert(UNIFY_RAW_PDU_ID_MARKER, []);
 	Ok(())
@@ -2625,6 +2652,47 @@ mod tests {
 			compute_schema_fingerprint(DATABASE_VERSION),
 			"fingerprint must change when the schema version changes"
 		);
+	}
+
+	#[test]
+	fn raw_pdu_key_migration_converts_old_normal_and_backfilled() {
+		let room = 42_u64.to_be_bytes();
+		let normal = 12_345_i64;
+		let mut old_normal = [0_u8; 16];
+		old_normal[..8].copy_from_slice(&room);
+		old_normal[8..].copy_from_slice(&normal.to_be_bytes());
+
+		let mut expected = [0_u8; 16];
+		expected[..8].copy_from_slice(&room);
+		expected[8..].copy_from_slice(&conduwuit::matrix::pdu::Count::offset_binary_encoding(
+			normal.to_be_bytes(),
+		));
+
+		let migrated = migrate_raw_pdu_key(&old_normal).expect("old normal key converts");
+		assert_eq!(migrated, expected);
+		assert_eq!(
+			migrate_raw_pdu_key(&expected),
+			None,
+			"an already-canonical normal key is left alone"
+		);
+
+		let backfilled = -99_i64;
+		let mut old_backfilled = [0_u8; 24];
+		old_backfilled[..8].copy_from_slice(&room);
+		old_backfilled[16..].copy_from_slice(&backfilled.to_be_bytes());
+
+		let mut expected = [0_u8; 16];
+		expected[..8].copy_from_slice(&room);
+		expected[8..].copy_from_slice(&conduwuit::matrix::pdu::Count::offset_binary_encoding(
+			backfilled.to_be_bytes(),
+		));
+
+		assert_eq!(
+			migrate_raw_pdu_key(&old_backfilled),
+			Some(expected),
+			"an old 24-byte backfilled key converts to the canonical 16-byte key"
+		);
+		assert_eq!(migrate_raw_pdu_key(&[0_u8; 17]), None);
 	}
 
 	#[test]

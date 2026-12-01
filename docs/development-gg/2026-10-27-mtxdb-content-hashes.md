@@ -2,6 +2,10 @@
 
 Date: 2026-10-27
 
+> Historical note: this run used mtxdb beta.2, whose database format the current
+> server cannot read, and its exporter omitted the timeline mirrors. See
+> `2026-11-30-mtxdb-migration-readiness.md` for the current runbook.
+
 This note records the final `wombatx.me` RocksDB → mtxdb export/import behavior
 for content hashes and redactions. It is a companion to
 `2026-10-11-mtxdb-jsonl-interchange.md` and the
@@ -115,12 +119,12 @@ MSC4499. From room version 5 on, that window is bounded by both `valid_until_ts`
 and `expired_ts`; room versions 1 through 4 ignore `valid_until_ts` and honor
 only `expired_ts`. The outcomes are kept separate:
 
-| Outcome                                        | Events |
-| ---------------------------------------------- | -----: |
-| No usable in-window key (stored accepted but unverified) | 201,944 |
-| No signature material to check (stored accepted but unverified) | 27 |
-| Invalid signature (stored as rejected)         |    148 |
-| Verified by an in-window key                   | 834,488 |
+| Outcome                                                         |  Events |
+| --------------------------------------------------------------- | ------: |
+| No usable in-window key (stored accepted but unverified)        | 201,944 |
+| No signature material to check (stored accepted but unverified) |      27 |
+| Invalid signature (stored as rejected)                          |     148 |
+| Verified by an in-window key                                    | 834,488 |
 
 The verified total is the remainder of the 1,036,607 imported events after the
 three unverified outcomes. The no-key total reflects coverage, not a decision:
@@ -128,21 +132,20 @@ the current importer stores an event with no usable key as accepted because
 there is nothing it can verify against, but that is not evidence of validity.
 These events (and the 27 with no signature material) should be treated as
 unverified/rejected until key recovery or a later re-import verifies them; the
-key remains uncorroborated. The 148 invalid signatures are derived refusals,
-not exported verdicts, and use `m.signature_verification_failed`.
+key remains uncorroborated. The 148 invalid signatures are derived refusals, not
+exported verdicts, and use `m.signature_verification_failed`.
 
 Verified observations replace the key's candidate times: `first_seen_ms` and
-`last_active_ms` come only from events that actually verified,
-`ts_added_ms` remains the export time, and the key binding is unchanged. Keys
-with no verified event keep no candidate times and stay uncorroborated. In this
-run 11,917 of the 12,938 keys were corroborated; the remaining 1,021 are not an
-error under MSC4499.
+`last_active_ms` come only from events that actually verified, `ts_added_ms`
+remains the export time, and the key binding is unchanged. Keys with no verified
+event keep no candidate times and stay uncorroborated. In this run 11,917 of the
+12,938 keys were corroborated; the remaining 1,021 are not an error under
+MSC4499.
 
-The content-differing events were checked the same way:
-16 of the 17 verified. One, `$DtItYlMAnhae0wiVHnfCEGKUdnhPRVVrO5mhHiqxqdE` in
-`!iMZE…` (room version 6), had no usable in-window key; none of the 17 had an
-invalid signature. A content-hash mismatch and a signature failure are
-independent outcomes.
+The content-differing events were checked the same way: 16 of the 17 verified.
+One, `$DtItYlMAnhae0wiVHnfCEGKUdnhPRVVrO5mhHiqxqdE` in `!iMZE…` (room version
+6), had no usable in-window key; none of the 17 had an invalid signature. A
+content-hash mismatch and a signature failure are independent outcomes.
 
 ## The four-event difference
 

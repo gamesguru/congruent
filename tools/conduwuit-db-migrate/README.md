@@ -25,13 +25,24 @@ generate the new state data. The membership cache, join/invite counts, server
 lists, once-joined markers, relation index and referenced-event index are also
 excluded: v23 reconciles membership from the rebuilt state and derives DAG
 indexes from event bodies. The `list` command shows the classification before
-export. Explicit map names can select a subset, but mtxdb-owned and skipped
-families are refused. The importer refuses to overwrite an existing redb
-destination and publishes the completed temporary database by rename. Stop the
-source homeserver before exporting so RocksDB is a stable snapshot; the tool
-opens it through a secondary RocksDB instance and never writes to it. `stats`
-reports the room membership, once-joined and server-list row counts of a source
-store without exporting it.
+export.
+
+The legacy timeline mirrors are the exception: `eventid_pduid`,
+`room_pducount_eventid`, `roomid_pduleaves`, `roomid_topologicalorder_pducount`,
+and `roomid_timestamp_pducount` are exported even though mtxdb's importer writes
+the authoritative timeline. The current server read paths for `/messages`, sync,
+forward extremities, and the v20/v23/v29 startup migrations still read those
+redb maps, so omitting them leaves imported rooms with no readable timeline.
+They are derived from the same events and can be dropped once every read path
+moves to `TimelineAdapter`.
+
+Explicit map names can select a subset, but mtxdb-owned and skipped families are
+refused. The importer refuses to overwrite an existing redb destination and
+publishes the completed temporary database by rename. Stop the source homeserver
+before exporting so RocksDB is a stable snapshot; the tool opens it through a
+secondary RocksDB instance and never writes to it. `stats` reports the room
+membership, once-joined and server-list row counts of a source store without
+exporting it.
 
 To reclaim space in an existing metadata database after the server has cleared
 or dropped legacy maps, stop the server and run:
@@ -57,8 +68,11 @@ body's own `event_id` is authoritative if a legacy index disagrees.
 Room event records contain the PDU and its graph references. The exporter
 preserves outlier, rejection, and soft-fail metadata where the source database
 has it; the importer derives rejection verdicts from event data and available
-checks, while retaining source soft-fail verdicts. Legacy cached keys are
-exported as permanent keys; no notary payload is synthesized.
+checks, while retaining source soft-fail verdicts. Pre-v20 boolean flags in
+`eventid_metadata` are exported as code-less verdicts; the per-event
+`eventid_rejections`/`eventid_softfailed` code maps are exported with their
+codes when present. Legacy cached keys are exported as permanent keys; no notary
+payload is synthesized.
 
 ```text
 cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \

@@ -1,0 +1,204 @@
+# mtxdb migration readiness (wombatx.me)
+
+Date: 2026-11-30
+
+This note records the state of the RocksDB → redb + mtxdb migration for the
+`wombatx.me` database, the evidence from the supplied snapshots, and the runbook
+for a fresh rehearsal. It supersedes the operational numbers in
+`2026-10-27-mtxdb-content-hashes.md`; that note describes an mtxdb beta.2 run
+whose database format is no longer readable by the current server.
+
+## Verdict
+
+The migration path is usable after one exporter fix. Before that fix an imported
+room had no readable timeline, even though mtxdb's importer had built the
+authoritative timeline index.
+
+The fix has two parts.
+
+- `tools/conduwuit-db-migrate` now exports the legacy redb timeline mirrors
+  `eventid_pduid`, `room_pducount_eventid`, `roomid_pduleaves`,
+  `roomid_topologicalorder_pducount`, and `roomid_timestamp_pducount` in the
+  metadata archive instead of treating them as mtxdb-owned. The current server
+  read paths for `/messages`, sync, forward extremities, and the v20/v23/v29
+  startup migrations still query those maps. mtxdb import continues to own the
+  authoritative timeline and state; the redb maps are compatibility mirrors
+  until every read path uses `TimelineAdapter`.
+- The v20 `unify_raw_pdu_id_16_byte` migration now walks
+  `room_pducount_eventid`, not just `eventid_pduid`. In this source
+  `eventid_pduid` has 52,967 rows while the stream index has 654,682; walking
+  only the locator map would leave most stream keys in the pre-v20 layout and
+  make normal timeline ranges unreadable. The locator map is normalized first
+  and then the stream pass writes canonical keys and locators.
+
+A new rehearsal and an open test are still required before cutover.
+
+## Source inventory
+
+All paths were inspected read-only. `ldb` was opened with a secondary path.
+
+| Path                                                                 |  Schema | Rooms with members | Notes                                                                                                                                                    |
+| -------------------------------------------------------------------- | ------: | -----------------: | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vps/wombatx/var/lib/conduwuit`                                      |     v19 |                129 | Data through 2026-06-30. Same membership as the 07-16 copy.                                                                                              |
+| `.../_conduwuit.bak-2026-07-16-pre-massive-upgrade`                  |     v19 |                129 | Same membership footprint as `conduwuit`; newest files 07-01.                                                                                            |
+| `.../_conduwuit.bak-2026-10-14-original-maybe-but-idk`               |     v19 |                129 | Newest files 10-07; newer schema maps (`eventid_rejections`, `eventid_softfailed`). Contains stale `metadata.redb` and `mtxdb/` from an earlier attempt. |
+| `.../_conduwuit.bak-2026-06-15-pre-v19-DB-upgrade`                   | pre-v19 |                  — | Useful only as historical verdict/key evidence.                                                                                                          |
+| `.../_conduwuit.bak-2026-06-16-post-v19-DB-upgrade`                  |     v19 |                  — | Historical verdict evidence (`rejectedeventids`).                                                                                                        |
+| `.../_conduwuit.bak-2026-06-23-pre-v19-2nd-upgrade-drop-sync-tokens` |     v19 |                  — | Older copy.                                                                                                                                              |
+
+The 10-14 snapshot is the preferred source of record: it is the latest file
+state and has the verdict maps the older copies lack. Its membership counts
+match the June snapshot, so the old server appears not to have accepted new
+rooms or members after June; confirm that the server was actually offline before
+treating 10-07 as "latest data" rather than "latest file mtime".
+
+Verified map counts in the 10-14 snapshot:
+
+| Map                                |    Rows |
+| ---------------------------------- | ------: |
+| `room_pducount_eventid`            | 654,682 |
+| `roomid_topologicalorder_pducount` | 876,764 |
+| `eventid_pduid`                    |  52,967 |
+| `roomid_pduleaves`                 |     185 |
+| `roomid_timestamp_pducount`        |       0 |
+
+The source `global.version` is 19. The v20 timeline conversions therefore run
+during the first server start; the copied maps must be present for them to work.
+
+## Existing exports and rehearsals
+
+| Artifact                            | Contents                                                                  | Status                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `.wombatx-restore/export`           | 138 rooms, 1,036,611 events, 12,938 signing keys, 749 MB `metadata.jsonl` | Redo. Produced before the timeline-mirror fix; its metadata manifest has no `eventid_pduid`, `room_pducount_eventid`, `roomid_pduleaves`, or `roomid_topologicalorder_pducount`, and no import target exists beside it.                                                                                                  |
+| `.junk-mtxdb/.wombatx-restore`      | Completed 2026-10-27 import (1,036,607 events)                            | Obsolete. `db.meta` version 1 / mtxdb beta.2; current mtxdb cannot read it. Kept only for the 10-27 metrics.                                                                                                                                                                                                             |
+| `.mtxdb-export-minic10y-2026-11-08` | 17 room files, 64,701 events; 2,200 permanent keys                        | Stale rehearsal. Imported 64,700 events and failed one room (`!eBgZCVRnRRkKchiYzS:monero.social`, no `m.room.create`). Its metadata.redb has no timeline mirrors. The database was created by a beta.3 build with no commit recorded and `mtxdb meta` reports unsupported sidecars/checkpoints. Re-run after rebuilding. |
+
+Relevant minic10y import results: 0 content-differing events out of 3,459
+content-hash mismatches, 0 signature verification failures, 35,395 late
+verifications, 1,710 of 2,200 keys corroborated. These are useful baselines but
+not a clean rehearsal because of the failed room and stale mtxdb format.
+
+## Remaining decisions and gaps
+
+1. **Source of record.** Use the 10-14 snapshot unless the live server accepted
+   events after 2026-10-07. The June copies are not a substitute.
+2. **Historical verdicts.** The exporter now reads the v18/v19 boolean flags in
+   `eventid_metadata` (70 rejected, 257 soft-failed in the 10-14 snapshot) in
+   addition to the `eventid_rejections`/`eventid_softfailed` code maps. Source
+   soft-fail flags are retained by the importer. Source rejection claims are
+   compared with the derived result for the import report; the importer
+   re-derives rejections from auth, state, and signature checks. The older
+   `rejectedeventids`/`adminrejectedeventids` maps hold about 4,300 additional
+   historical rejections and 22 soft-fails, and the `--extra-rejected` /
+   `--extra-soft-failed` union was removed on 2026-10-27. Decide whether that
+   remaining set needs to be supplied as prior rejections to the importer or
+   accepted as report-only history. Because v23/v29 rebuild state from the
+   timeline, this is a correctness decision, not bookkeeping.
+3. **State build cost.** The source starts at v19, so the server runs both v23
+   and v29 state rebuilds. Use `--no-state-hamts` / `MIGRATE_NO_STATE_HAMTS=1`
+   to avoid doing the same work once in the importer and twice in startup. Keep
+   the default only if import-time state materialization is wanted as a
+   cross-check.
+4. **Export artifact.** Re-export. The existing `.wombatx-restore` export
+   predates the 2026-11-15 exporter fixes and the timeline-mirror change.
+5. **Release binary.** `tools/conduwuit-db-migrate/target/release` is older than
+   the source. Rebuild it before exporting.
+6. **Non-database payload.** Carry `media/` (918 MB), `archive/` (65 MB), the
+   config, and the signing key. The runbook below only covers the database.
+7. **Validation tooling.** There is still no source-vs-import comparison tool.
+   The open test must compare room timelines, extremities, current state,
+   membership, rejected/soft-failed sets, `/messages`, and sync.
+8. **Key history.** A raw SST strings scan for `servernamekeyid_response` has
+   not been done. No such column family exists in any snapshot; this is optional
+   recovery for events whose keys cannot be corroborated.
+
+## Runbook
+
+Paths below are examples. Do not point `MIGRATE_SRC` at a running server.
+
+```sh
+cd /run/media/shane/shane4tb-ent/repos/congruent
+
+export MIGRATE_SRC=/run/media/shane/shane4tb-ent/vps/wombatx/var/lib/_conduwuit.bak-2026-10-14-original-maybe-but-idk
+export MIGRATE_OUT=/run/media/shane/shane4tb-ent/.wombatx-migrate-2026-11-30
+export MIGRATE_SERVER=wombatx.me
+export MIGRATE_SKIP_ROOMS='!GmViaerQkRWufXAOKV:matrix.koolant.net,!KJCvzPiZICmWXQywiv:matrix.org,!mefQhZzgTaxNCNzAeK:kde.org'
+export MIGRATE_NO_STATE_HAMTS=1
+```
+
+1. Confirm `mtxdb --version` matches the `mtxdb` commit in `Cargo.lock`
+   (`fe38c6e` at the time of writing).
+2. Rebuild the migrator:
+
+    ```sh
+    cargo build --release --manifest-path tools/conduwuit-db-migrate/Cargo.toml
+    ```
+
+3. Review the source classification. All five timeline mirrors must say
+   `redb candidate`, not `mtxdb`:
+
+    ```sh
+    tools/conduwuit-db-migrate/target/release/conduwuit-db-migrate list "$MIGRATE_SRC" \
+      | grep -E 'eventid_pduid|room_pducount_eventid|roomid_pduleaves|roomid_topologicalorder_pducount|roomid_timestamp_pducount'
+    ```
+
+4. Export. The output directory must not exist:
+
+    ```sh
+    make migrate/export
+    ```
+
+    Check the metadata header includes the five mirrors, and check the mtxdb
+    export has one `room-*.jsonl` per source room plus `server-keys.jsonl`.
+
+5. Import metadata, then rooms and keys:
+
+    ```sh
+    make migrate/import-meta
+    make migrate/import-rooms
+    ```
+
+    `migrate/import-meta` creates `metadata.redb` and `mtxdb/`. The room import
+    must finish with `import complete` and no failed input files. A failed room
+    means no completion marker; do not start the server.
+
+6. Copy `media/`, `archive/`, the config, and the signing key into the new
+   deployment. Do not copy the stale `metadata.redb`/`mtxdb/` from the source
+   directory.
+
+7. Open a copy of the new database, not the artifact intended for cutover:
+
+    ```sh
+    cp -a "$MIGRATE_OUT/new" /tmp/wombatx-open-test
+    ```
+
+    Start the server with `database_path` pointing at
+    `/tmp/wombatx-open-test/var/lib/conduwuit`, an alternate socket/port, and
+    federation disabled. Let v20→v29 run to completion.
+
+## Acceptance checks
+
+- `mtxdb meta` opens the imported database without fatal format errors.
+- The import marker is present and the room count matches the export minus the
+  three skipped rooms.
+- `metadata.redb` contains the five timeline mirrors; rows for
+  `room_pducount_eventid` are non-zero.
+- Startup logs `RawPduId unification complete` with roughly 654,682 stream rows
+  for this source, not just the ~52,967 locator rows.
+- Startup reaches `DATABASE_VERSION` 29 with no schema-fingerprint error.
+- No room logs `Missing state`, `Failed to rebuild state`, or
+  `mark_state_rebuild_pending` during v23/v29.
+- Sampled rooms return `/messages`, current state, and sync results; forward
+  extremities are non-empty.
+- Rejected and soft-failed sets match the source (or the accepted loss is
+  documented).
+- The content-hash and signature sidecars are reviewed; no unexplained failures
+  remain.
+
+## Rollback
+
+The source snapshot is never written. Keep it, the old server binary, and the
+old config unchanged. Cut over by changing `database_path` to the new directory;
+roll back by restoring the previous path and binary. Do not delete the old
+snapshot until the new deployment has served production traffic long enough to
+validate state and federation.

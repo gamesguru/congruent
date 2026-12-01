@@ -20,22 +20,26 @@ const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("conduwuit_met
 // state history and short-ID maps are skipped for the same reason: v23
 // rebuilds the HAMT roots from the timeline, and mtxdb owns the short-ID index.
 // The root handles and HAMT node maps stay out because v23 rewrites them.
+//
+// The legacy timeline mirrors (`eventid_pduid`, `room_pducount_eventid`,
+// `roomid_pduleaves`, `roomid_topologicalorder_pducount`,
+// `roomid_timestamp_pducount`) are deliberately not in this list yet. mtxdb's
+// importer writes the authoritative timeline, but the current server read paths
+// (`pdus`/`pdus_rev`, forward extremities, and the v20/v23/v29 startup
+// migrations) still read these redb maps directly. Dropping them leaves an
+// imported room with no readable timeline. They are derived from the same
+// events and can be removed once every read path uses `TimelineAdapter`.
 const MTXDB_OWNED_MAPS: &[&str] = &[
 	"eventid_outlierpdu",
 	"eventid_pdu",
-	"eventid_pduid",
 	"eventid_rejections",
 	"eventid_softfailed",
 	"eventid_status",
 	"pduid_pdu",
-	"room_pducount_eventid",
 	"room_pducount_eventid_backup",
 	"roomid_depth_missingeventid",
 	"roomid_missingeventid_depth",
-	"roomid_pduleaves",
 	"roomid_roothandle",
-	"roomid_timestamp_pducount",
-	"roomid_topologicalorder_pducount",
 	"server_signingkeys",
 	"shorteventid_authchain",
 	"shorteventid_roothandle",
@@ -80,7 +84,9 @@ const SKIPPED_MAPS: &[&str] = &[
 	"userroomid_joined",
 ];
 
-fn skipped(name: &str) -> bool { MTXDB_OWNED_MAPS.contains(&name) || SKIPPED_MAPS.contains(&name) }
+fn skipped(name: &str) -> bool {
+	MTXDB_OWNED_MAPS.contains(&name) || SKIPPED_MAPS.contains(&name)
+}
 
 fn usage() -> ! {
 	eprintln!("usage: conduwuit-db-migrate export <rocksdb> <bundle.jsonl> [map ...]");
@@ -165,10 +171,8 @@ impl SecondaryDb {
 		rocks_path: &Path,
 		names: &[String],
 	) -> Result<Self, Box<dyn std::error::Error>> {
-		let dir = std::env::temp_dir().join(format!(
-			"conduwuit-db-migrate-secondary-{}",
-			std::process::id()
-		));
+		let dir = std::env::temp_dir()
+			.join(format!("conduwuit-db-migrate-secondary-{}", std::process::id()));
 		if dir.exists() {
 			std::fs::remove_dir_all(&dir)?;
 		}
@@ -365,8 +369,7 @@ fn print_distribution(label: &str, mut values: Vec<u64>) {
 		histogram[slot] = histogram[slot].saturating_add(1);
 	}
 	println!(
-		"  histogram: 0={}, 1-10={}, 11-100={}, 101-1k={}, 1k-10k={}, 10k-100k={}, \
-		 >100k={}",
+		"  histogram: 0={}, 1-10={}, 11-100={}, 101-1k={}, 1k-10k={}, 10k-100k={}, >100k={}",
 		histogram[0],
 		histogram[1],
 		histogram[2],
@@ -386,18 +389,9 @@ fn stats(rocks_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 	let once = count_keys(&db, "roomuseroncejoinedids", true)?;
 	let servers = count_keys(&db, "roomserverids", false)?;
 
-	print_distribution(
-		"current members per room",
-		current.values().copied().collect(),
-	);
-	print_distribution(
-		"ever-joined per room",
-		once.values().copied().collect(),
-	);
-	print_distribution(
-		"joined servers per room",
-		servers.values().copied().collect(),
-	);
+	print_distribution("current members per room", current.values().copied().collect());
+	print_distribution("ever-joined per room", once.values().copied().collect());
+	print_distribution("joined servers per room", servers.values().copied().collect());
 
 	let total_current: u64 = current.values().sum();
 	let total_once: u64 = once.values().sum();
@@ -417,8 +411,7 @@ fn stats(rocks_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 		total_current.saturating_mul(8),
 	);
 	println!(
-		"naive resident locators (10.7 B/key): current={} bytes, once={} bytes, servers={} \
-		 bytes",
+		"naive resident locators (10.7 B/key): current={} bytes, once={} bytes, servers={} bytes",
 		total_current.saturating_mul(11),
 		total_once.saturating_mul(11),
 		total_servers.saturating_mul(11),
@@ -644,11 +637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			if args.next().is_some() {
 				usage();
 			}
-			mtxdb_export::export(
-				Path::new(&rocks),
-				Path::new(&output),
-				server.as_deref(),
-			)
+			mtxdb_export::export(Path::new(&rocks), Path::new(&output), server.as_deref())
 		},
 		| Some("export") => {
 			let rocks = args.next().unwrap_or_else(|| usage());
@@ -687,7 +676,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-	use super::{MTXDB_OWNED_MAPS, SKIPPED_MAPS};
+	use redb::{Database, ReadableDatabase};
+	use rust_rocksdb::{DB, Options};
+
+	use super::{MTXDB_OWNED_MAPS, SKIPPED_MAPS, TABLE, composite_key, export, import};
 
 	#[test]
 	fn legacy_state_and_short_id_maps_are_rebuilt_or_skipped() {
@@ -698,6 +690,73 @@ mod tests {
 		assert!(SKIPPED_MAPS.contains(&"eventid_shorteventid"));
 		assert!(SKIPPED_MAPS.contains(&"shortstatekey_statekey"));
 		assert!(SKIPPED_MAPS.contains(&"tokenids"));
+	}
+
+	#[test]
+	fn legacy_timeline_mirrors_are_exported() {
+		// The server still reads these redb maps for /messages, sync, forward
+		// extremities, and the v20/v23/v29 startup migrations. mtxdb's importer
+		// writes the authoritative timeline, but not these mirrors.
+		for map in [
+			"eventid_pduid",
+			"room_pducount_eventid",
+			"roomid_pduleaves",
+			"roomid_topologicalorder_pducount",
+			"roomid_timestamp_pducount",
+		] {
+			assert!(
+				!MTXDB_OWNED_MAPS.contains(&map),
+				"{map} is mtxdb-owned but still read from redb"
+			);
+			assert!(!SKIPPED_MAPS.contains(&map), "{map} is skipped but still read from redb");
+		}
+	}
+
+	#[test]
+	fn timeline_mirrors_survive_metadata_round_trip() {
+		let dir = std::env::temp_dir()
+			.join(format!("conduwuit-db-migrate-timeline-roundtrip-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+
+		let maps = [
+			"eventid_pduid",
+			"room_pducount_eventid",
+			"roomid_pduleaves",
+			"roomid_topologicalorder_pducount",
+			"roomid_timestamp_pducount",
+		];
+		let rocks = dir.join("rocks");
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &rocks, maps).unwrap();
+		for (index, map) in maps.iter().enumerate() {
+			let cf = db.cf_handle(map).unwrap();
+			db.put_cf(cf, format!("key-{index}").as_bytes(), format!("value-{index}").as_bytes())
+				.unwrap();
+		}
+		drop(db);
+
+		let bundle = dir.join("metadata.jsonl");
+		let redb_path = dir.join("metadata.redb");
+		let requested: Vec<String> = maps.iter().map(|map| (*map).to_owned()).collect();
+		export(&rocks, &bundle, &requested).unwrap();
+		import(&bundle, &redb_path).unwrap();
+
+		let redb = Database::open(&redb_path).unwrap();
+		let read = redb.begin_read().unwrap();
+		let table = read.open_table(TABLE).unwrap();
+		for (index, map) in maps.iter().enumerate() {
+			let key = composite_key(map.as_bytes(), format!("key-{index}").as_bytes()).unwrap();
+			let value = table.get(key.as_slice()).unwrap().unwrap();
+			assert_eq!(value.value(), format!("value-{index}").as_bytes());
+		}
+		drop(table);
+		drop(read);
+		drop(redb);
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
