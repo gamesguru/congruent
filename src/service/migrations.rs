@@ -2109,6 +2109,7 @@ struct EventMetadataV19Short {
 	deprecated_local_topo_depth: u64,
 }
 
+#[derive(Debug)]
 enum LegacyEventMetadata {
 	V18(EventMetadataV18),
 	V19Short(EventMetadataV19Short),
@@ -2964,10 +2965,9 @@ mod tests {
 		let mut bytes =
 			bincode::serialize(&crate::rooms::timeline::EventMetadata::default()).unwrap();
 		bytes.extend_from_slice(&[0xAA; 3]);
-		assert!(matches!(decode_event_metadata_for_v21(&bytes), Err(_)));
-		assert!(matches!(
-			decode_event_metadata_for_v21(&bytes[..20]),
-			Err(_)
-		));
+		let error = decode_event_metadata_for_v21(&bytes).unwrap_err();
+		assert!(error.contains("layout"), "{error}");
+		let error = decode_event_metadata_for_v21(&bytes[..20]).unwrap_err();
+		assert!(error.contains("layout"), "{error}");
 	}
 }
