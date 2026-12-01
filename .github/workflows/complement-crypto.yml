@@ -197,8 +197,24 @@ jobs:
             libclang-dev \
             llvm-dev \
             mold \
-            postgresql-client \
-            chromium
+            postgresql-client
+          # Ubuntu's `chromium` is a snap transition package: its post-install
+          # hook downloads core/chromium from api.snapcraft.io, which
+          # intermittently resets connections or times out. Retry the browser
+          # install instead of failing the whole suite on a transient network
+          # error. The other packages are installed first so a retry only has
+          # to finish the snap download.
+          for attempt in 1 2 3 4 5 6; do
+            if sudo apt-get install -y chromium; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "::error::chromium install failed after $attempt attempts"
+              exit 1
+            fi
+            echo "chromium install attempt $attempt failed; retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
 
       - name: Detect best CPU target
         id: cpu
