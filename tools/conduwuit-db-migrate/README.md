@@ -94,6 +94,9 @@ cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
 # built from the events by default. The import marker is only written when the
 # complete set succeeds.
 mtxdb import --dir /path/to/new-database/mtxdb /tmp/wombatx-mtxdb-export/*.jsonl
+
+# Optional: skip state HAMTs and let the server's v23 migration rebuild them.
+mtxdb import --no-state-hamts --dir /path/to/new-database/mtxdb /tmp/wombatx-mtxdb-export/*.jsonl
 ```
 
 The exporter refuses an existing output directory and never writes to the

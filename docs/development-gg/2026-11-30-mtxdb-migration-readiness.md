@@ -105,8 +105,10 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
    accepted as report-only history. Because v23/v29 rebuild state from the
    timeline, this is a correctness decision, not bookkeeping.
 3. **State build cost.** The source starts at v19, so the server runs both v23
-   and v29 state rebuilds. The importer also builds its state HAMTs; the
-   migration always keeps that default.
+   and v29 state rebuilds. Use `--no-state-hamts` / `MIGRATE_NO_STATE_HAMTS=1`
+   to avoid doing the same work once in the importer and twice in startup. Keep
+   the default only if import-time state materialization is wanted as a
+   cross-check.
 4. **Export artifact.** Re-export. The existing `.wombatx-restore` export
    predates the 2026-11-15 exporter fixes and the timeline-mirror change.
 5. **Release binary.** `tools/conduwuit-db-migrate/target/release` is older than
@@ -166,6 +168,7 @@ M=(
   MIGRATE_OUT=$OUT
   MIGRATE_SERVER=$SERVER
   "MIGRATE_SKIP_ROOMS=$SKIP"
+  MIGRATE_NO_STATE_HAMTS=1
 )
 test ! -e "$OUT" && echo "ok: $OUT does not exist"
 ```
