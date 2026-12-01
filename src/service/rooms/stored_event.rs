@@ -85,9 +85,9 @@ mod tests {
 
 	#[test]
 	fn a_different_id_or_a_non_object_is_refused() {
-		assert!(with_event_id(b"$mine", br#"{"event_id":"$other"}"#.to_vec()).is_err());
-		assert!(with_event_id(b"$mine", br#"{"event_id":7}"#.to_vec()).is_err());
-		assert!(with_event_id(b"$mine", b"[]".to_vec()).is_err());
-		assert!(with_event_id(b"$mine", b"not json".to_vec()).is_err());
+		with_event_id(b"$mine", br#"{"event_id":"$other"}"#.to_vec()).unwrap_err();
+		with_event_id(b"$mine", br#"{"event_id":7}"#.to_vec()).unwrap_err();
+		with_event_id(b"$mine", b"[]".to_vec()).unwrap_err();
+		with_event_id(b"$mine", b"not json".to_vec()).unwrap_err();
 	}
 }

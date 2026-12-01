@@ -1895,7 +1895,7 @@ async fn test_room_export_fails_when_writer_errors_mid_stream() {
 		.state
 		.export_room_jsonl(&room_id, &mut writer)
 		.await;
-	assert!(result.is_err(), "a mid-stream write failure must fail the export");
+	result.expect_err("a mid-stream write failure must fail the export");
 	// Keys are serialized in sorted order, so `t` is not the first field.
 	assert!(
 		String::from_utf8_lossy(&writer.bytes).contains("\"t\":\"header\""),
@@ -2065,7 +2065,7 @@ async fn failed_timeline_insert_leaves_no_extremity_or_reference() {
 			mtxdb_prewritten: false,
 		})
 		.await;
-	assert!(result.is_err(), "the corrupt head must fail the append");
+	result.expect_err("the corrupt head must fail the append");
 
 	let extremities: Vec<_> = services
 		.rooms
@@ -2784,6 +2784,8 @@ async fn a_failed_rebuild_does_not_advance_the_database_version() {
 	services.db["room_pducount_eventid"].insert(&pdu_id, b"$missing-body");
 
 	services.globals.db.bump_database_version(22);
-	assert!(crate::migrations::db_lt_23(&services).await.is_err());
+	crate::migrations::db_lt_23(&services)
+		.await
+		.expect_err("a failed rebuild must fail the migration");
 	assert_eq!(services.globals.db.database_version().await, 22);
 }

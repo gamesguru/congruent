@@ -2964,7 +2964,10 @@ mod tests {
 		let mut bytes =
 			bincode::serialize(&crate::rooms::timeline::EventMetadata::default()).unwrap();
 		bytes.extend_from_slice(&[0xAA; 3]);
-		assert!(decode_event_metadata_for_v21(&bytes).is_err());
-		assert!(decode_event_metadata_for_v21(&bytes[..20]).is_err());
+		assert!(matches!(decode_event_metadata_for_v21(&bytes), Err(_)));
+		assert!(matches!(
+			decode_event_metadata_for_v21(&bytes[..20]),
+			Err(_)
+		));
 	}
 }
