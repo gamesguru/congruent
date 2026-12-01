@@ -10,6 +10,11 @@ the version value and migration marker names are reported.
 
 Exit codes: 0 = clean, 1 = broken export or failed command, 2 = review needed.
 
+Only version-19 sources are validated. A v20 database can still contain v19
+layout rows, and version-based selection then drops or misreads verdicts, so a
+newer source fails instead of producing a misleading pass. For v19 sources the
+source `eventid_metadata` boolean verdicts are compared with the export flags.
+
 This does not prove event identity or order, room state, extremities, or
 client API behavior. Compare `/messages`, `/context`, jump-to-date, state,
 and sync on the running server as described in
@@ -92,9 +97,28 @@ def decode_version(value: bytes) -> str:
     return f"unexpected {len(value)}-byte value"
 
 
-def inspect_metadata(path: Path) -> tuple[Counter[str], int, str, list[str]]:
-    """Validate the metadata bundle and return its maps, version, and markers."""
+def metadata_verdict_ids(
+    value: bytes, event_id: str, verdicts: dict[str, set[str]]
+) -> None:
+    """Collect v18/v19 boolean verdicts from a raw eventid_metadata row.
+
+    The legacy prefix is fixed-width: soft_failed is byte 25 and rejected is
+    byte 26. This matches the exporter's offsets for pre-v20 rows. It is only
+    used for a version-19 source; newer layouts store an enum there.
+    """
+    if len(value) > 26:
+        if value[25]:
+            verdicts["soft_failed"].add(event_id)
+        if value[26]:
+            verdicts["rejected"].add(event_id)
+
+
+def inspect_metadata(
+    path: Path,
+) -> tuple[Counter[str], int, str, list[str], dict[str, set[str]]]:
+    """Validate the metadata bundle and return maps, version, markers, verdicts."""
     rows: Counter[str] = Counter()
+    verdicts: dict[str, set[str]] = {"soft_failed": set(), "rejected": set()}
     manifest: set[str] | None = None
     source_version = "missing"
     markers: set[str] = set()
@@ -134,6 +158,10 @@ def inspect_metadata(path: Path) -> tuple[Counter[str], int, str, list[str]]:
                 raise CheckError(f"{path}:{number}: malformed record bytes") from error
             rows[map_name] += 1
             record_count += 1
+            if map_name == "eventid_metadata":
+                metadata_verdict_ids(
+                    value, key.decode("utf-8", "replace"), verdicts
+                )
             if map_name == "global":
                 if key == b"version":
                     source_version = decode_version(value)
@@ -170,19 +198,21 @@ def inspect_metadata(path: Path) -> tuple[Counter[str], int, str, list[str]]:
     print("metadata migration markers: " + (", ".join(sorted(markers)) or "none found"))
     for name in sorted(REQUIRED_MIRRORS):
         print(f"  {name}: {rows[name]} rows")
-    if source_version.isdigit() and int(source_version) > 19:
+    if source_version == "19":
         print(
-            "warning: source version is above 19; the v19 metadata and timeline "
-            "conversions will not run and this source needs a different review",
-            file=sys.stderr,
+            f"source verdict flags: {len(verdicts['rejected'])} rejected, "
+            f"{len(verdicts['soft_failed'])} soft-failed"
         )
-    return rows, record_count, source_version, sorted(markers)
+    return rows, record_count, source_version, sorted(markers), verdicts
 
 
-def inspect_room_file(path: Path) -> tuple[str, Counter[str]]:
-    """Validate one room JSONL file and return its room id and flag counts."""
+def inspect_room_file(
+    path: Path,
+) -> tuple[str, Counter[str], set[str], set[str]]:
+    """Validate one room JSONL file and return its id, counts, and verdict ids."""
     count = 0
     flags: Counter[str] = Counter()
+    verdicts = {"rejected": set(), "soft_failed": set()}
     event_ids: set[str] = set()
     room_id: str | None = None
     expected_events: int | None = None
@@ -227,6 +257,10 @@ def inspect_room_file(path: Path) -> tuple[str, Counter[str]]:
             flags["outlier"] += int(bool(row.get("outlier")))
             flags["rejected"] += int(bool(row.get("rejected")))
             flags["soft-failed"] += int(bool(row.get("soft_failed")))
+            if row.get("rejected"):
+                verdicts["rejected"].add(event_id)
+            if row.get("soft_failed"):
+                verdicts["soft_failed"].add(event_id)
         elif kind == "end":
             expected_events = row.get("events")
             if not is_int(expected_events) or expected_events != count:
@@ -240,7 +274,7 @@ def inspect_room_file(path: Path) -> tuple[str, Counter[str]]:
     if room_id is None or not ended:
         raise CheckError(f"{path}: missing header or final end record")
     flags["present"] = count
-    return room_id, flags
+    return room_id, flags, verdicts["rejected"], verdicts["soft_failed"]
 
 
 def inspect_server_keys(path: Path, reviews: list[str]) -> int:
@@ -451,17 +485,23 @@ def main() -> int:
     }
 
     try:
-        inspect_metadata(export_dir / "metadata.jsonl")
+        _, _, source_version, _, metadata_verdicts = inspect_metadata(
+            export_dir / "metadata.jsonl"
+        )
         room_dir = export_dir / "mtxdb"
         room_files = sorted(room_dir.glob("room-*.jsonl"))
         if not room_files:
             raise CheckError(f"{room_dir}: no room-*.jsonl files found")
         rooms: dict[str, Counter[str]] = {}
+        export_rejected: set[str] = set()
+        export_soft_failed: set[str] = set()
         for path in room_files:
-            room_id, counts = inspect_room_file(path)
+            room_id, counts, rejected, soft_failed = inspect_room_file(path)
             if room_id in rooms:
                 raise CheckError(f"duplicate room export for {room_id}")
             rooms[room_id] = counts
+            export_rejected |= rejected
+            export_soft_failed |= soft_failed
         unknown_skips = skip - rooms.keys()
         if unknown_skips:
             raise CheckError(
@@ -475,6 +515,30 @@ def main() -> int:
             f"room files: {len(rooms)}; imported rooms expected: {len(imported)}; "
             f"skipped: {len(skip)}; expected events: {expected_total}"
         )
+        if source_version != "19":
+            failures.append(
+                f"source version is {source_version}, not 19; this checker only "
+                "validates the v19 layout. A v20 database can still contain v19 "
+                "rows, in which case the version-based exporters and decoder drop "
+                "or misread verdicts. Fix the layout detection before using this "
+                "export."
+            )
+        else:
+            for flag, exported in (
+                ("rejected", export_rejected),
+                ("soft_failed", export_soft_failed),
+            ):
+                source = metadata_verdicts[flag]
+                missing = source - exported
+                extra = exported - source
+                if missing or extra:
+                    sample = sorted(missing)[:3] + sorted(extra)[:3]
+                    reviews.append(
+                        f"{flag}: {len(missing)} source flag(s) missing from the "
+                        f"export, {len(extra)} export flag(s) absent from source "
+                        "metadata"
+                        + (f" (e.g. {', '.join(sample)})" if sample else "")
+                    )
         inspect_server_keys(room_dir / "server-keys.jsonl", reviews)
         if args.log is None:
             if not args.export_only:

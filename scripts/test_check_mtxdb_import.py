@@ -96,6 +96,24 @@ room !room:example.org: 3 tracked gap(s)
         )
 
 
+class MetadataVerdictTests(unittest.TestCase):
+    def test_legacy_flag_bytes_are_collected(self) -> None:
+        verdicts = {"soft_failed": set(), "rejected": set()}
+        row = bytearray(37)
+        row[25] = 1
+        CHECK.metadata_verdict_ids(bytes(row), "$soft", verdicts)
+        row[25] = 0
+        row[26] = 1
+        CHECK.metadata_verdict_ids(bytes(row), "$rejected", verdicts)
+        self.assertEqual(verdicts["soft_failed"], {"$soft"})
+        self.assertEqual(verdicts["rejected"], {"$rejected"})
+
+    def test_short_rows_are_ignored(self) -> None:
+        verdicts = {"soft_failed": set(), "rejected": set()}
+        CHECK.metadata_verdict_ids(b"short", "$event", verdicts)
+        self.assertEqual(verdicts, {"soft_failed": set(), "rejected": set()})
+
+
 class ParsingTests(unittest.TestCase):
     def test_read_count_ignores_the_elapsed_time(self) -> None:
         result = subprocess.CompletedProcess(
