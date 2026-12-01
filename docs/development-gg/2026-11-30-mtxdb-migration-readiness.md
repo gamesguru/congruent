@@ -117,10 +117,11 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
    config, and the signing key. The runbook below only covers the database.
 7. **Validation tooling.** `scripts/check-mtxdb-import.py` checks export
    completeness, the metadata version and migration markers, per-room
-   event/verdict counts, signing-key rows, and `mtxdb room check` findings
-   offline. It does not compare event identity or order, room state,
-   extremities, `/messages`, or sync; the open test must. `mtxdb room check`
-   prints findings and can still exit 0, so read the parsed report.
+   event/verdict counts, signing-key rows, import-log completion, and
+   `mtxdb room check` findings offline. It does not compare event identity or
+   order, room state, extremities, `/messages`, or sync; the open test must.
+   `mtxdb room check` prints findings and can still exit 0, so read the parsed
+   report.
 8. **Key history.** A raw SST strings scan for `servernamekeyid_response` has
    not been done. No such column family exists in any snapshot; this is optional
    recovery for events whose keys cannot be corroborated.
@@ -195,8 +196,9 @@ test ! -e "$OUT" && echo "ok: $OUT does not exist"
     must finish with `import complete` and no failed input files. A failed room
     means no completion marker; do not start the server.
 
-6. Run the offline checks. Exit 0 is clean, 1 is a broken export or failed
-   command, and 2 lists differences that need review:
+6. Run the offline checks. Exit 0 is clean, 1 is a broken export, a failed
+   import (including any `failed input file` or missing completion line), or a
+   failed command, and 2 lists count or graph differences that need review:
 
     ```sh
     python3 -I scripts/check-mtxdb-import.py \
@@ -206,10 +208,11 @@ test ! -e "$OUT" && echo "ok: $OUT does not exist"
       --skip-room "$SKIP"
     ```
 
-    Expect review items for timeline, rejected, or soft-failed counts and for
-    `mtxdb room check` findings; explain each against the source. The script
-    never prints metadata row contents. It does not check event identity or
-    order, room state, extremities, `/messages`, or sync.
+    `--log` is required for a full check. Expect review items for timeline,
+    rejected, or soft-failed counts, import warnings, and `mtxdb room check`
+    findings; explain each against the source. The script never prints metadata
+    row contents. It does not check event identity or order, room state,
+    extremities, `/messages`, or sync.
 
 7. Copy `media/`, `archive/`, the config, and the signing key into the new
    deployment. Do not copy the stale `metadata.redb`/`mtxdb/` from the source
@@ -237,8 +240,8 @@ test ! -e "$OUT" && echo "ok: $OUT does not exist"
 
 ## Acceptance checks
 
-- `scripts/check-mtxdb-import.py` exits 0, or every review item is explained.
-  A pass covers only offline files, markers, counts, and graph findings.
+- `scripts/check-mtxdb-import.py` exits 0, or every review item is explained. A
+  pass covers only offline files, markers, counts, and graph findings.
 - `mtxdb meta` opens the imported database without fatal format errors.
 - The import marker is present and the room count matches the export minus the
   three skipped rooms.

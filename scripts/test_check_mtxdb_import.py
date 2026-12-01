@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# pylint: disable=missing-function-docstring,missing-class-docstring
+"""Tests for scripts/check-mtxdb-import.py.
+
+Run with: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import unittest
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "check_mtxdb_import", Path(__file__).with_name("check-mtxdb-import.py")
+)
+assert SPEC and SPEC.loader
+CHECK = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CHECK)
+
+SUCCESS = """\
+imported 2 events, 2 auth closures
+import: wall time 1.2s
+import complete: 2 events, 2 auth closures
+signature checks: 0 invalid signatures
+"""
+
+FAILED_INPUT = """\
+imported 64700 events, 64700 auth closures
+import: wall time 33.298279497s
+Error: import completed with 1 failed input file(s)
+"""
+
+
+class InspectLogTests(unittest.TestCase):
+    def test_successful_log_is_clean(self) -> None:
+        failures, reviews = CHECK.inspect_log(SUCCESS, 2)
+        self.assertEqual(failures, [])
+        self.assertEqual(reviews, [])
+
+    def test_failed_input_is_not_completion(self) -> None:
+        failures, _ = CHECK.inspect_log(FAILED_INPUT, 64700)
+        self.assertTrue(any("failed input" in line for line in failures), failures)
+        self.assertTrue(any("import complete" in line for line in failures), failures)
+
+    def test_missing_completion_line_fails(self) -> None:
+        failures, _ = CHECK.inspect_log("imported 2 events\n", 2)
+        self.assertTrue(any("import complete" in line for line in failures), failures)
+
+    def test_event_count_must_match_the_export(self) -> None:
+        failures, _ = CHECK.inspect_log(SUCCESS, 3)
+        self.assertTrue(any("2 events" in line for line in failures), failures)
+
+    def test_warnings_need_review(self) -> None:
+        text = (
+            SUCCESS
+            + "  warning: 5 events have a prev event that is not in the export\n"
+        )
+        failures, reviews = CHECK.inspect_log(text, 2)
+        self.assertEqual(failures, [])
+        self.assertTrue(any("warning" in line for line in reviews), reviews)
+
+    def test_error_lines_need_review(self) -> None:
+        text = SUCCESS + "Error: signature sidecar unreadable\n"
+        _, reviews = CHECK.inspect_log(text, 2)
+        self.assertTrue(any("error" in line for line in reviews), reviews)
+
+
+class GraphTests(unittest.TestCase):
+    def test_clean_report_has_no_findings(self) -> None:
+        report = """\
+room:                !room:example.org
+dangling targets:    0
+edge mismatches:     0
+room !room:example.org: 0 tracked gap(s)
+"""
+        self.assertEqual(CHECK.graph_findings(report), [])
+
+    def test_non_zero_counts_are_findings(self) -> None:
+        report = """\
+dangling targets:    2
+edge mismatches:     1
+room !room:example.org: 3 tracked gap(s)
+"""
+        findings = CHECK.graph_findings(report)
+        self.assertIn("dangling targets 2", findings)
+        self.assertIn("edge mismatches 1", findings)
+        self.assertIn("tracked gaps 3", findings)
+
+    def test_missing_auth_graph_needs_review(self) -> None:
+        report = "no auth-chain short ids recorded for this room\n"
+        findings = CHECK.graph_findings(report)
+        self.assertTrue(
+            any("auth graph not recorded" in line for line in findings), findings
+        )
+
+
+class ParsingTests(unittest.TestCase):
+    def test_read_count_ignores_the_elapsed_time(self) -> None:
+        result = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="!room:example.org [present]: 1234 events (2.5ms)\n",
+            stderr="",
+        )
+        self.assertEqual(CHECK.read_count(result, "present"), 1234)
+
+    def test_eight_byte_version_is_big_endian(self) -> None:
+        self.assertEqual(CHECK.decode_version((19).to_bytes(8, "big")), "19")
+
+    def test_single_byte_version(self) -> None:
+        self.assertEqual(CHECK.decode_version(bytes([19])), "19")
+
+
+if __name__ == "__main__":
+    unittest.main()
