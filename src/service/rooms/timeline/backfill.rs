@@ -2078,7 +2078,7 @@ pub async fn force_insert_pdu(
 	}
 
 	let (pdu_count, pdu_id, value) =
-		self.prepare_pdu_insert(shortroomid, event_id, value, backfill)?;
+		self.prepare_pdu_insert(shortroomid, value, backfill)?;
 
 	self.db.append_pdu(&pdu_id, pdu, &value, pdu_count).await?;
 
@@ -2105,7 +2105,7 @@ pub async fn force_insert_pdu_batch<'a>(
 	let shortroomid = self.services.short.get_or_create_shortroomid(room_id).await;
 
 	let (pdu_count, pdu_id, value) =
-		self.prepare_pdu_insert(shortroomid, event_id, value, backfill)?;
+		self.prepare_pdu_insert(shortroomid, value, backfill)?;
 
 	self.db
 		.append_pdu_batch(batch, &pdu_id, pdu, &value, pdu_count)
@@ -2183,7 +2183,6 @@ pub async fn get_backfill_servers<'a, I: Iterator<Item = &'a ServerName> + Send 
 pub fn prepare_pdu_insert(
 	&self,
 	shortroomid: u64,
-	event_id: &EventId,
 	value: &CanonicalJsonObject,
 	backfill: bool,
 ) -> Result<(PduCount, RawPduId, CanonicalJsonObject)> {
@@ -2198,8 +2197,10 @@ pub fn prepare_pdu_insert(
 		(pcount, RawPduId::from(PduId { shortroomid, shorteventid: pcount }))
 	};
 
-	let mut value = value.clone();
-	value.insert("event_id".into(), CanonicalJsonValue::String(event_id.as_str().to_owned()));
-
-	Ok((pdu_count, pdu_id, value))
+	// Keep the caller's body exactly as given. The force-insert path is used for
+	// imports, whose bodies are in the event-exchange format and omit `event_id`
+	// from room version 3 onwards. Read paths restore it from the lookup key
+	// (`rooms::stored_event::with_event_id`), so injecting it here would both
+	// rewrite the imported body and defeat the read-path handling.
+	Ok((pdu_count, pdu_id, value.clone()))
 }
