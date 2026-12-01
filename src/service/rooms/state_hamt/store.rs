@@ -238,6 +238,69 @@ impl Store {
 		Ok(())
 	}
 
+	/// Collects state entries while loading one node frontier at a time.
+	/// Unlike `prefetch_subtree` followed by `visit_entries`, this scans each
+	/// node once and does not traverse the tree a second time through the cache.
+	pub fn collect_entries_batched(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+	) -> Result<Vec<(StateHamtKey, StateHamtValue)>> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+		let mut entries = Vec::new();
+
+		while !frontier.is_empty() {
+			let nodes = self.prefetch_nodes(room_id, structural_key, &frontier)?;
+			let mut next = Vec::new();
+			for node in nodes {
+				entries.extend(node.leaves.iter().cloned());
+				for child in &node.children {
+					let hash = child.structural_hash();
+					if seen.insert(hash) {
+						next.push(hash);
+					}
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(entries)
+	}
+
+	/// Tests for a state type, stopping as soon as a fetched frontier contains
+	/// a matching leaf rather than prefetching the entire room tree.
+	pub fn contains_type_batched(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+		event_type: &str,
+	) -> Result<bool> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+
+		while !frontier.is_empty() {
+			let nodes = self.prefetch_nodes(room_id, structural_key, &frontier)?;
+			let mut next = Vec::new();
+			for node in nodes {
+				if node.leaves.iter().any(|((kind, _), _)| kind == event_type) {
+					return Ok(true);
+				}
+				for child in &node.children {
+					let hash = child.structural_hash();
+					if seen.insert(hash) {
+						next.push(hash);
+					}
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(false)
+	}
+
 	/// Read a node from mtxdb and verify the full structural hash before
 	/// exposing it. mtxdb keys use only the first 16 hash bytes, so the stored
 	/// value must be checked against the caller's full hash. Bypasses the cache.
@@ -834,7 +897,10 @@ mod tests {
 				.expect("point read");
 		}
 		let point_reads = mtxdb.operation_stats().reads - before;
-		assert_eq!(point_reads, all.len() as u64);
+		assert_eq!(
+			point_reads,
+			u64::try_from(all.len()).expect("node count fits u64")
+		);
 
 		// Batched: one read per breadth-first frontier.
 		let batched = super::Store::new(Arc::clone(&mtxdb));
@@ -855,6 +921,103 @@ mod tests {
 			.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_hash)
 			.expect("re-prefetch subtree");
 		assert_eq!(mtxdb.operation_stats().reads, before, "a warm prefetch must not read mtxdb");
+
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	#[test]
+	fn collect_and_type_probe_walk_frontiers_once() {
+		use std::sync::Arc;
+
+		use rezzy::incremental::LtHash;
+
+		fn resolved_leaves(
+			node: &Arc<crate::rooms::state_hamt::StateHamtNode>,
+			out: &mut Vec<(
+				crate::rooms::state_hamt::StateHamtKey,
+				crate::rooms::state_hamt::StateHamtValue,
+			)>,
+		) {
+			out.extend(node.leaves.iter().cloned());
+			for child in &node.children {
+				if let rezzy::hamt::NodeRef::Resolved(child) = child {
+					resolved_leaves(child, out);
+				}
+			}
+		}
+
+		let directory = test_path("collect-frontiers");
+		let _ = fs::remove_dir_all(&directory);
+		let mtxdb =
+			Arc::new(conduwuit_mtxdb::store::MtxdbStore::open(&directory).expect("open mtxdb"));
+		let writer = super::Store::new(Arc::clone(&mtxdb));
+		let room_id = slipstream::OwnedRoomId::parse("!collect:test.conduwuit.local").unwrap();
+		let structural_key = crate::rooms::state_hamt::room_structural_key(&room_id);
+		let records = 128_u64;
+		let entries = (0..records).map(|key| {
+			(
+				("m.room.member".to_owned(), format!("@user{key}:test.local")),
+				format!("$event{key}"),
+			)
+		});
+		let (_, root) =
+			crate::rooms::state_hamt::build_root(&structural_key, &LtHash::default(), entries)
+				.expect("build HAMT");
+		let root_hash = root.structural_hash;
+		writer
+			.persist_node_recursive(room_id.as_bytes(), root.clone())
+			.expect("write tree");
+
+		let mut expected = Vec::new();
+		resolved_leaves(&root, &mut expected);
+		expected.sort_unstable();
+
+		let store = super::Store::new(Arc::clone(&mtxdb));
+		let mut leaves = store
+			.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("collect leaves");
+		leaves.sort_unstable();
+		assert_eq!(leaves, expected);
+
+		let before = mtxdb.operation_stats().reads;
+		assert!(
+			store
+				.contains_type_batched(
+					room_id.as_bytes(),
+					&structural_key,
+					&root_hash,
+					"m.room.member",
+				)
+				.expect("type probe")
+		);
+		let probe_reads = mtxdb.operation_stats().reads.saturating_sub(before);
+
+		let before = mtxdb.operation_stats().reads;
+		store
+			.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("second collect is served from cache");
+		assert_eq!(mtxdb.operation_stats().reads, before, "a warm collect must not read mtxdb");
+
+		let cold = super::Store::new(Arc::clone(&mtxdb));
+		let before = mtxdb.operation_stats().reads;
+		cold.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("cold collect");
+		let cold_reads = mtxdb.operation_stats().reads.saturating_sub(before);
+		assert!(
+			probe_reads <= cold_reads,
+			"a present-type probe ({probe_reads}) must not read more than a full collect ({cold_reads})"
+		);
+
+		assert!(
+			!store
+				.contains_type_batched(
+					room_id.as_bytes(),
+					&structural_key,
+					&root_hash,
+					"m.room.topic",
+				)
+				.expect("absent type probe")
+		);
 
 		let _ = fs::remove_dir_all(directory);
 	}

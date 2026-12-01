@@ -121,28 +121,16 @@ pub async fn state_contains_type_hamt(
 	let event_type = event_type.to_string();
 	let structural_key = room_structural_key(room_id);
 	let store = &self.services.state_hamt.store;
-	let Ok(root_node) =
-		store.get_node(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)
-	else {
-		return false;
-	};
-	// The visit below walks every reachable node, so prefetch it front-to-back
-	// rather than resolving one node per mtxdb read.
-	if store
-		.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)
-		.is_err()
-	{
-		return false;
-	}
-	let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
-	let mut found = false;
-	root_node
-		.visit_entries(&mut resolver, &mut |(ty, _), _| {
-			found |= ty == &event_type;
-			Ok::<(), std::convert::Infallible>(())
-		})
-		.is_ok()
-		&& found
+	// Check each frontier as it is decoded, so a type present near the root
+	// does not force a whole-room fetch.
+	store
+		.contains_type_batched(
+			room_id.as_bytes(),
+			&structural_key,
+			&root_handle.structural_hash,
+			&event_type,
+		)
+		.unwrap_or(false)
 }
 
 #[implement(super::Service)]
@@ -395,20 +383,13 @@ pub fn load_state_hamt_leaves(
 ) -> Result<Vec<(StateHamtKey, StateHamtValue)>> {
 	let structural_key = room_structural_key(room_id);
 	let store = &self.services.state_hamt.store;
-	let root_node =
-		store.get_node(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)?;
-	// Resolve the whole tree a frontier at a time before the lazy walk, so the
-	// traversal below hits the node cache instead of one mtxdb read per node.
-	store.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)?;
-	let mut leaves = Vec::new();
-	let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
-	root_node
-		.visit_entries(&mut resolver, &mut |key, value| {
-			leaves.push((key.clone(), value.clone()));
-			Ok::<(), std::convert::Infallible>(())
-		})
-		.map_err(|e| err!(error!("HAMT visit failed: {e:?}")))?;
-	Ok(leaves)
+	// One frontier walk collects leaves as it decodes, instead of prefetching
+	// the tree and then re-walking it through the resolver.
+	store.collect_entries_batched(
+		room_id.as_bytes(),
+		&structural_key,
+		&root_handle.structural_hash,
+	)
 }
 
 #[implement(super::Service)]

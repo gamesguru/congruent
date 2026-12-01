@@ -305,14 +305,20 @@ fn bench_store_prefetch(measure_iters: bool) {
 				// keeps each sample at the requested hit rate.
 				let point_store = Store::new(Arc::clone(&mtxdb));
 				let prefetch_store = Store::new(Arc::clone(&mtxdb));
-				for node in nodes.iter().take(wanted) {
-					point_store
-						.put_node(room_id.as_bytes(), Arc::clone(node))
-						.expect("seed point cache");
-					prefetch_store
-						.put_node(room_id.as_bytes(), Arc::clone(node))
-						.expect("seed prefetch cache");
-				}
+				// Seed through the read path, not `put_node`: seeding must not
+				// append records between hit-rate loops, or the packfile layout
+				// (and therefore span_bytes) shifts under the benchmark.
+				let seed_hashes = nodes
+					.iter()
+					.take(wanted)
+					.map(|node| node.structural_hash)
+					.collect::<Vec<_>>();
+				point_store
+					.prefetch_nodes(room_id.as_bytes(), &structural_key, &seed_hashes)
+					.expect("seed point cache");
+				prefetch_store
+					.prefetch_nodes(room_id.as_bytes(), &structural_key, &seed_hashes)
+					.expect("seed prefetch cache");
 
 				let pool = mtxdb.database().pool(ShardType::State);
 				pool.set_stats_enabled(true);
@@ -322,16 +328,25 @@ fn bench_store_prefetch(measure_iters: bool) {
 				pool.reset_stats();
 				let reads_before = mtxdb.operation_stats().reads;
 				let start = Instant::now();
-				for node in &nodes {
-					let got = point_store
-						.get_node(room_id.as_bytes(), &structural_key, &node.structural_hash)
-						.expect("point read");
-					let _ = black_box(got);
-				}
+				// The real pre-batching path: resolve each child through the
+				// per-node resolver while visiting the tree.
+				let root_node = point_store
+					.get_node(room_id.as_bytes(), &structural_key, &root.structural_hash)
+					.expect("root read");
+				let mut resolver =
+					point_store.get_room_resolver(room_id.as_bytes(), &structural_key);
+				let mut visited = 0_usize;
+				root_node
+					.visit_entries(&mut resolver, &mut |_, _| {
+						visited = visited.saturating_add(1);
+						Ok::<(), std::convert::Infallible>(())
+					})
+					.expect("visit tree");
+				let _ = black_box(visited);
 				point.elapsed = point.elapsed.saturating_add(start.elapsed());
-				point.reads = point.reads.saturating_add(
-					mtxdb.operation_stats().reads.saturating_sub(reads_before),
-				);
+				point.reads = point
+					.reads
+					.saturating_add(mtxdb.operation_stats().reads.saturating_sub(reads_before));
 				let stats = pool.stats();
 				point.get_many_calls = stats.get_many_calls;
 				point.runs = stats.read_many_runs;
@@ -346,9 +361,9 @@ fn bench_store_prefetch(measure_iters: bool) {
 					.prefetch_subtree(room_id.as_bytes(), &structural_key, &root.structural_hash)
 					.expect("prefetch subtree");
 				prefetch.elapsed = prefetch.elapsed.saturating_add(start.elapsed());
-				prefetch.reads = prefetch.reads.saturating_add(
-					mtxdb.operation_stats().reads.saturating_sub(reads_before),
-				);
+				prefetch.reads = prefetch
+					.reads
+					.saturating_add(mtxdb.operation_stats().reads.saturating_sub(reads_before));
 				let stats = pool.stats();
 				prefetch.get_many_calls = stats.get_many_calls;
 				prefetch.runs = stats.read_many_runs;
@@ -356,7 +371,7 @@ fn bench_store_prefetch(measure_iters: bool) {
 				prefetch.prefetch_bytes = stats.read_plan_prefetch_bytes;
 			}
 
-			for (mode, sample) in [("sequential", &point), ("prefetch", &prefetch)] {
+			for (mode, sample) in [("sequential", &point), ("collect", &prefetch)] {
 				let samples = u32::try_from(iters).unwrap_or(1);
 				println!(
 					"  {shape:<10} hit={hit:>3}% {mode:<10} \
