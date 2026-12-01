@@ -72,6 +72,7 @@ pub fn get_outlier_pdu_json(&self, event_id: &EventId) -> Result<CanonicalJsonOb
 		.get_event(&room_id, event_id.as_bytes())
 		.map_err(|error| conduwuit::err!(Database("mtxdb event lookup failed: {error}")))?
 		.ok_or_else(|| conduwuit::err!(Request(NotFound("event body not found in mtxdb"))))?;
+	let bytes = rooms::stored_event::with_event_id(event_id.as_bytes(), bytes)?;
 	database::from_json_slice(&bytes)
 }
 

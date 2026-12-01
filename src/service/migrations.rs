@@ -414,7 +414,7 @@ async fn migrate(services: &Services) -> Result<()> {
 	// field into those stores and rewrites `eventid_metadata` rows status-less.
 	// (`eventid_status` remains in the deprecated registry for older upgrades.)
 	if services.globals.db.database_version().await < 21 {
-		db_lt_21(services, ssot_needs_run)
+		db_lt_21(services)
 			.await
 			.map_err(|e| err!("Failed to run v21 migrations: {e}"))?;
 	}
@@ -2093,43 +2093,68 @@ struct EventMetadataV18 {
 	short_state_hash: Option<u64>,
 }
 
+/// v19-era row without the PDU count and reason strings: the v18 fields followed
+/// by the topological depth.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct EventMetadataV19Short {
+	short_room_id: u64,
+	is_outlier: bool,
+	origin_server_ts: slipstream::UInt,
+	depth: slipstream::UInt,
+	soft_failed: bool,
+	rejected: bool,
+	#[serde(with = "owned_event_id_option")]
+	redacted_by: Option<OwnedEventId>,
+	short_state_hash: Option<u64>,
+	deprecated_local_topo_depth: u64,
+}
+
 enum LegacyEventMetadata {
 	V18(EventMetadataV18),
+	V19Short(EventMetadataV19Short),
 	V19(EventMetadataV19),
 	V20(EventMetadataV20),
 	Current,
 }
 
+/// Decode `value` as `T` only if `T` consumes every byte. `bincode::deserialize`
+/// ignores trailing bytes, which lets a row of one layout pass as another.
+fn decode_exact<'a, T: serde::Deserialize<'a>>(value: &'a [u8]) -> Option<T> {
+	use bincode::Options as _;
+
+	bincode::DefaultOptions::new()
+		.with_fixint_encoding()
+		.reject_trailing_bytes()
+		.deserialize(value)
+		.ok()
+}
+
+/// Identify an `eventid_metadata` row from its bytes alone. The database version
+/// does not determine the layout: version 20 databases hold v19 rows, and an
+/// interrupted upgrade can leave current rows under an old version. A row that
+/// fits no layout, or more than one, is an error.
+///
+/// `tools/conduwuit-db-migrate` applies the same rules when it exports verdicts.
 fn decode_event_metadata_for_v21(
 	value: &[u8],
-	source_version: u64,
-	metadata_is_current: bool,
 ) -> std::result::Result<LegacyEventMetadata, String> {
-	if metadata_is_current {
-		return bincode::deserialize::<crate::rooms::timeline::EventMetadata>(value)
-			.map(|_| LegacyEventMetadata::Current)
-			.map_err(|error| error.to_string());
-	}
+	let mut matches: Vec<LegacyEventMetadata> = [
+		decode_exact::<crate::rooms::timeline::EventMetadata>(value)
+			.map(|_| LegacyEventMetadata::Current),
+		decode_exact(value).map(LegacyEventMetadata::V20),
+		decode_exact(value).map(LegacyEventMetadata::V19),
+		decode_exact(value).map(LegacyEventMetadata::V19Short),
+		decode_exact(value).map(LegacyEventMetadata::V18),
+	]
+	.into_iter()
+	.flatten()
+	.collect();
 
-	if source_version >= 20 {
-		return match bincode::deserialize::<EventMetadataV20>(value) {
-			| Ok(metadata) => Ok(LegacyEventMetadata::V20(metadata)),
-			| Err(_) => bincode::deserialize::<crate::rooms::timeline::EventMetadata>(value)
-				.map(|_| LegacyEventMetadata::Current)
-				.map_err(|error| error.to_string()),
-		};
+	match (matches.pop(), matches.is_empty()) {
+		| (Some(metadata), true) => Ok(metadata),
+		| (Some(_), false) => Err("the row fits more than one metadata layout".to_owned()),
+		| (None, _) => Err("the row fits no supported metadata layout".to_owned()),
 	}
-
-	if let Ok(metadata) = bincode::deserialize::<EventMetadataV19>(value) {
-		return Ok(LegacyEventMetadata::V19(metadata));
-	}
-	if let Ok(metadata) = bincode::deserialize::<EventMetadataV18>(value) {
-		return Ok(LegacyEventMetadata::V18(metadata));
-	}
-
-	bincode::deserialize::<crate::rooms::timeline::EventMetadata>(value)
-		.map(|_| LegacyEventMetadata::Current)
-		.map_err(|error| error.to_string())
 }
 
 /// Legacy single-slot event verdict (v20), mirroring the deleted `EventStatus`
@@ -2156,10 +2181,9 @@ const DB_LT_21_METADATA_MARKER: &[u8] = b"db_lt_21_metadata_layout";
 /// `eventid_metadata.status` field into those stores, and rewrites every
 /// `eventid_metadata` row into the status-less layout. The `eventid_status` CF
 /// stays as a live-but-unused map to keep upgrade paths and restarts safe.
-async fn db_lt_21(services: &Services, metadata_is_current: bool) -> Result<()> {
+async fn db_lt_21(services: &Services) -> Result<()> {
 	info!("Starting v21 migration (fold event status into independent stores)...");
 	let db = &services.db;
-	let source_version = services.globals.db.database_version().await;
 	let eventid_status = db.deprecated("eventid_status")?.clone();
 	// Hold the cork for the whole migration so the per-record inserts and
 	// batched flushes below land in a single WAL flush instead of one per
@@ -2203,9 +2227,8 @@ async fn db_lt_21(services: &Services, metadata_is_current: bool) -> Result<()> 
 	}
 
 	// Rewrite every `eventid_metadata` row into the status-less layout, folding
-	// legacy verdicts into the independent stores as we go. The database
-	// version selects the expected legacy row layout so a v19 row cannot be
-	// misread as v20 merely because bincode accepts the byte sequence.
+	// legacy verdicts into the independent stores as we go. Each row's layout is
+	// read from its bytes; see `decode_event_metadata_for_v21`.
 	//
 	// The rewrite and its marker are one transaction. The batches below used to
 	// commit every 1000 rows; after a crash the next start would decode the
@@ -2219,19 +2242,17 @@ async fn db_lt_21(services: &Services, metadata_is_current: bool) -> Result<()> 
 			let (event_id_bytes, value) = item.map_err(|e| {
 				err!("Failed while scanning eventid_metadata during v21 migration: {e}")
 			})?;
-			let legacy =
-				match decode_event_metadata_for_v21(value, source_version, metadata_is_current) {
-					| Ok(LegacyEventMetadata::Current) => continue,
-					| Ok(legacy) => legacy,
-					| Err(error) => {
-						return Err(err!(
-							"eventid_metadata row ({} bytes) does not match the expected legacy \
-							 or current layout during v21 migration (source version \
-							 {source_version}): {error}",
-							value.len(),
-						));
-					},
-				};
+			let legacy = match decode_event_metadata_for_v21(value) {
+				| Ok(LegacyEventMetadata::Current) => continue,
+				| Ok(legacy) => legacy,
+				| Err(error) => {
+					return Err(err!(
+						"Cannot convert an eventid_metadata row ({} bytes) during v21 \
+						 migration: {error}",
+						value.len(),
+					));
+				},
+			};
 
 			let (metadata, rejection, soft_failed) = match legacy {
 				| LegacyEventMetadata::V18(legacy) => (
@@ -2243,6 +2264,24 @@ async fn db_lt_21(services: &Services, metadata_is_current: bool) -> Result<()> 
 						redacted_by: legacy.redacted_by,
 						short_state_hash: legacy.short_state_hash,
 						deprecated_local_topo_depth: 0,
+						pdu_count: None,
+					},
+					legacy
+						.rejected
+						.then_some(crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8()),
+					legacy
+						.soft_failed
+						.then_some(crate::rooms::pdu_metadata::SoftFailCode::Unknown.to_u8()),
+				),
+				| LegacyEventMetadata::V19Short(legacy) => (
+					crate::rooms::timeline::EventMetadata {
+						short_room_id: legacy.short_room_id,
+						is_outlier: legacy.is_outlier,
+						origin_server_ts: legacy.origin_server_ts,
+						depth: legacy.depth,
+						redacted_by: legacy.redacted_by,
+						short_state_hash: legacy.short_state_hash,
+						deprecated_local_topo_depth: legacy.deprecated_local_topo_depth,
 						pdu_count: None,
 					},
 					legacy
@@ -2453,9 +2492,9 @@ async fn db_lt_22(services: &Services) -> Result<()> {
 /// `shortstatehash_statediff` history is therefore not needed to seed the HAMT
 /// cutover, which lets the export omit it and keeps the migrated redb small.
 ///
-/// A room that fails to rebuild is recorded and remains blocked from timeline
-/// writes until `yolo rebuild-state <room>` successfully restores its state.
-async fn db_lt_23(services: &Services) -> Result<()> {
+/// A room that fails to rebuild fails the migration: the database version is not
+/// advanced, so the next start retries it.
+pub(crate) async fn db_lt_23(services: &Services) -> Result<()> {
 	rebuild_all_room_states(services, 23).await?;
 	services.globals.db.bump_database_version(23);
 	Ok(())
@@ -2471,28 +2510,27 @@ async fn db_lt_29(services: &Services) -> Result<()> {
 async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()> {
 	info!("Running v{version} migration (rebuilding room state HAMTs from the timeline)...");
 
+	let mut failed = Vec::new();
 	let mut room_stream = services.rooms.metadata.iter_ids();
 	while let Some(room_id) = room_stream.next().await {
 		let mut rebuilt = false;
-		if let Err(e) = services.rooms.timeline.latest_pdu_in_room(&room_id).await {
-			if e.is_not_found() {
-				debug_warn!(
-					"Skipping room {room_id} in v{version} migration: no timeline events (room \
-					 may be incomplete)"
-				);
-			} else {
-				error!(
-					"Failed to read the timeline for room {room_id} in v{version} migration: \
-					 {e}; run `yolo rebuild-state {room_id}` to retry"
-				);
-				services.rooms.state.mark_state_rebuild_pending(&room_id);
-			}
+		// Only a room with no timeline rows is skipped. A `NotFound` from reading
+		// one that has rows means an event body is missing, which is a failure.
+		if !services.rooms.metadata.exists(&room_id).await {
+			debug_warn!(
+				"Skipping room {room_id} in v{version} migration: no timeline events (room may \
+				 be incomplete)"
+			);
+		} else if let Err(e) = services.rooms.timeline.latest_pdu_in_room(&room_id).await {
+			error!("Failed to read the timeline for room {room_id} in v{version} migration: {e}");
+			services.rooms.state.mark_state_rebuild_pending(&room_id);
+			failed.push(room_id.clone());
 		} else if let Err(e) = services.rooms.timeline.rebuild_state(&room_id).await {
 			error!(
-				"Failed to rebuild state HAMTs for room {room_id} in v{version} migration: {e}; \
-				 run `yolo rebuild-state {room_id}` to retry"
+				"Failed to rebuild state HAMTs for room {room_id} in v{version} migration: {e}"
 			);
 			services.rooms.state.mark_state_rebuild_pending(&room_id);
+			failed.push(room_id.clone());
 		} else {
 			rebuilt = true;
 		}
@@ -2523,10 +2561,17 @@ async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()
 		if !rebuilt {
 			debug_warn!(
 				"Room {room_id} was not rebuilt in v{version}; membership was reconciled only \
-				 if a state root was available and must be rebuilt after `yolo rebuild-state \
-				 {room_id}`"
+				 if a state root was available"
 			);
 		}
+	}
+
+	if !failed.is_empty() {
+		return Err!(Database(
+			"The v{version} migration could not rebuild {} room(s), listed in the errors above. \
+			 The database version was not advanced; fix the cause and start again.",
+			failed.len(),
+		));
 	}
 
 	Ok(())
@@ -2823,27 +2868,26 @@ mod tests {
 				.as_str(),
 			"$legacy:event"
 		);
-		match decode_event_metadata_for_v21(&v19, 19, false).unwrap() {
+		match decode_event_metadata_for_v21(&v19).unwrap() {
 			| LegacyEventMetadata::V19(metadata) => {
 				assert_eq!(metadata.redacted_by.unwrap().as_str(), "$legacy:event");
 				assert_eq!(metadata.pdu_count, None);
 			},
-			| _ => panic!("v19 database rows must use the v19 decoder"),
+			| _ => panic!("full v19 rows must use the v19 decoder"),
 		}
-		match decode_event_metadata_for_v21(&v18, 19, false).unwrap() {
+		match decode_event_metadata_for_v21(&v18).unwrap() {
 			| LegacyEventMetadata::V18(metadata) => {
 				assert_eq!(metadata.redacted_by.unwrap().as_str(), "$legacy:event");
 			},
-			| _ => panic!("v18 rows must fall through to the v18 decoder"),
+			| _ => panic!("v18 rows must use the v18 decoder"),
 		}
 	}
 
 	#[test]
 	fn real_37_byte_v18_metadata_row_decodes_with_verdict_flags() {
-		// Exact 10-14 `eventid_metadata` row (37 bytes). It is the v18 shape
-		// with a trailing `deprecated_local_topo_depth` that bincode's v18
-		// decoder ignores. Most rows in that source have this shape, so it must
-		// not be forced through the v19 decoder.
+		// A 10-14 `eventid_metadata` row (37 bytes) with both flags set below:
+		// the v18 fields followed by the topological depth. Most rows in that
+		// source have this shape.
 		let mut row: [u8; 37] = [
 			0xF1, 0xCA, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // short_room_id
 			0x00, // is_outlier
@@ -2858,19 +2902,19 @@ mod tests {
 		row[25] = 1;
 		row[26] = 1;
 
-		match decode_event_metadata_for_v21(&row, 19, false).unwrap() {
-			| LegacyEventMetadata::V18(metadata) => {
+		match decode_event_metadata_for_v21(&row).unwrap() {
+			| LegacyEventMetadata::V19Short(metadata) => {
 				assert!(metadata.soft_failed);
 				assert!(metadata.rejected);
 				assert!(metadata.redacted_by.is_none());
 				assert!(metadata.short_state_hash.is_none());
 			},
-			| _ => panic!("37-byte v19-era rows must decode with the v18 decoder"),
+			| _ => panic!("37-byte rows must use the short v19 decoder"),
 		}
 	}
 
 	#[test]
-	fn v20_metadata_uses_the_status_decoder_for_a_v20_source() {
+	fn v20_rows_use_the_status_decoder() {
 		let original = EventMetadataV20 {
 			short_room_id: 7,
 			is_outlier: false,
@@ -2883,7 +2927,7 @@ mod tests {
 			pdu_count: Some(2),
 		};
 		let bytes = bincode::serialize(&original).unwrap();
-		match decode_event_metadata_for_v21(&bytes, 20, false).unwrap() {
+		match decode_event_metadata_for_v21(&bytes).unwrap() {
 			| LegacyEventMetadata::V20(metadata) => {
 				assert!(matches!(
 					metadata.status,
@@ -2892,12 +2936,12 @@ mod tests {
 				assert_eq!(metadata.deprecated_local_topo_depth, 3);
 				assert_eq!(metadata.pdu_count, Some(2));
 			},
-			| _ => panic!("a v20 database must use the v20 decoder"),
+			| _ => panic!("v20 rows must use the v20 decoder"),
 		}
 	}
 
 	#[test]
-	fn ssot_migration_metadata_uses_current_decoder_before_v21() {
+	fn current_rows_are_recognized_from_their_bytes() {
 		let metadata = crate::rooms::timeline::EventMetadata {
 			short_room_id: 7,
 			is_outlier: false,
@@ -2909,9 +2953,18 @@ mod tests {
 			pdu_count: Some(2),
 		};
 		let bytes = bincode::serialize(&metadata).unwrap();
-		match decode_event_metadata_for_v21(&bytes, 19, true).unwrap() {
-			| LegacyEventMetadata::Current => {},
-			| _ => panic!("SSOT-generated metadata must use the current decoder"),
-		}
+		assert!(matches!(
+			decode_event_metadata_for_v21(&bytes),
+			Ok(LegacyEventMetadata::Current)
+		));
+	}
+
+	#[test]
+	fn rows_with_unexplained_bytes_are_refused() {
+		let mut bytes =
+			bincode::serialize(&crate::rooms::timeline::EventMetadata::default()).unwrap();
+		bytes.extend_from_slice(&[0xAA; 3]);
+		assert!(decode_event_metadata_for_v21(&bytes).is_err());
+		assert!(decode_event_metadata_for_v21(&bytes[..20]).is_err());
 	}
 }

@@ -2690,3 +2690,100 @@ async fn create_event_rejects_missing_prev_event() {
 		.expect_err("missing prev_event must be rejected");
 	assert!(err.is_not_found(), "wrong rejection reason: {err}");
 }
+
+/// Store a room's create event the way an import does: without `event_id`.
+async fn persist_imported_create(services: &Services, room_id: &RoomId, event_id: &EventId) {
+	services
+		.rooms
+		.short
+		.set_room_version(room_id, &slipstream::RoomVersionId::V10)
+		.expect("room version");
+	// The create content must agree with the room version record.
+	let mut json = create_dummy_pdu(room_id, event_id, "m.room.create", "").to_canonical_object();
+	let mut content = CanonicalJsonObject::new();
+	content
+		.insert("room_version".into(), slipstream::CanonicalJsonValue::String("10".to_owned()));
+	content.insert(
+		"creator".into(),
+		slipstream::CanonicalJsonValue::String("@alice:test.conduwuit.local".to_owned()),
+	);
+	json.insert("content".into(), slipstream::CanonicalJsonValue::Object(content));
+	let pdu = PduEvent::from_id_val(event_id, json, Some(room_id)).expect("create pdu");
+	let mut value = pdu.to_canonical_object();
+	value.remove("event_id");
+	services
+		.rooms
+		.timeline
+		.force_insert_pdu(room_id, event_id, &pdu, &value, false)
+		.await
+		.expect("failed to persist imported pdu");
+
+	// Without this the tests would prove nothing about imported bodies.
+	let stored = conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone())
+		.get_event(room_id.as_bytes(), event_id.as_bytes())
+		.expect("raw body read")
+		.expect("raw body present");
+	assert!(
+		!String::from_utf8_lossy(&stored).contains(r#""event_id""#),
+		"the stored body must lack event_id"
+	);
+}
+
+#[conduwuit_macros::async_test]
+async fn imported_events_without_event_id_are_readable_and_rebuild() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let room_id = room_id!("!imported:test.conduwuit.local");
+	let event_id = event_id!("$imported-create");
+	persist_imported_create(&services, room_id, event_id).await;
+
+	let pdu = services
+		.rooms
+		.timeline
+		.get_pdu(event_id)
+		.expect("timeline read");
+	assert_eq!(pdu.event_id(), event_id);
+	let outlier = services
+		.rooms
+		.outlier
+		.get_pdu_outlier(event_id)
+		.expect("outlier read");
+	assert_eq!(outlier.event_id(), event_id);
+
+	services.globals.db.bump_database_version(22);
+	crate::migrations::db_lt_23(&services)
+		.await
+		.expect("rebuild over imported events");
+	assert_eq!(services.globals.db.database_version().await, 23);
+	services
+		.rooms
+		.state
+		.get_room_state_hamt(room_id)
+		.await
+		.expect("rebuilt room state");
+}
+
+#[conduwuit_macros::async_test]
+async fn a_failed_rebuild_does_not_advance_the_database_version() {
+	use conduwuit_core::matrix::pdu::{PduCount, PduId, RawPduId};
+
+	let (_guard, _server, services) = setup_test_services().await;
+	let room_id = room_id!("!broken:test.conduwuit.local");
+	persist_imported_create(&services, room_id, event_id!("$broken-create")).await;
+
+	// A newer timeline row whose event body does not exist.
+	let shortroomid = services
+		.rooms
+		.short
+		.get_or_create_shortroomid(room_id)
+		.await;
+	let pdu_id: RawPduId = PduId {
+		shortroomid,
+		shorteventid: PduCount::Normal(u64::from(u32::MAX)),
+	}
+	.into();
+	services.db["room_pducount_eventid"].insert(&pdu_id, b"$missing-body");
+
+	services.globals.db.bump_database_version(22);
+	assert!(crate::migrations::db_lt_23(&services).await.is_err());
+	assert_eq!(services.globals.db.database_version().await, 22);
+}

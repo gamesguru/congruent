@@ -105,10 +105,8 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
    accepted as report-only history. Because v23/v29 rebuild state from the
    timeline, this is a correctness decision, not bookkeeping.
 3. **State build cost.** The source starts at v19, so the server runs both v23
-   and v29 state rebuilds. Use `--no-state-hamts` / `MIGRATE_NO_STATE_HAMTS=1`
-   to avoid doing the same work once in the importer and twice in startup. Keep
-   the default only if import-time state materialization is wanted as a
-   cross-check.
+   and v29 state rebuilds. The importer also builds its state HAMTs; the
+   migration always keeps that default.
 4. **Export artifact.** Re-export. The existing `.wombatx-restore` export
    predates the 2026-11-15 exporter fixes and the timeline-mirror change.
 5. **Release binary.** `tools/conduwuit-db-migrate/target/release` is older than
@@ -125,11 +123,24 @@ not a clean rehearsal because of the failed room and stale mtxdb format.
 8. **Key history.** A raw SST strings scan for `servernamekeyid_response` has
    not been done. No such column family exists in any snapshot; this is optional
    recovery for events whose keys cannot be corroborated.
-9. **SSOT restart limitation.** If a source still needs the event-store SSOT
-   migration and startup stops after that migration but before v21, the next
-   start can decode its current-layout metadata rows as v19. The 10-14 source
-   has already completed SSOT, so it is unaffected. Add a durable row-format
-   marker, or exact-layout validation, before upgrading any other source.
+9. **Metadata row layouts.** The schema version does not determine the
+   `eventid_metadata` layout: the `minic10y` source is version 20 and all of its
+   rows are v19. The exporter and the v21 migration identify each row from its
+   bytes, require every byte to be consumed, and stop on a row that fits no
+   layout or more than one. This also covers a restart after the event-store
+   SSOT migration, whose current-layout rows are now recognized. Exports made
+   before this change from a version 20 source lack the old verdict flags and
+   must be redone. v21 folds verdicts into `eventid_rejections` and
+   `eventid_softfailed`, which v27 drops, so for an import the room export is
+   what carries these verdicts. The SSOT step's own `fold_legacy_status` still
+   reads only the v20 layout; its input maps are not exported, so this does not
+   affect an import.
+
+**Imported event bodies and failed rebuilds.** Exported bodies omit `event_id`
+from room version 3 onwards; the server adds it when reading. If the v23 or v29
+state rebuild fails for any room with timeline rows, startup stops without
+advancing that version. There is no per-room override, and `yolo rebuild-state`
+needs a running server; the startup log lists the rooms.
 
 ## Runbook
 
@@ -155,7 +166,6 @@ M=(
   MIGRATE_OUT=$OUT
   MIGRATE_SERVER=$SERVER
   "MIGRATE_SKIP_ROOMS=$SKIP"
-  MIGRATE_NO_STATE_HAMTS=1
 )
 test ! -e "$OUT" && echo "ok: $OUT does not exist"
 ```

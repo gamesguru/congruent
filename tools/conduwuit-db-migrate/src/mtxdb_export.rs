@@ -29,8 +29,8 @@ struct Event {
 	depth: Option<i64>,
 	/// Read from `eventid_outlierpdu`: never part of the timeline.
 	outlier: bool,
-	/// Boolean verdicts from v18/v19 `eventid_metadata`. They carry no reason
-	/// code, so they are exported as flags without a code.
+	/// Verdicts from `eventid_metadata` or the code maps. v18/v19 rows carry
+	/// flags without a reason code.
 	rejected: bool,
 	soft_failed: bool,
 	/// Legacy verdict codes are migration metadata, not facts inferred from the PDU.
@@ -326,50 +326,194 @@ fn metadata_outlier_ids(db: &DB) -> ExportResult<HashSet<String>> {
 		.collect())
 }
 
-/// Whether the source predates v20's `EventStatus` layout.
-fn legacy_metadata_verdicts_enabled(db: &DB) -> bool {
-	let Some(cf) = db.cf_handle("global") else {
-		return false;
-	};
-	for row in db.iterator_cf(cf, IteratorMode::Start) {
-		let Ok((key, value)) = row else {
-			continue;
-		};
-		if key.as_ref() != b"version" {
-			continue;
-		}
-		let value: &[u8] = value.as_ref();
-		return value.len() == 8
-			&& u64::from_be_bytes(value.try_into().expect("eight-byte version")) < 20;
-	}
-	false
+/// The verdict an `eventid_metadata` row carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RowVerdict {
+	rejected: bool,
+	soft_failed: bool,
+	/// Only v20 rows record a reason code.
+	rejection_code: Option<u8>,
+	soft_fail_code: Option<u8>,
 }
 
-/// Boolean soft-fail and rejection flags from v18/v19 `eventid_metadata`.
-///
-/// The legacy layout is fixed-width bincode: `short_room_id` (8),
-/// `is_outlier` (1), `origin_server_ts` (8), `depth` (8), then
-/// `soft_failed` (1) and `rejected` (1). v20 replaced those two flags with a
-/// status enum, so this is gated on the source schema version.
-fn metadata_verdict_ids(db: &DB) -> ExportResult<(HashSet<String>, HashSet<String>)> {
-	if !legacy_metadata_verdicts_enabled(db) {
-		return Ok((HashSet::new(), HashSet::new()));
+/// The `eventid_metadata` layouts the server's v21 migration accepts.
+#[derive(Clone, Copy, Debug)]
+enum RowLayout {
+	Current,
+	V20,
+	V19,
+	V19Short,
+	V18,
+}
+
+/// Highest `RejectionCode` and `SoftFailCode` discriminants.
+const MAX_REJECTION_CODE: u32 = 11;
+const MAX_SOFT_FAIL_CODE: u32 = 3;
+
+/// Strict reader for the fixed-width, little-endian bincode rows.
+struct RowReader<'a>(&'a [u8]);
+
+impl<'a> RowReader<'a> {
+	fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+		let (head, tail) = self.0.split_at_checked(len)?;
+		self.0 = tail;
+		Some(head)
 	}
 
-	let mut rejected = HashSet::new();
-	let mut soft_failed = HashSet::new();
-	for (event_id, value) in rows(db, "eventid_metadata")? {
-		let Ok(event_id) = String::from_utf8(event_id) else {
-			continue;
-		};
-		if value.get(26) == Some(&1) {
-			rejected.insert(event_id.clone());
-		}
-		if value.get(25) == Some(&1) {
-			soft_failed.insert(event_id);
+	fn boolean(&mut self) -> Option<bool> {
+		match self.take(1)?[0] {
+			0 => Some(false),
+			1 => Some(true),
+			_ => None,
 		}
 	}
-	Ok((rejected, soft_failed))
+
+	fn u32(&mut self) -> Option<u32> {
+		Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+	}
+
+	fn u64(&mut self) -> Option<u64> {
+		Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+	}
+
+	fn string(&mut self) -> Option<&'a str> {
+		let len = usize::try_from(self.u64()?).ok()?;
+		std::str::from_utf8(self.take(len)?).ok()
+	}
+
+	/// `redacted_by: Option<EventId>` and `short_state_hash: Option<u64>`.
+	fn links(&mut self) -> Option<()> {
+		if self.boolean()? && !self.string()?.starts_with('$') {
+			return None;
+		}
+		if self.boolean()? {
+			self.u64()?;
+		}
+		Some(())
+	}
+
+	/// The links, `deprecated_local_topo_depth` and `pdu_count`.
+	fn tail(&mut self) -> Option<()> {
+		self.links()?;
+		self.u64()?;
+		if self.boolean()? {
+			self.u64()?;
+		}
+		Some(())
+	}
+
+	fn flags(&mut self) -> Option<RowVerdict> {
+		let soft_failed = self.boolean()?;
+		let rejected = self.boolean()?;
+		Some(RowVerdict {
+			rejected,
+			soft_failed,
+			..RowVerdict::default()
+		})
+	}
+
+	/// The v20 `EventStatus` enum: Pending, Accepted, Rejected, SoftFailed.
+	fn status(&mut self) -> Option<RowVerdict> {
+		let mut verdict = RowVerdict::default();
+		match self.u32()? {
+			0 | 1 => {},
+			2 => {
+				let code = self.u32().filter(|code| *code <= MAX_REJECTION_CODE)?;
+				verdict.rejected = true;
+				verdict.rejection_code = u8::try_from(code).ok();
+			},
+			3 => {
+				let code = self.u32().filter(|code| *code <= MAX_SOFT_FAIL_CODE)?;
+				verdict.soft_failed = true;
+				verdict.soft_fail_code = u8::try_from(code).ok();
+			},
+			_ => return None,
+		}
+		Some(verdict)
+	}
+}
+
+/// Parse `value` as `layout`, requiring every byte to be consumed.
+fn parse_row(value: &[u8], layout: RowLayout) -> Option<RowVerdict> {
+	let mut row = RowReader(value);
+	// short_room_id, is_outlier, origin_server_ts, depth
+	row.take(8)?;
+	row.boolean()?;
+	row.take(16)?;
+	let verdict = match layout {
+		RowLayout::Current => {
+			row.tail()?;
+			RowVerdict::default()
+		},
+		RowLayout::V20 => {
+			let verdict = row.status()?;
+			row.tail()?;
+			verdict
+		},
+		RowLayout::V19 => {
+			let verdict = row.flags()?;
+			row.tail()?;
+			row.string()?;
+			row.string()?;
+			verdict
+		},
+		RowLayout::V19Short => {
+			let verdict = row.flags()?;
+			row.links()?;
+			row.u64()?;
+			verdict
+		},
+		RowLayout::V18 => {
+			let verdict = row.flags()?;
+			row.links()?;
+			verdict
+		},
+	};
+	row.0.is_empty().then_some(verdict)
+}
+
+/// Read a row's verdict, identifying its layout from the bytes alone. The
+/// schema version does not determine it: version 20 databases hold v19 rows.
+/// A row that fits no layout, or more than one, is an error, because guessing
+/// can silently drop a verdict.
+fn row_verdict(value: &[u8]) -> Result<RowVerdict, &'static str> {
+	let mut matches = [
+		RowLayout::Current,
+		RowLayout::V20,
+		RowLayout::V19,
+		RowLayout::V19Short,
+		RowLayout::V18,
+	]
+	.into_iter()
+	.filter_map(|layout| parse_row(value, layout));
+
+	let verdict = matches
+		.next()
+		.ok_or("the row fits no supported metadata layout")?;
+	if matches.next().is_some() {
+		return Err("the row fits more than one metadata layout");
+	}
+	Ok(verdict)
+}
+
+/// Events whose `eventid_metadata` row marks them rejected or soft-failed.
+fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
+	let mut verdicts = HashMap::new();
+	for (event_id, value) in rows(db, "eventid_metadata")? {
+		let verdict = row_verdict(&value).map_err(|error| {
+			format!(
+				"cannot read eventid_metadata row {} ({} bytes): {error}",
+				String::from_utf8_lossy(&event_id),
+				value.len(),
+			)
+		})?;
+		if (verdict.rejected || verdict.soft_failed)
+			&& let Ok(event_id) = String::from_utf8(event_id)
+		{
+			verdicts.insert(event_id, verdict);
+		}
+	}
+	Ok(verdicts)
 }
 
 /// `eventid_pdu` carries every body, including events the source kept only as
@@ -736,7 +880,7 @@ pub fn export(
 	let mut event_to_stream_order: HashMap<String, i64> = HashMap::new();
 	let rejection_codes = event_codes(&db, "eventid_rejections")?;
 	let soft_fail_codes = event_codes(&db, "eventid_softfailed")?;
-	let (metadata_rejected, metadata_soft_failed) = metadata_verdict_ids(&db)?;
+	let metadata_verdicts = metadata_verdicts(&db)?;
 	let mut timeline_ids: HashSet<String> = HashSet::new();
 	for (event_id, pdu_id) in rows(&db, "eventid_pduid")? {
 		if let Ok(event_id_str) = std::str::from_utf8(&event_id) {
@@ -772,12 +916,20 @@ pub fn export(
 	let mut outlier_ids: HashSet<String> = HashSet::new();
 	let mut id_mismatches = 0usize;
 	let mut add = |mut event: Event| {
-		event.rejected = metadata_rejected.contains(&event.id)
-			|| rejection_codes.contains_key(event.id.as_bytes());
-		event.soft_failed = metadata_soft_failed.contains(&event.id)
-			|| soft_fail_codes.contains_key(event.id.as_bytes());
-		event.rejection_code = rejection_codes.get(event.id.as_bytes()).copied();
-		event.soft_fail_code = soft_fail_codes.get(event.id.as_bytes()).copied();
+		let stored = metadata_verdicts
+			.get(&event.id)
+			.copied()
+			.unwrap_or_default();
+		event.rejection_code = rejection_codes
+			.get(event.id.as_bytes())
+			.copied()
+			.or(stored.rejection_code);
+		event.soft_fail_code = soft_fail_codes
+			.get(event.id.as_bytes())
+			.copied()
+			.or(stored.soft_fail_code);
+		event.rejected = stored.rejected || event.rejection_code.is_some();
+		event.soft_failed = stored.soft_failed || event.soft_fail_code.is_some();
 		if event.stream_ordering.is_none()
 			&& let Some(&stream_ord) = event_to_stream_order.get(&event.id)
 		{
@@ -1053,8 +1205,15 @@ mod tests {
 		assert_eq!(ids, HashSet::from(["$outlier".to_owned()]));
 	}
 
+	/// A metadata row: the shared 25-byte prefix followed by `rest`.
+	fn metadata_row(rest: &[u8]) -> Vec<u8> {
+		let mut row = vec![0_u8; 25];
+		row.extend_from_slice(rest);
+		row
+	}
+
 	#[test]
-	fn metadata_verdict_flags_are_read_from_bytes_25_and_26() {
+	fn old_row_flags_are_read_whatever_the_schema_version() {
 		let dir = std::env::temp_dir()
 			.join(format!("mtxdb-export-metadata-verdicts-{}", std::process::id()));
 		let _ = fs::remove_dir_all(&dir);
@@ -1064,28 +1223,51 @@ mod tests {
 		let db = DB::open_cf(&options, &dir, ["eventid_metadata", "global"]).unwrap();
 		let cf = db.cf_handle("eventid_metadata").unwrap();
 		let global = db.cf_handle("global").unwrap();
-		db.put_cf(global, b"version", 19_u64.to_be_bytes()).unwrap();
-
-		let mut row = vec![0_u8; 37];
-		row[25] = 1;
-		db.put_cf(cf, "$soft", &row).unwrap();
-		row[25] = 0;
-		row[26] = 1;
-		db.put_cf(cf, "$rejected", &row).unwrap();
-		row[26] = 0;
-		db.put_cf(cf, "$accepted", &row).unwrap();
-
-		let (rejected, soft_failed) = metadata_verdict_ids(&db).unwrap();
-		assert_eq!(rejected, HashSet::from(["$rejected".to_owned()]));
-		assert_eq!(soft_failed, HashSet::from(["$soft".to_owned()]));
-
 		db.put_cf(global, b"version", 20_u64.to_be_bytes()).unwrap();
-		let (rejected, soft_failed) = metadata_verdict_ids(&db).unwrap();
+
+		// 37-byte rows: flags, two empty options, topological depth.
+		let mut short = [0_u8; 12];
+		short[0] = 1;
+		db.put_cf(cf, "$soft", metadata_row(&short)).unwrap();
+		short = [0_u8; 12];
+		short[1] = 1;
+		db.put_cf(cf, "$rejected", metadata_row(&short)).unwrap();
+		db.put_cf(cf, "$accepted", metadata_row(&[0_u8; 12])).unwrap();
+
+		let verdicts = metadata_verdicts(&db).unwrap();
 		drop(db);
 		let _ = fs::remove_dir_all(&dir);
 
-		assert!(rejected.is_empty(), "v20 metadata uses a status enum");
-		assert!(soft_failed.is_empty(), "v20 metadata uses a status enum");
+		assert_eq!(verdicts.len(), 2);
+		assert!(verdicts["$soft"].soft_failed && !verdicts["$soft"].rejected);
+		assert!(verdicts["$rejected"].rejected && !verdicts["$rejected"].soft_failed);
+	}
+
+	#[test]
+	fn every_row_layout_is_identified() {
+		// Full v19: flags, links, depth, pdu_count, two empty reasons.
+		let mut v19 = vec![1, 0, 0, 0];
+		v19.extend_from_slice(&[0; 8 + 1 + 16]);
+		assert!(row_verdict(&metadata_row(&v19)).unwrap().soft_failed);
+
+		// v18: flags and two empty options.
+		assert!(row_verdict(&metadata_row(&[0, 1, 0, 0])).unwrap().rejected);
+
+		// v20 `Rejected(AuthCheckFailed)`.
+		let mut v20 = vec![2, 0, 0, 0, 7, 0, 0, 0];
+		v20.extend_from_slice(&[0; 1 + 1 + 8 + 1]);
+		let verdict = row_verdict(&metadata_row(&v20)).unwrap();
+		assert!(verdict.rejected);
+		assert_eq!(verdict.rejection_code, Some(7));
+
+		// Current: two empty options, depth, empty pdu_count.
+		assert_eq!(row_verdict(&metadata_row(&[0; 11])).unwrap(), RowVerdict::default());
+	}
+
+	#[test]
+	fn unrecognized_rows_are_refused() {
+		assert!(row_verdict(&metadata_row(&[0; 13])).is_err());
+		assert!(row_verdict(&[0; 10]).is_err());
 	}
 
 	#[test]

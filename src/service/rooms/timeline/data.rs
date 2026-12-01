@@ -24,7 +24,10 @@ use slipstream::{
 };
 
 use super::{PduId, RawPduId, backward_extremities};
-use crate::{Dep, rooms, rooms::short::ShortRoomId};
+use crate::{
+	Dep, rooms,
+	rooms::{short::ShortRoomId, stored_event::with_event_id},
+};
 
 #[derive(Clone)]
 pub(super) struct Data {
@@ -199,10 +202,12 @@ impl Data {
 			.locate_event(event_id)
 			.map_err(|error| err!(Database("mtxdb event locator lookup failed: {error}")))?
 			.ok_or_else(|| err!(Request(NotFound("event not found in mtxdb"))))?;
-		self.mtxdb_events
+		let body = self
+			.mtxdb_events
 			.get_event(&room_id, event_id)
 			.map_err(|error| err!(Database("mtxdb event lookup failed: {error}")))?
-			.ok_or_else(|| err!(Request(NotFound("event body not found in mtxdb"))))
+			.ok_or_else(|| err!(Request(NotFound("event body not found in mtxdb"))))?;
+		with_event_id(event_id, body)
 	}
 
 	/// Directly gets the PDU and JSON from the authoritative mtxdb event store.
@@ -1025,7 +1030,7 @@ impl Data {
 			.get_event(room_id.as_bytes(), event_id.as_bytes())
 			.map_err(|error| err!(Database("mtxdb event lookup failed: {error}")))?
 		{
-			| Some(bytes) => bytes,
+			| Some(bytes) => with_event_id(event_id.as_bytes(), bytes)?,
 			| None => self.get_event_json_bytes(event_id.as_bytes())?,
 		};
 		let pdu: PduEvent = database::from_json_slice(&bytes)?;
@@ -1122,6 +1127,7 @@ impl Data {
 			if verdict.is_some_and(|verdict| verdict.rejection.is_some()) {
 				continue;
 			}
+			let bytes = with_event_id(event_id.as_bytes(), bytes)?;
 			let pdu: PduEvent = database::from_json_slice(&bytes).map_err(|error| {
 				err!(Database("failed to decode mtxdb auth-context event {event_id}: {error}"))
 			})?;
