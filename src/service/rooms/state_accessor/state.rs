@@ -126,6 +126,14 @@ pub async fn state_contains_type_hamt(
 	else {
 		return false;
 	};
+	// The visit below walks every reachable node, so prefetch it front-to-back
+	// rather than resolving one node per mtxdb read.
+	if store
+		.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)
+		.is_err()
+	{
+		return false;
+	}
 	let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
 	let mut found = false;
 	root_node
@@ -389,6 +397,9 @@ pub fn load_state_hamt_leaves(
 	let store = &self.services.state_hamt.store;
 	let root_node =
 		store.get_node(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)?;
+	// Resolve the whole tree a frontier at a time before the lazy walk, so the
+	// traversal below hits the node cache instead of one mtxdb read per node.
+	store.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_handle.structural_hash)?;
 	let mut leaves = Vec::new();
 	let mut resolver = store.get_room_resolver(room_id.as_bytes(), &structural_key);
 	root_node

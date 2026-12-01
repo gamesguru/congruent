@@ -28,6 +28,8 @@ pub use mtxdb::ShardType;
 pub use mtxdb::export_schema;
 /// Content-addressed state lattice checkpoint/chain codec, owned by mtxdb.
 pub use mtxdb::lattice;
+/// Read-plan policy for cold packfile reads (prefetch vs. random advice).
+pub use mtxdb::ReadPlanPolicy;
 /// Errors returned while opening or operating the mtxdb database.
 pub use mtxdb::storage::StorageError;
 

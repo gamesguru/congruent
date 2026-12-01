@@ -197,4 +197,181 @@ fn main() {
 	bench_hamt_point_lookups(measure_iters);
 	bench_hamt_delta_isolation(measure_iters);
 	bench_lthash(measure_iters);
+	bench_store_prefetch(measure_iters);
+}
+
+/// Nodes of a room tree in breadth-first order (root, then each depth).
+fn collect_state_nodes(
+	root: &Arc<conduwuit_service::rooms::state_hamt::StateHamtNode>,
+) -> Vec<Arc<conduwuit_service::rooms::state_hamt::StateHamtNode>> {
+	let mut out = Vec::new();
+	let mut frontier = vec![Arc::clone(root)];
+	while !frontier.is_empty() {
+		let mut next = Vec::new();
+		for node in frontier {
+			for child in &node.children {
+				if let rezzy::hamt::NodeRef::Resolved(child) = child {
+					next.push(Arc::clone(child));
+				}
+			}
+			out.push(node);
+		}
+		frontier = next;
+	}
+	out
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadSample {
+	elapsed: std::time::Duration,
+	reads: u64,
+	get_many_calls: u64,
+	runs: u64,
+	span_bytes: u64,
+	prefetch_bytes: u64,
+}
+
+/// Measures the real mtxdb read path for a full-tree read at several
+/// decoded-node cache hit rates.
+///
+/// Compares the current per-node resolver (`get_node` per discovered node)
+/// against `Store::prefetch_subtree`, which probes `moka` for a whole breadth
+/// level, batches the misses into one `StateAdapter::get_nodes` call, verifies
+/// and inserts them, then advances. Both are run with `random_advice()` over
+/// bulk and per-node-fragmented packfile builds.
+fn bench_store_prefetch(measure_iters: bool) {
+	use conduwuit_mtxdb::{ReadPlanPolicy, ShardType, store::MtxdbStore};
+	use conduwuit_service::rooms::state_hamt::{build_root, room_structural_key, store::Store};
+
+	let records: usize = std::env::var("CONGRUENT_HAMT_BENCH_ENTRIES")
+		.ok()
+		.and_then(|value| value.parse().ok())
+		.unwrap_or(2_048);
+
+	let room_id =
+		slipstream::OwnedRoomId::parse("!bench_store:test.local").expect("valid room ID");
+	let structural_key = room_structural_key(&room_id);
+
+	for fragmented in [false, true] {
+		let dir = std::env::temp_dir().join(format!(
+			"congruent-hamt-prefetch-{}-{}",
+			std::process::id(),
+			if fragmented { "fragmented" } else { "bulk" },
+		));
+		let _ = std::fs::remove_dir_all(&dir);
+		let mtxdb = Arc::new(MtxdbStore::open(&dir).expect("open bench mtxdb"));
+		let writer = Store::new(Arc::clone(&mtxdb));
+
+		let entries = (0..records).map(|index| {
+			(
+				("m.room.member".to_owned(), format!("@user{index}:bench.local")),
+				format!("$event{index}"),
+			)
+		});
+		let (_, root) =
+			build_root(&structural_key, &rezzy::incremental::LtHash::default(), entries)
+				.expect("build HAMT");
+		let nodes = collect_state_nodes(&root);
+
+		if fragmented {
+			// One transaction per node, children first, so sibling nodes are
+			// scattered instead of sharing one contiguous packfile pass.
+			for node in nodes.iter().rev() {
+				writer
+					.put_node(room_id.as_bytes(), Arc::clone(node))
+					.expect("fragmented node write");
+			}
+		} else {
+			writer
+				.persist_node_recursive(room_id.as_bytes(), Arc::clone(&root))
+				.expect("bulk tree write");
+		}
+
+		let shape = if fragmented { "fragmented" } else { "bulk" };
+		println!(
+			"hamt_store_prefetch shape={shape} records={records} nodes={} iters={}",
+			nodes.len(),
+			if measure_iters { 3 } else { 1 }
+		);
+
+		for hit in [0_usize, 50, 90, 100] {
+			let wanted = nodes.len().saturating_mul(hit) / 100;
+			let iters = if measure_iters { 3 } else { 1 };
+			let mut point = ReadSample::default();
+			let mut prefetch = ReadSample::default();
+
+			for _ in 0..iters {
+				// Fresh store per iteration: seeding outside the timed region
+				// keeps each sample at the requested hit rate.
+				let point_store = Store::new(Arc::clone(&mtxdb));
+				let prefetch_store = Store::new(Arc::clone(&mtxdb));
+				for node in nodes.iter().take(wanted) {
+					point_store
+						.put_node(room_id.as_bytes(), Arc::clone(node))
+						.expect("seed point cache");
+					prefetch_store
+						.put_node(room_id.as_bytes(), Arc::clone(node))
+						.expect("seed prefetch cache");
+				}
+
+				let pool = mtxdb.database().pool(ShardType::State);
+				pool.set_stats_enabled(true);
+				pool.set_read_plan_policy(ReadPlanPolicy::random_advice());
+
+				pool.evict_resident_caches();
+				pool.reset_stats();
+				let reads_before = mtxdb.operation_stats().reads;
+				let start = Instant::now();
+				for node in &nodes {
+					let got = point_store
+						.get_node(room_id.as_bytes(), &structural_key, &node.structural_hash)
+						.expect("point read");
+					let _ = black_box(got);
+				}
+				point.elapsed = point.elapsed.saturating_add(start.elapsed());
+				point.reads = point.reads.saturating_add(
+					mtxdb.operation_stats().reads.saturating_sub(reads_before),
+				);
+				let stats = pool.stats();
+				point.get_many_calls = stats.get_many_calls;
+				point.runs = stats.read_many_runs;
+				point.span_bytes = stats.read_many_span_bytes;
+				point.prefetch_bytes = stats.read_plan_prefetch_bytes;
+
+				pool.evict_resident_caches();
+				pool.reset_stats();
+				let reads_before = mtxdb.operation_stats().reads;
+				let start = Instant::now();
+				prefetch_store
+					.prefetch_subtree(room_id.as_bytes(), &structural_key, &root.structural_hash)
+					.expect("prefetch subtree");
+				prefetch.elapsed = prefetch.elapsed.saturating_add(start.elapsed());
+				prefetch.reads = prefetch.reads.saturating_add(
+					mtxdb.operation_stats().reads.saturating_sub(reads_before),
+				);
+				let stats = pool.stats();
+				prefetch.get_many_calls = stats.get_many_calls;
+				prefetch.runs = stats.read_many_runs;
+				prefetch.span_bytes = stats.read_many_span_bytes;
+				prefetch.prefetch_bytes = stats.read_plan_prefetch_bytes;
+			}
+
+			for (mode, sample) in [("sequential", &point), ("prefetch", &prefetch)] {
+				let samples = u32::try_from(iters).unwrap_or(1);
+				println!(
+					"  {shape:<10} hit={hit:>3}% {mode:<10} \
+					 {:>10.1} us  reads={:<5} get_many={:<5} runs={:<5} \
+					 span={:<10} prefetch={:<10}",
+					sample.elapsed.as_secs_f64() * 1_000_000.0 / f64::from(samples),
+					sample.reads.checked_div(u64::from(samples)).unwrap_or(0),
+					sample.get_many_calls,
+					sample.runs,
+					sample.span_bytes,
+					sample.prefetch_bytes,
+				);
+			}
+		}
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
 }
