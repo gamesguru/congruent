@@ -110,76 +110,20 @@ and leaves `roomid_roothandle` unwritten, so room-state reads fail with
 
 ## WombatX migration readiness (2026-11-30)
 
-The exporter/importer pipeline exists, but the supplied artifacts are not a
-production-ready cutover. In particular, the current export policy excludes the
-server timeline maps `room_pducount_eventid`, `roomid_pduleaves`, and
-`roomid_topologicalorder_pducount`. Server `/messages`, sync, room existence,
-short-ID reindexing, and the v23/v29 state rebuild depend on timeline indexes
-being readable. The mtxdb JSONL import alone does not populate these redb
-indexes. Do not start a cutover server from an import until an end-to-end
-rehearsal proves timeline and state reads work. The importer-created state HAMTs
-are not a substitute for this server-side acceptance check.
+The current exporter includes the legacy timeline mirrors, converts pre-v20
+metadata before the topological rebuild, and repairs timeline positions during
+that rebuild. The runbook, known limitations, and acceptance checks live in
+[`docs/development-gg/2026-11-30-mtxdb-migration-readiness.md`](../../docs/development-gg/2026-11-30-mtxdb-migration-readiness.md).
 
-### Source and artifact selection
+Cutover is still gated on a fresh rehearsal. Do not blindly copy stale source
+indexes: imported verdicts can differ from the source, and the v23/v29 state
+rebuild may change rejection flags. Test ordering, extremities, verdicts, room
+state, `/messages`, and sync against the source. The three create-less rooms
+below remain excluded.
 
-- `/run/media/shane/shane4tb-ent/vps/wombatx/var/lib/conduwuit` and
-  `.../_conduwuit.bak-2026-07-16-pre-massive-upgrade` are the Jun 30-era
-  database; the latter is a byte-identical copy. Do not treat the July 16 label
-  as a newer snapshot.
-- `.../_conduwuit.bak-2026-10-14-original-maybe-but-idk` has files through Oct 7
-  and newer schema maps, but its membership counts match the Jun 30 database.
-  File dates do not prove it contains later writes. Establish from server
-  history or event-level comparison whether it is the authoritative source
-  before exporting.
-- The June 15, June 16, and June 23 backups are historical evidence only.
-- `.wombatx-restore/export` is a Jun 30-era 138-room / 1,036,611-event export
-  with a 749 MB `metadata.jsonl`, but it predates the timeline-mirror and
-  verdict-flag fixes and has no import target beside it. Recreate both metadata
-  and mtxdb exports from the selected source.
-- `.mtxdb-export-minic10y-2026-11-08` is a 17-room smoke-test set, not WombatX
-  production data. Its import log includes a room without `m.room.create`; it
-  also targets an older mtxdb build. Re-import only after rebuilding the tool
-  and matching current mtxdb/server revisions.
-- `.junk-mtxdb/.wombatx-restore` was made with beta.2 / `db.meta` v1 and is
-  obsolete for the current beta.3 format.
-
-The release exporter binary dated Nov 8 predates source changes from Nov 12 and
-Nov 15. Rebuild from the current source before producing any evidence. The Oct
-14 backup is the candidate source, pending confirmation it is not a re-copy.
-Preserve all sources unchanged.
-
-### Required work and acceptance gates
-
-1. Resolve source authority by checking service history and comparing the Oct
-   backup with the Jun 30 source at event/timeline level. Record the chosen
-   snapshot and its identity before export.
-2. Fix the missing-index contract. Either extend the import/recovery path to
-   construct the required server timeline indexes from imported mtxdb events, or
-   prove an alternative supported startup path. Do not blindly copy stale source
-   indexes: imported verdicts can differ, and state rebuild may alter rejection
-   flags. Test ordering, extremities, event verdicts and room state.
-3. Decide where canonical room state is built. For a v19 metadata import, the
-   server's v23 and v29 startup migrations rebuild state. Confirm both run
-   successfully over imported timelines, or implement and document a compatible
-   alternative; do not claim importer HAMTs satisfy this step.
-4. Build a fresh exporter, export metadata plus room/key JSONL from the chosen
-   source, and import into an empty target. Keep the three create-less rooms
-   listed above explicitly skipped. Choose whether missing previous events are
-   acceptable; use `--require-complete-prevs` if complete ancestry is a cutover
-   requirement.
-5. Start an isolated server copy with federation disabled. Require successful
-   startup and v23/v29 completion; verify every expected room's timeline order,
-   forward extremities, current state, rejected/soft-failed events, `/messages`,
-   and sync behavior against the source. Investigate every mismatch and
-   missing-prev warning. No current source-to-import comparison tool is
-   documented, so retain scripts/results for these checks.
-6. Cut over only after all checks pass. Keep the source snapshot and imported
-   target untouched until rollback is no longer needed; rollback means restoring
-   the original source database and configuration.
-
-Readiness status: **blocked on timeline-index availability and an end-to-end
-server rehearsal**, with source authority also unresolved. No supplied export or
-old mtxdb database currently passes these gates.
+Rebuild the exporter from the current checkout, export both metadata and
+room/key JSONL from the chosen source, import into an empty target, and start an
+isolated server copy with federation disabled before cutting over.
 
 ## Rooms that cannot be imported
 
