@@ -2732,8 +2732,8 @@ async fn persist_imported_create(services: &Services, room_id: &RoomId, event_id
 #[conduwuit_macros::async_test]
 async fn imported_events_without_event_id_are_readable_and_rebuild() {
 	let (_guard, _server, services) = setup_test_services().await;
-	let room_id = room_id!("!imported:test.conduwuit.local");
-	let event_id = event_id!("$imported-create");
+	let room_id = &room_id!("!imported:test.conduwuit.local");
+	let event_id = &event_id!("$imported-create");
 	persist_imported_create(&services, room_id, event_id).await;
 
 	let pdu = services
@@ -2767,8 +2767,8 @@ async fn a_failed_rebuild_does_not_advance_the_database_version() {
 	use conduwuit_core::matrix::pdu::{PduCount, PduId, RawPduId};
 
 	let (_guard, _server, services) = setup_test_services().await;
-	let room_id = room_id!("!broken:test.conduwuit.local");
-	persist_imported_create(&services, room_id, event_id!("$broken-create")).await;
+	let room_id = &room_id!("!broken:test.conduwuit.local");
+	persist_imported_create(&services, room_id, &event_id!("$broken-create")).await;
 
 	// A newer timeline row whose event body does not exist.
 	let shortroomid = services
