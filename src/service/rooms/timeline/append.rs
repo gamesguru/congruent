@@ -43,6 +43,9 @@ pub struct AppendPduContext<'a> {
 	/// example to make a create event's room version resolvable before state
 	/// insertion). Skip the otherwise-idempotent rewrite in `append_pdu`.
 	pub mtxdb_prewritten: bool,
+	/// The caller already pinned this event's signing keys (for example before
+	/// mutating derived state). Skip the idempotent re-pin in `append_pdu`.
+	pub keys_pinned: bool,
 }
 
 /// Inputs shared by push-rule evaluation in live append and receipt-based
@@ -122,6 +125,7 @@ where
 		advance_current_state,
 		was_joined_before_state_install,
 		mtxdb_prewritten,
+		keys_pinned,
 	} = ctx;
 
 	// Soft-failed events pass auth against the state at the event but fail
@@ -177,6 +181,7 @@ where
 			advance_current_state,
 			was_joined_before_state_install,
 			mtxdb_prewritten,
+			keys_pinned,
 		})
 		.await?;
 
@@ -245,6 +250,7 @@ where
 		advance_current_state,
 		was_joined_before_state_install,
 		mtxdb_prewritten,
+		keys_pinned,
 	} = ctx;
 
 	// A failed v23 rebuild leaves this room without a trustworthy current-state
@@ -363,9 +369,12 @@ where
 	}
 	// Before any timeline row: an event whose keys cannot be pinned is not
 	// accepted. After the body write, which makes a create event's room version
-	// resolvable.
-	self.pin_signing_keys(room_id, pdu.event_id(), &pdu_json)
-		.await?;
+	// resolvable. The upgrade path pins before touching derived state and asks
+	// append to skip this otherwise-idempotent second pin.
+	if !keys_pinned {
+		self.pin_signing_keys(room_id, pdu.event_id(), &pdu_json)
+			.await?;
+	}
 
 	let mut needs_legacy_batch = false;
 	let existing_pdu = if self.non_outlier_pdu_exists(pdu.event_id()).await {

@@ -65,11 +65,13 @@ Related call sites:
 - [ ] Verify the inbound `ed25519:policy_server` signature against
   `m.room.policy.content.public_keys.ed25519`, after redaction for the room
   version and with fields that are not part of the signed form removed.
-- [ ] Treat missing and invalid signatures separately for logging, but both
-  should try a fresh `/sign` before deciding.
-- [ ] On missing/invalid inbound signature, call `/sign`, verify the returned
-  signature, fold it into `pdu_json`, and ensure the changed signature is stored
-  with the event so it can federate onward.
+- [ ] Treat missing and invalid signatures separately for logging. A missing
+  signature always calls `/sign`; an invalid signature soft-fails, with a fresh
+  `/sign` retry only when the signature matches a previously known policy key
+  (suspected rotation), not for every malformed or wrong-key signature.
+- [ ] On a missing or rotation-suspected inbound signature, call `/sign`, verify
+  the returned signature, fold it into `pdu_json`, and ensure the changed
+  signature is stored with the event so it can federate onward.
 - [ ] Soft-fail on invalid signatures and explicit refusals. Decide and
   document the behaviour for transient/no-verdict cases instead of always
   failing open.

@@ -584,14 +584,12 @@ pub(super) async fn handle_incoming_pdu_inner<'a>(
 
 			// A partial-state room can't serve /state_ids for events it never saw
 			// (members are omitted), so only anchor one at a prev_event we lack.
-			let rejected_anchor = self
-				.services
-				.pdu_metadata
-				.is_event_permanently_rejected(&state_ids_anchor)?;
-			let skip_state_ids = rejected_anchor
-				|| partial_room
-					&& (direct_prev.is_none()
-						|| self.services.timeline.pdu_exists(&state_ids_anchor).await);
+			// A permanently rejected predecessor is still a valid state anchor:
+			// its rejection means it must not change state, not that the state
+			// before it is unavailable.
+			let skip_state_ids = partial_room
+				&& (direct_prev.is_none()
+					|| self.services.timeline.pdu_exists(&state_ids_anchor).await);
 			let retry_result = Box::pin(async {
 				if !skip_state_ids {
 					Box::pin(self.fetch_state(

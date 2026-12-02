@@ -10,7 +10,7 @@ use std::{
 
 use rust_rocksdb::{DB, IteratorMode, Options};
 use slipstream::{
-	OwnedUserId, codec,
+	OwnedEventId, OwnedUserId, codec,
 	json::{Object, Value},
 };
 
@@ -362,19 +362,15 @@ impl<'a> RowReader<'a> {
 
 	fn boolean(&mut self) -> Option<bool> {
 		match self.take(1)?[0] {
-			0 => Some(false),
-			1 => Some(true),
-			_ => None,
+			| 0 => Some(false),
+			| 1 => Some(true),
+			| _ => None,
 		}
 	}
 
-	fn u32(&mut self) -> Option<u32> {
-		Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-	}
+	fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
 
-	fn u64(&mut self) -> Option<u64> {
-		Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-	}
+	fn u64(&mut self) -> Option<u64> { Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?)) }
 
 	fn string(&mut self) -> Option<&'a str> {
 		let len = usize::try_from(self.u64()?).ok()?;
@@ -383,7 +379,7 @@ impl<'a> RowReader<'a> {
 
 	/// `redacted_by: Option<EventId>` and `short_state_hash: Option<u64>`.
 	fn links(&mut self) -> Option<()> {
-		if self.boolean()? && !self.string()?.starts_with('$') {
+		if self.boolean()? && OwnedEventId::parse(self.string()?).is_err() {
 			return None;
 		}
 		if self.boolean()? {
@@ -416,18 +412,18 @@ impl<'a> RowReader<'a> {
 	fn status(&mut self) -> Option<RowVerdict> {
 		let mut verdict = RowVerdict::default();
 		match self.u32()? {
-			0 | 1 => {},
-			2 => {
+			| 0 | 1 => {},
+			| 2 => {
 				let code = self.u32().filter(|code| *code <= MAX_REJECTION_CODE)?;
 				verdict.rejected = true;
 				verdict.rejection_code = u8::try_from(code).ok();
 			},
-			3 => {
+			| 3 => {
 				let code = self.u32().filter(|code| *code <= MAX_SOFT_FAIL_CODE)?;
 				verdict.soft_failed = true;
 				verdict.soft_fail_code = u8::try_from(code).ok();
 			},
-			_ => return None,
+			| _ => return None,
 		}
 		Some(verdict)
 	}
@@ -441,29 +437,29 @@ fn parse_row(value: &[u8], layout: RowLayout) -> Option<RowVerdict> {
 	row.boolean()?;
 	row.take(16)?;
 	let verdict = match layout {
-		RowLayout::Current => {
+		| RowLayout::Current => {
 			row.tail()?;
 			RowVerdict::default()
 		},
-		RowLayout::V20 => {
+		| RowLayout::V20 => {
 			let verdict = row.status()?;
 			row.tail()?;
 			verdict
 		},
-		RowLayout::V19 => {
+		| RowLayout::V19 => {
 			let verdict = row.flags()?;
 			row.tail()?;
 			row.string()?;
 			row.string()?;
 			verdict
 		},
-		RowLayout::V19Short => {
+		| RowLayout::V19Short => {
 			let verdict = row.flags()?;
 			row.links()?;
 			row.u64()?;
 			verdict
 		},
-		RowLayout::V18 => {
+		| RowLayout::V18 => {
 			let verdict = row.flags()?;
 			row.links()?;
 			verdict
@@ -1232,7 +1228,8 @@ mod tests {
 		short = [0_u8; 12];
 		short[1] = 1;
 		db.put_cf(cf, "$rejected", metadata_row(&short)).unwrap();
-		db.put_cf(cf, "$accepted", metadata_row(&[0_u8; 12])).unwrap();
+		db.put_cf(cf, "$accepted", metadata_row(&[0_u8; 12]))
+			.unwrap();
 
 		let verdicts = metadata_verdicts(&db).unwrap();
 		drop(db);

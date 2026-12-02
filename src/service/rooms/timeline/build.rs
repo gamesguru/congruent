@@ -164,6 +164,7 @@ pub async fn build_and_append_pdu_tracked(
 				advance_current_state: false,
 				was_joined_before_state_install: None,
 				mtxdb_prewritten: *pdu.kind() == TimelineEventType::RoomCreate,
+				keys_pinned: false,
 			},
 		)
 		.boxed()

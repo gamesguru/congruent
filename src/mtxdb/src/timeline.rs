@@ -188,7 +188,7 @@ impl TimelineAdapter {
 		let scope = room_scope_id(room_id);
 		let page = topo.page(&scope, cursor, forward, limit.min(PAGE_SIZE))?;
 		let wanted: HashSet<_> = page.entries.iter().map(|key| key.event_node_id).collect();
-		let stream_orderings = Self::stream_orderings_for(&stream, &scope, &wanted)?;
+		let stream_orderings = Self::stream_orderings_for(&stream, &scope, &wanted, forward)?;
 		let entries = self.resolve_entries(page.entries, &stream_orderings)?;
 		Ok(TimelinePage { entries, next_cursor: page.next_cursor })
 	}
@@ -236,11 +236,15 @@ impl TimelineAdapter {
 		>,
 		scope: &[u8; 16],
 		wanted: &HashSet<[u8; 16]>,
+		forward: bool,
 	) -> Result<HashMap<[u8; 16], i64>, StorageError> {
 		let mut found = HashMap::with_capacity(wanted.len());
 		let mut cursor = None;
+		// Read the stream in the same direction as the topology page. Reverse
+		// pages (latest/recovery) then find their newest entries immediately
+		// instead of walking the room's whole history from the oldest row.
 		while found.len() < wanted.len() {
-			let page = stream.page(scope, cursor.as_ref(), true, PAGE_SIZE)?;
+			let page = stream.page(scope, cursor.as_ref(), forward, PAGE_SIZE)?;
 			for key in page.entries {
 				if wanted.contains(&key.event_node_id) {
 					found.insert(key.event_node_id, key.stream_ordering);

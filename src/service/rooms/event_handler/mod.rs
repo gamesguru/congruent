@@ -202,8 +202,11 @@ impl crate::Service for Service {
 
 	async fn worker(self: Arc<Self>) -> Result<()> {
 		// The first pass runs soon after startup so a restart does not delay
-		// evidence that was recorded just before it.
+		// evidence that was recorded just before it. It ignores persisted
+		// per-entry backoff: the in-memory wake set is empty after a restart,
+		// but the queue and key store still hold evidence from before it.
 		let mut delay = Duration::from_secs(10);
+		let mut initial_pass = true;
 		loop {
 			let interrupt = self.interrupt.notified();
 			let wake = self.wake.notified();
@@ -225,9 +228,13 @@ impl crate::Service for Service {
 				)
 			});
 
-			if let Err(error) = self.retry_deferred_pins(wake_origins.as_ref()).await {
+			if let Err(error) = self
+				.retry_deferred_pins(wake_origins.as_ref(), initial_pass)
+				.await
+			{
 				debug_warn!("Deferred key-pin retry pass failed: {error}");
 			}
+			initial_pass = false;
 		}
 
 		Ok(())

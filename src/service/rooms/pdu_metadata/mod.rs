@@ -472,8 +472,19 @@ impl Service {
 			self.services.short.leanevent_cache.invalidate(event_id);
 		}
 		self.db.mark_events_rejected(event_ids, reason)?;
-		for &event_id in event_ids {
-			self.release_pins_if_permanent(event_id)?;
+		// Read the resulting verdicts in one batch; only permanently rejected
+		// events need a pin release, so the common retryable case performs no
+		// per-event storage reads here.
+		let verdicts = self.db.get_verdicts(event_ids.iter().copied())?;
+		for (&event_id, verdict) in event_ids.iter().zip(verdicts) {
+			let permanent = verdict
+				.and_then(|value| value.rejection)
+				.is_some_and(|code| !RejectionCode::from_u8(code).is_retryable());
+			if permanent
+				&& let Err(error) = self.services.server_keys.release_event_keys_now(event_id)
+			{
+				warn!(%event_id, "Failed to release keys of permanently rejected event: {error}");
+			}
 		}
 		Ok(())
 	}

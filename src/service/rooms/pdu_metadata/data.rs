@@ -163,11 +163,9 @@ impl Data {
 			ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
 			"verdict update committed"
 		);
-		// Every accepted event clears its (usually absent) rejection, so skip
-		// the flag lookups and transaction when nothing changed.
-		if !changed {
-			return Ok(());
-		}
+		// Refresh derived flags even when the verdict bytes did not change. The
+		// previous refresh is best-effort and may have failed transiently, so a
+		// no-op verdict update is still the caller's chance to repair them.
 		let flags_started = std::time::Instant::now();
 		if let Err(error) = self.refresh_room_flags(event_id) {
 			warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");

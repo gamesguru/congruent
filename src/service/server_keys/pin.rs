@@ -192,6 +192,15 @@ async fn event_key_pins(
 	}
 
 	// The bound bodies; the retained alternatives are added by the search.
+	// Apply the event-time validity and retirement policy here too: a record
+	// that is merely unexpired now must not be used for an event outside its
+	// validity window just because it is the current binding.
+	let event_ts = json
+		.get("origin_server_ts")
+		.and_then(slipstream::json::Value::as_i64)
+		.and_then(|ts| u64::try_from(ts).ok())
+		.map(slipstream::MilliSecondsSinceUnixEpoch);
+	let validity_policy = super::get::validity_policy_for_version(room_version);
 	let mut bound = PubKeyMap::new();
 	for (origin, key_ids) in &required {
 		for key_id in key_ids {
@@ -205,6 +214,17 @@ async fn event_key_pins(
 						err!(Database("Failed to read signing key of {origin}: {error}"))
 					})?
 					.filter(|key| !key.is_evicted())
+					.filter(|key| {
+						let Some(event_ts) = event_ts else {
+							return false;
+						};
+						match key.retirement_ts() {
+							| Some(expired_ts) => event_ts.0 <= expired_ts,
+							| None =>
+								validity_policy != super::get::ValidUntilPolicy::Enforce
+									|| key.valid_until_ts >= event_ts.0,
+						}
+					})
 					.map(|key| slipstream::sswire::Base64::new(key.key))
 			};
 			if let Some(body) = body {

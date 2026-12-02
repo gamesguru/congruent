@@ -16,16 +16,9 @@ pub(crate) fn with_event_id(event_id: &[u8], body: Vec<u8>) -> Result<Vec<u8>> {
 	let quoted = codec::to_string(&Value::String(event_id.to_owned()));
 	let field = format!(r#""event_id":{quoted}"#);
 
-	// Server-written bodies are compact and skip the parse below. An imported
-	// body cannot contain this: from room version 3 the ID is the event's hash,
-	// so no part of the event can quote it. Callers parse the body next.
-	if body
-		.windows(field.len())
-		.any(|window| window == field.as_bytes())
-	{
-		return Ok(body);
-	}
-
+	// Always parse before trusting an embedded `event_id`. A nested field (for
+	// example `content.m.relates_to.event_id`) can quote the same ID while the
+	// top-level field is missing or names a different event.
 	let parsed = Value::parse_bytes(&body)
 		.map_err(|error| err!(Database("Stored event {event_id} is not valid JSON: {error}")))?;
 	let Value::Object(object) = parsed else {
@@ -89,5 +82,11 @@ mod tests {
 		with_event_id(b"$mine", br#"{"event_id":7}"#.to_vec()).unwrap_err();
 		with_event_id(b"$mine", b"[]".to_vec()).unwrap_err();
 		with_event_id(b"$mine", b"not json".to_vec()).unwrap_err();
+	}
+
+	#[test]
+	fn a_nested_matching_id_does_not_hide_a_different_top_level_id() {
+		let body = br#"{"event_id":"$other","content":{"m.relates_to":{"event_id":"$mine"}}}"#;
+		with_event_id(b"$mine", body.to_vec()).unwrap_err();
 	}
 }

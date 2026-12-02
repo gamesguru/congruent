@@ -740,6 +740,9 @@ async fn join_room_by_id_helper_remote_process(
 			info!(%sender_user, %room_id, "Join completed while send_join response was being validated");
 			return Ok(());
 		},
+		| Ok(membership) if membership.membership == MembershipState::Ban => {
+			return Err!(Request(Forbidden("This user is banned from the room and cannot join")));
+		},
 		| Ok(_) => (),
 		| Err(error) if error.is_not_found() => (),
 		| Err(error) => return Err(error),
@@ -1102,6 +1105,7 @@ async fn join_room_by_id_helper_remote_process(
 			advance_current_state: false,
 			was_joined_before_state_install: Some((sender_user, was_joined_before_state_install)),
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		},
 	))
 	.await?;

@@ -254,7 +254,9 @@ def inspect_room_file(
                 and not row.get("outlier")
                 and not row.get("rejected")
             )
-            flags["outlier"] += int(bool(row.get("outlier")))
+            # The importer stores rejected events as outliers even when the
+            # source row did not carry the outlier flag.
+            flags["outlier"] += int(bool(row.get("outlier")) or bool(row.get("rejected")))
             flags["rejected"] += int(bool(row.get("rejected")))
             flags["soft-failed"] += int(bool(row.get("soft_failed")))
             if row.get("rejected"):

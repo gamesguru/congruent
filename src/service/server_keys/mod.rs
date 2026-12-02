@@ -60,6 +60,12 @@ const MSC4499_PROMOTION_WINDOW_MS: u64 = 604_800_000;
 /// this only reclaims its space and its share of the pending limits.
 const PENDING_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 
+/// Minimum interval between forced rollover refreshes for the same
+/// origin/key. Signature failures are attacker-triggerable, and a successful
+/// refresh clears the fetch backoff, so without this a stream of forged
+/// requests would cause one outbound key request each.
+const ROLLOVER_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
 pub struct Service {
 	interrupt: Notify,
 	keypair: Box<Ed25519KeyPair>,
@@ -72,6 +78,10 @@ pub struct Service {
 	/// Uses MutexMap (same pattern as resolver) — concurrent calls for the
 	/// same server serialize on the mutex; the second caller re-checks cache.
 	fetching: MutexMap<OwnedServerName, ()>,
+	/// Last forced rollover refresh attempt per origin and key ID. Limits how
+	/// often a failed signature can trigger an outbound key fetch.
+	rollover_refresh:
+		RwLock<BTreeMap<(OwnedServerName, OwnedServerSigningKeyId), std::time::Instant>>,
 	/// Parsed key-body and retirement evidence from retained signed payloads.
 	/// Invalidated whenever a new payload is committed for that origin.
 	key_history: Arc<StdRwLock<get::KeyHistoryCache>>,
@@ -160,6 +170,7 @@ impl crate::Service for Service {
 			minimum_valid,
 			fetch_backoff: RwLock::new(BTreeMap::new()),
 			fetching: MutexMap::new(),
+			rollover_refresh: RwLock::new(BTreeMap::new()),
 			key_history: Arc::new(StdRwLock::new(get::KeyHistoryCache::default())),
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),

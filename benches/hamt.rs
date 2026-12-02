@@ -349,10 +349,12 @@ fn bench_store_prefetch(measure_iters: bool) {
 					.reads
 					.saturating_add(mtxdb.operation_stats().reads.saturating_sub(reads_before));
 				let stats = pool.stats();
-				point.get_many_calls = stats.get_many_calls;
-				point.runs = stats.read_many_runs;
-				point.span_bytes = stats.read_many_span_bytes;
-				point.prefetch_bytes = stats.read_plan_prefetch_bytes;
+				point.get_many_calls = point.get_many_calls.saturating_add(stats.get_many_calls);
+				point.runs = point.runs.saturating_add(stats.read_many_runs);
+				point.span_bytes = point.span_bytes.saturating_add(stats.read_many_span_bytes);
+				point.prefetch_bytes = point
+					.prefetch_bytes
+					.saturating_add(stats.read_plan_prefetch_bytes);
 
 				pool.evict_resident_caches();
 				pool.reset_stats();
@@ -371,10 +373,15 @@ fn bench_store_prefetch(measure_iters: bool) {
 					.reads
 					.saturating_add(mtxdb.operation_stats().reads.saturating_sub(reads_before));
 				let stats = pool.stats();
-				collect.get_many_calls = stats.get_many_calls;
-				collect.runs = stats.read_many_runs;
-				collect.span_bytes = stats.read_many_span_bytes;
-				collect.prefetch_bytes = stats.read_plan_prefetch_bytes;
+				collect.get_many_calls =
+					collect.get_many_calls.saturating_add(stats.get_many_calls);
+				collect.runs = collect.runs.saturating_add(stats.read_many_runs);
+				collect.span_bytes = collect
+					.span_bytes
+					.saturating_add(stats.read_many_span_bytes);
+				collect.prefetch_bytes = collect
+					.prefetch_bytes
+					.saturating_add(stats.read_plan_prefetch_bytes);
 			}
 
 			for (mode, sample) in [("sequential", &point), ("collect", &collect)] {
@@ -384,10 +391,19 @@ fn bench_store_prefetch(measure_iters: bool) {
 					 get_many={:<5} runs={:<5} span={:<10} prefetch={:<10}",
 					sample.elapsed.as_secs_f64() * 1_000_000.0 / f64::from(samples),
 					sample.reads.checked_div(u64::from(samples)).unwrap_or(0),
-					sample.get_many_calls,
-					sample.runs,
-					sample.span_bytes,
-					sample.prefetch_bytes,
+					sample
+						.get_many_calls
+						.checked_div(u64::from(samples))
+						.unwrap_or(0),
+					sample.runs.checked_div(u64::from(samples)).unwrap_or(0),
+					sample
+						.span_bytes
+						.checked_div(u64::from(samples))
+						.unwrap_or(0),
+					sample
+						.prefetch_bytes
+						.checked_div(u64::from(samples))
+						.unwrap_or(0),
 				);
 			}
 		}

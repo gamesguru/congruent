@@ -1965,6 +1965,7 @@ async fn append_pdu_takes_insert_lock_before_writing_body() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		},
 	);
 	let mut append = pin!(append);
@@ -2063,6 +2064,7 @@ async fn failed_timeline_insert_leaves_no_extremity_or_reference() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		})
 		.await;
 	result.expect_err("the corrupt head must fail the append");
@@ -2107,6 +2109,7 @@ async fn failed_timeline_insert_leaves_no_extremity_or_reference() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		})
 		.await;
 	assert!(result.is_ok(), "redelivery after the failed insert: {result:?}");
@@ -2269,6 +2272,7 @@ async fn redelivery_after_the_timeline_row_repairs_the_missing_writes() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		})
 		.await;
 	assert!(result.is_ok(), "redelivery after the row: {result:?}");
@@ -2325,6 +2329,7 @@ async fn redelivery_after_the_state_root_restores_the_gate() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		})
 		.await;
 	assert!(result.is_ok(), "first append: {result:?}");
@@ -2361,6 +2366,7 @@ async fn redelivery_after_the_state_root_restores_the_gate() {
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		})
 		.await;
 	assert!(result.is_ok(), "redelivery after the state root: {result:?}");

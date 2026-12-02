@@ -183,67 +183,107 @@ fn signed_payload_digest(raw: &Raw<ServerSigningKeys>) -> Option<[u8; 32]> {
 	Some(Sha256::digest(canonical.as_bytes()).into())
 }
 
-fn select_historical_payloads(
-	payloads: Vec<Raw<ServerSigningKeys>>,
-	requested_key_ids: &[&slipstream::ServerSigningKeyId],
-) -> Vec<Raw<ServerSigningKeys>> {
-	type BodyIdentity = (Vec<u8>, Vec<u8>);
+/// Select the historical payloads for every requested key in one pass over the
+/// retained history. The batch notary endpoint can request many keys for the
+/// same server; scanning and parsing the history once per key makes it scale as
+/// keys x history.
+fn select_historical_payloads_by_key(
+	payloads: &[Raw<ServerSigningKeys>],
+	requested_key_ids: &HashSet<&slipstream::ServerSigningKeyId>,
+) -> std::collections::HashMap<slipstream::OwnedServerSigningKeyId, Vec<Raw<ServerSigningKeys>>> {
 	type Candidate = (u64, [u8; 32], Raw<ServerSigningKeys>);
+	type PerKey = BTreeMap<Vec<u8>, Candidate>;
 
-	let mut active: BTreeMap<BodyIdentity, Candidate> = BTreeMap::new();
-	let mut retired: BTreeMap<BodyIdentity, (u64, [u8; 32], Raw<ServerSigningKeys>)> =
-		BTreeMap::new();
+	let wanted: HashSet<&str> = requested_key_ids
+		.iter()
+		.map(|key_id| key_id.as_str())
+		.collect();
+	let mut active: std::collections::HashMap<slipstream::OwnedServerSigningKeyId, PerKey> =
+		std::collections::HashMap::new();
+	let mut retired: std::collections::HashMap<slipstream::OwnedServerSigningKeyId, PerKey> =
+		std::collections::HashMap::new();
 	for raw in payloads {
 		let keys: ServerSigningKeys = match raw.deserialize() {
 			| Ok(keys) => keys,
 			| Err(_) => continue,
 		};
-		let Some(digest) = signed_payload_digest(&raw) else {
+		let Some(digest) = signed_payload_digest(raw) else {
 			continue;
 		};
-		for key_id in requested_key_ids {
-			let key_id_bytes = key_id.as_str().as_bytes().to_vec();
-			if let Some(key) = keys.verify_keys.get(*key_id) {
-				let identity = (key_id_bytes.clone(), key.key.as_bytes().to_vec());
-				let rank = (keys.valid_until_ts.0, digest, raw.clone());
-				let replace = active.get(&identity).is_none_or(|(valid, best_digest, _)| {
-					rank.0 > *valid || (rank.0 == *valid && rank.1 < *best_digest)
-				});
-				if replace {
-					active.insert(identity, rank);
-				}
+		for (key_id, key) in &keys.verify_keys {
+			if !wanted.contains(key_id.as_str()) {
+				continue;
 			}
-			if let Some(key) = keys.old_verify_keys.get(*key_id) {
-				let identity = (key_id_bytes, key.key.as_bytes().to_vec());
-				let rank = (key.expired_ts.0, digest, raw.clone());
-				let replace = retired
-					.get(&identity)
+			let rank = (keys.valid_until_ts.0, digest, raw.clone());
+			let entries = active.entry(key_id.clone()).or_default();
+			let replace =
+				entries
+					.get(key.key.as_bytes())
+					.is_none_or(|(valid, best_digest, _)| {
+						rank.0 > *valid || (rank.0 == *valid && rank.1 < *best_digest)
+					});
+			if replace {
+				entries.insert(key.key.as_bytes().to_vec(), rank);
+			}
+		}
+		for (key_id, key) in &keys.old_verify_keys {
+			if !wanted.contains(key_id.as_str()) {
+				continue;
+			}
+			let rank = (key.expired_ts.0, digest, raw.clone());
+			let entries = retired.entry(key_id.clone()).or_default();
+			let replace =
+				entries
+					.get(key.key.as_bytes())
 					.is_none_or(|(expired, best_digest, _)| {
 						rank.0 > *expired || (rank.0 == *expired && rank.1 < *best_digest)
 					});
-				if replace {
-					retired.insert(identity, rank);
-				}
+			if replace {
+				entries.insert(key.key.as_bytes().to_vec(), rank);
 			}
 		}
 	}
 
-	let mut ordered = Vec::new();
-	for (body, (_, _, raw)) in active {
-		ordered.push((body, false, raw));
-	}
-	for (body, (_, _, raw)) in retired {
-		ordered.push((body, true, raw));
-	}
-	ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-	let mut selected = Vec::new();
-	let mut seen = HashSet::new();
-	for (_, _, raw) in ordered {
-		if let Some(digest) = signed_payload_digest(&raw)
-			&& seen.insert(digest)
-		{
-			selected.push(raw);
+	let mut selected = std::collections::HashMap::new();
+	for (key_id, active) in active {
+		let mut ordered: Vec<(Vec<u8>, bool, Raw<ServerSigningKeys>)> = active
+			.into_iter()
+			.map(|(body, (_, _, raw))| (body, false, raw))
+			.collect();
+		if let Some(retired) = retired.remove(&key_id) {
+			ordered.extend(
+				retired
+					.into_iter()
+					.map(|(body, (_, _, raw))| (body, true, raw)),
+			);
 		}
+		ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+		let mut seen = HashSet::new();
+		let ordered = ordered
+			.into_iter()
+			.filter_map(|(_, _, raw)| {
+				let digest = signed_payload_digest(&raw)?;
+				seen.insert(digest).then_some(raw)
+			})
+			.collect();
+		selected.insert(key_id, ordered);
+	}
+	// A key that only appears as retired still needs its historical payloads.
+	for (key_id, retired) in retired {
+		let mut ordered: Vec<(Vec<u8>, Raw<ServerSigningKeys>)> = retired
+			.into_iter()
+			.map(|(body, (_, _, raw))| (body, raw))
+			.collect();
+		ordered.sort_by(|left, right| left.0.cmp(&right.0));
+		let mut seen = HashSet::new();
+		let ordered = ordered
+			.into_iter()
+			.filter_map(|(_, raw)| {
+				let digest = signed_payload_digest(&raw)?;
+				seen.insert(digest).then_some(raw)
+			})
+			.collect();
+		selected.insert(key_id, ordered);
 	}
 	selected
 }
@@ -331,22 +371,26 @@ async fn get_signing_keys_for(
 					// The fetch may have refreshed the stored payload (for example
 					// `valid_until_ts`) without changing the key maps. Re-read it so
 					// the selection below compares against what is actually stored.
-					if let Ok(payloads) =
-						services.server_keys.signed_payloads_for(server_name).await
-					{
-						let preferred = services
-							.server_keys
-							.live_direct_signed_payload_for(server_name)
-							.await?;
-						if let Some(raw) = select_retained_payload(
-							payloads,
-							minimum_valid_until_ts,
-							requested_key_ids,
-							preferred,
-						) {
-							raw_server_key = Some(raw);
-						}
-					}
+					let retained =
+						match services.server_keys.signed_payloads_for(server_name).await {
+							| Ok(payloads) => {
+								let preferred = services
+									.server_keys
+									.live_direct_signed_payload_for(server_name)
+									.await?;
+								select_retained_payload(
+									payloads,
+									minimum_valid_until_ts,
+									requested_key_ids,
+									preferred,
+								)
+							},
+							| Err(_) => None,
+						};
+					// If retained history declined the response (for example because
+					// its quota is full), serve the freshly fetched signed payload
+					// rather than the stale selection or a NotFound.
+					raw_server_key = retained.or(Some(new_keys));
 				},
 				| Err(e) => conduwuit::warn!("add_signing_keys failed for {server_name}: {e}"),
 			},
@@ -423,6 +467,20 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 				));
 			}
 		}
+		let historical_keys: HashSet<&slipstream::ServerSigningKeyId> = requests
+			.iter()
+			.filter(|(_, _, include_historical)| *include_historical)
+			.filter_map(|(key_id, ..)| *key_id)
+			.collect();
+		let historical = if historical_keys.is_empty() {
+			std::collections::HashMap::new()
+		} else {
+			match services.server_keys.signed_payloads_for(server_name).await {
+				| Ok(retained) => select_historical_payloads_by_key(&retained, &historical_keys),
+				| Err(_) => std::collections::HashMap::new(),
+			}
+		};
+
 		let mut seen = HashSet::new();
 		for (key_id, minimum_valid_until_ts, include_historical) in requests {
 			let requested_key_ids = key_id.into_iter().collect::<Vec<_>>();
@@ -438,9 +496,24 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 				payloads.push(server_key);
 			}
 			if include_historical {
-				if let Ok(retained) = services.server_keys.signed_payloads_for(server_name).await
+				// Native key retention is authoritative: an evicted requested key
+				// must not be resurrected from an older retained payload.
+				let mut retained_requested = true;
+				for key_id in &requested_key_ids {
+					if !services
+						.server_keys
+						.verify_key_exists(server_name, key_id)
+						.await
+					{
+						retained_requested = false;
+						break;
+					}
+				}
+				if retained_requested
+					&& let Some(key_id) = key_id
+					&& let Some(selected) = historical.get(key_id)
 				{
-					payloads.extend(select_historical_payloads(retained, &requested_key_ids));
+					payloads.extend(selected.iter().cloned());
 				}
 			}
 			for payload in payloads {
@@ -452,8 +525,9 @@ pub(crate) async fn get_remote_server_keys_batch_route(
 				}
 				match sign_signing_keys(&services, &payload).await {
 					| Ok(signed_key) => response_keys.push(signed_key),
-					| Err(e) =>
-						conduwuit::warn!("Failed to sign server keys for {server_name}: {e}"),
+					| Err(e) => {
+						conduwuit::warn!("Failed to sign server keys for {server_name}: {e}");
+					},
 				}
 			}
 		}

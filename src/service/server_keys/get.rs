@@ -2,6 +2,7 @@ use std::{
 	borrow::Borrow,
 	collections::{BTreeSet, HashMap},
 	sync::Arc,
+	time::{Duration, Instant},
 };
 
 use conduwuit::{Err, Result, debug_error, debug_warn, err, implement, trace, warn};
@@ -917,6 +918,29 @@ pub async fn refresh_active_verify_key(
 	origin: &ServerName,
 	key_id: &ServerSigningKeyId,
 ) -> Result<VerifyKey> {
+	// A failed signature is attacker-controlled. Rate-limit the forced refresh
+	// per origin/key so sequential forged requests cannot cause one outbound
+	// key fetch each (a successful refresh clears the fetch backoff).
+	let refresh_key = (origin.to_owned(), key_id.to_owned());
+	{
+		let now = Instant::now();
+		let mut refreshes = self.rollover_refresh.write().await;
+		refreshes.retain(|_, last| now.duration_since(*last) < Duration::from_hours(1));
+		if refreshes
+			.get(&refresh_key)
+			.is_some_and(|last| now.duration_since(*last) < super::ROLLOVER_REFRESH_COOLDOWN)
+		{
+			return Err!(Request(NotFound("signing-key rollover refresh is cooling down")));
+		}
+		refreshes.insert(refresh_key.clone(), now);
+		while refreshes.len() > 4096 {
+			let Some(evict) = refreshes.keys().find(|key| **key != refresh_key).cloned() else {
+				break;
+			};
+			refreshes.remove(&evict);
+		}
+	}
+
 	if self.services.server.config.only_query_trusted_key_servers {
 		return self
 			.get_active_verify_key_from_notaries(origin, key_id)

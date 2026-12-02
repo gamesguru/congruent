@@ -744,6 +744,7 @@ impl Service {
 					advance_current_state: false,
 					was_joined_before_state_install: None,
 					mtxdb_prewritten: false,
+					keys_pinned: false,
 				},
 			)
 			.await?;

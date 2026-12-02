@@ -376,6 +376,7 @@ impl Service {
 	pub(super) async fn retry_deferred_pins(
 		&self,
 		wake_origins: Option<&std::collections::BTreeSet<String>>,
+		initial_pass: bool,
 	) -> Result<()> {
 		let now = MilliSecondsSinceUnixEpoch::now().0;
 		let mut due_events = Vec::new();
@@ -384,13 +385,12 @@ impl Service {
 			let mut stream = self.db.deferred_pins.stream::<'_, String, DeferredPin>();
 			while let Some(item) = stream.next().await {
 				match item {
-					| Ok((key, record)) if retry_due(&record, now, wake_origins) => {
+					| Ok((key, record)) if retry_due(&record, now, wake_origins, initial_pass) =>
 						if record.kind == KIND_RELEASE {
 							due_releases.push((key, record));
 						} else {
 							due_events.push((key, record));
-						}
-					},
+						},
 					| Ok(_) => (),
 					| Err(error) => warn!("Failed to read deferred key-pin entry: {error}"),
 				}
@@ -405,7 +405,7 @@ impl Service {
 		// their existing deadline and FIFO position. Releases have no signing
 		// origins, so a wake never names them.
 		for (key, record) in due_events.iter().skip(MAX_RETRIES_PER_PASS) {
-			if should_make_due(record, now, wake_origins) {
+			if should_make_due(record, now, wake_origins, initial_pass) {
 				self.make_due(key, record.clone(), now);
 			}
 		}
@@ -850,7 +850,7 @@ impl Service {
 			.pdu_metadata
 			.is_event_permanently_rejected(event_id)
 		{
-			| Ok(true) =>
+			| Ok(true) => {
 				if let Err(error) = self
 					.release_unneeded_pins(event_id, self.event_room_id(event_id).as_ref())
 					.await
@@ -860,7 +860,8 @@ impl Service {
 						"Failed to release keys of rejected deferred event; keeping it: {error}"
 					);
 					return false;
-				},
+				}
+			},
 			| Ok(false) => (),
 			| Err(error) => {
 				warn!(
@@ -1043,8 +1044,9 @@ fn should_make_due(
 	record: &DeferredPin,
 	now: u64,
 	wake_origins: Option<&std::collections::BTreeSet<String>>,
+	initial_pass: bool,
 ) -> bool {
-	record.next_ms > now && woke_for_entry(record, wake_origins)
+	record.next_ms > now && (initial_pass || woke_for_entry(record, wake_origins))
 }
 
 /// Whether an entry is due in this pass. `next_ms` governs the normal timer;
@@ -1054,8 +1056,12 @@ fn retry_due(
 	record: &DeferredPin,
 	now: u64,
 	wake_origins: Option<&std::collections::BTreeSet<String>>,
+	initial_pass: bool,
 ) -> bool {
-	record.next_ms <= now
+	// After a restart the wake set is empty but the persisted queue and key
+	// evidence are not, so the first pass bypasses entry backoff once.
+	initial_pass
+		|| record.next_ms <= now
 		|| (woke_for_entry(record, wake_origins)
 			&& record.last_ms.saturating_add(MIN_FORCED_RETRY_MS) <= now)
 }
@@ -1239,7 +1245,10 @@ mod tests {
 			1
 		);
 
-		event_handler.retry_deferred_pins(None).await.unwrap();
+		event_handler
+			.retry_deferred_pins(None, false)
+			.await
+			.unwrap();
 		assert_eq!(
 			event_handler.db.deferred_pins.raw_entries().unwrap().len(),
 			1,
@@ -1253,7 +1262,10 @@ mod tests {
 			1
 		);
 
-		event_handler.retry_deferred_pins(None).await.unwrap();
+		event_handler
+			.retry_deferred_pins(None, false)
+			.await
+			.unwrap();
 		assert!(
 			event_handler
 				.db
@@ -1363,7 +1375,10 @@ mod tests {
 			.unwrap();
 		event_handler.defer_pin_release(&event_id).unwrap();
 
-		event_handler.retry_deferred_pins(None).await.unwrap();
+		event_handler
+			.retry_deferred_pins(None, false)
+			.await
+			.unwrap();
 		assert!(
 			event_handler
 				.db
@@ -1562,14 +1577,14 @@ mod tests {
 		let signer: BTreeSet<String> = ["signer.example".to_owned()].into();
 
 		// A future entry the wake named is brought forward.
-		assert!(should_make_due(&record, 50_000, Some(&signer)));
+		assert!(should_make_due(&record, 50_000, Some(&signer), false));
 		// An entry already due keeps its deadline and FIFO position.
 		record.next_ms = 40_000;
-		assert!(!should_make_due(&record, 50_000, Some(&signer)));
+		assert!(!should_make_due(&record, 50_000, Some(&signer), false));
 		// A future entry the wake did not name is left alone.
 		record.next_ms = 100_000;
 		let other: BTreeSet<String> = ["other.example".to_owned()].into();
-		assert!(!should_make_due(&record, 50_000, Some(&other)));
+		assert!(!should_make_due(&record, 50_000, Some(&other), false));
 	}
 
 	#[test]
@@ -1615,15 +1630,15 @@ mod tests {
 		let other_origin: BTreeSet<String> = ["other.example".to_owned()].into();
 
 		// Not due by time, but a wake for its origin bypasses the deadline.
-		assert!(retry_due(&record, 50_000, Some(&its_origin)));
+		assert!(retry_due(&record, 50_000, Some(&its_origin), false));
 		// A wake for a different server must not retry it.
-		assert!(!retry_due(&record, 50_000, Some(&other_origin)));
+		assert!(!retry_due(&record, 50_000, Some(&other_origin), false));
 		// The floor stops repeated wakes from retrying the same entry.
 		record.last_ms = 40_000;
-		assert!(!retry_due(&record, 50_000, Some(&its_origin)));
+		assert!(!retry_due(&record, 50_000, Some(&its_origin), false));
 		assert!(record.last_ms + MIN_FORCED_RETRY_MS > 50_000);
 		// The normal schedule still applies without a wake.
-		assert!(retry_due(&record, 100_000, None));
+		assert!(retry_due(&record, 100_000, None, false));
 	}
 
 	#[test]
@@ -1646,9 +1661,9 @@ mod tests {
 		let signer: BTreeSet<String> = ["signer.example".to_owned()].into();
 		let relay: BTreeSet<String> = ["relay.example".to_owned()].into();
 
-		assert!(retry_due(&record, 50_000, Some(&signer)));
+		assert!(retry_due(&record, 50_000, Some(&signer), false));
 		// The supplier's key update is not the evidence this event needs.
-		assert!(!retry_due(&record, 50_000, Some(&relay)));
+		assert!(!retry_due(&record, 50_000, Some(&relay), false));
 	}
 
 	#[test]

@@ -95,21 +95,19 @@ where
 		return Ok((Vec::new(), HashMap::new(), None, false));
 	}
 
-	// Gap-fill requests must go to servers with a direct reason to have this
-	// event: the transaction origin or the event's sender. Asking every room
-	// member causes unrelated servers (including test origins that only joined
-	// the room) to be probed for history they never served.
-	let mut servers = Vec::with_capacity(2);
-	if !self.services.globals.server_is_ours(origin) {
-		servers.push(origin.to_owned());
-	}
-	if let Some(sender_server) = event_sender_server {
-		if !self.services.globals.server_is_ours(sender_server)
-			&& !servers.contains(&sender_server.to_owned())
-		{
-			servers.push(sender_server.to_owned());
-		}
-	}
+	// Prefer servers with a direct reason to have this event (the transaction
+	// origin, then the event's sender), followed by the configured
+	// trusted/room-member fallback list. The helper injects both direct servers
+	// first, so a healthy origin still wins without leaving a relay-only gap
+	// unresolvable when that origin cannot serve history.
+	let servers = self
+		.build_federation_server_list_with_sender(
+			room_id,
+			origin,
+			event_sender_server,
+			self.services.server.config.federation_fallback_room_servers,
+		)
+		.await;
 
 	let earliest: Vec<OwnedEventId> = self
 		.services

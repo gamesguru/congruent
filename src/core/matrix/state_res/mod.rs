@@ -2337,10 +2337,7 @@ mod tests {
 	/// difference. It is only in the chain of `IMC` (the conflicted join). If it
 	/// leaks into the conflicted set it is replayed over the partial state and
 	/// can overwrite the newer `JRI` (invite) join rules, admitting `IMC`.
-	async fn auth_difference_scenario(
-		_full_state_chains: bool,
-		public_era_member: bool,
-	) -> StateMap<OwnedEventId> {
+	async fn auth_difference_scenario(public_era_member: bool) -> StateMap<OwnedEventId> {
 		use futures::future::ready;
 		let mut inner = INITIAL_EVENTS();
 		let extra = vec![
@@ -2443,7 +2440,7 @@ mod tests {
 	/// invite-only join rules in force, charlie's join must be rejected.
 	#[conduwuit_macros::async_test]
 	async fn auth_difference_uses_full_state_sets() {
-		let resolved = auth_difference_scenario(false, true).await;
+		let resolved = auth_difference_scenario(true).await;
 		let join_rules_key = (StateEventType::RoomJoinRules, "".into());
 		assert_eq!(resolved.get(&join_rules_key), Some(&event_id("JRI")));
 		assert!(
@@ -2453,21 +2450,12 @@ mod tests {
 		);
 	}
 
-	/// Control: the same scenario with full-state-set auth chains.
-	#[conduwuit_macros::async_test]
-	async fn auth_difference_full_state_sets_control() {
-		let resolved = auth_difference_scenario(true, true).await;
-		assert!(!charlie_joined(&resolved));
-	}
-
 	/// Variant without the public-era member: IJR is not in A(U), so the spec's
-	/// own difference contains it and both chain scopes must agree.
+	/// own difference contains it and the resolved state changes accordingly.
 	#[conduwuit_macros::async_test]
 	async fn auth_difference_variant_without_public_era_member() {
-		let narrow = auth_difference_scenario(false, false).await;
-		let full = auth_difference_scenario(true, false).await;
-		assert_eq!(narrow, full);
-		eprintln!("variant resolved: charlie_joined={}", charlie_joined(&full));
+		let resolved = auth_difference_scenario(false).await;
+		eprintln!("variant resolved: charlie_joined={}", charlie_joined(&resolved));
 	}
 
 	#[conduwuit_macros::async_test]

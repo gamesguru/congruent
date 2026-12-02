@@ -472,6 +472,7 @@ async fn knock_room_helper_local(
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		},
 	))
 	.await?;
@@ -711,6 +712,7 @@ async fn knock_room_helper_remote(
 			advance_current_state: false,
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		},
 	))
 	.await?;

@@ -27,6 +27,7 @@ struct Data {
 	shorteventid_shortprevevents: Arc<Map>,
 	mtxdb_events: conduwuit_mtxdb::events::EventAdapter,
 	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
+	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
 }
 
 struct Services {
@@ -43,6 +44,9 @@ impl crate::Service for Service {
 				shorteventid_shortprevevents: args.db["shorteventid_shortprevevents"].clone(),
 				mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
 				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
+					args.mtxdb.clone(),
+				),
+				mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter::new(
 					args.mtxdb.clone(),
 				),
 			},
@@ -467,6 +471,34 @@ pub async fn remove_outlier(&self, event_id: &EventId, room_id: Option<&RoomId>)
 		.await
 	{
 		self.db.eventid_metadata.remove(event_id.as_bytes());
+		// The event body and its auth edges remain in mtxdb, so they could still
+		// be loaded as authorization context. Record an authoritative permanent
+		// rejection before releasing the pins that would otherwise keep those
+		// keys verifiable.
+		let rejection = rooms::pdu_metadata::RejectionCode::AuthCheckFailed;
+		self.services.short.leanevent_cache.invalidate(event_id);
+		if let Err(error) = self
+			.db
+			.mtxdb_verdicts
+			.update(event_id.as_bytes(), |verdict| {
+				if verdict.rejection.is_none_or(|old| {
+					rooms::pdu_metadata::RejectionCode::from_u8(old).is_retryable()
+				}) {
+					verdict.rejection = Some(rejection.to_u8());
+				}
+			}) {
+			warn!(?error, %event_id, "Failed to record rejection for purged outlier");
+		} else if let Some(room_id) = room_id
+			&& let Ok(Some(verdict)) = self.db.mtxdb_verdicts.get(event_id.as_bytes())
+		{
+			if let Err(error) = self.db.mtxdb_room_flags.refresh_verdict_flags(
+				room_id.as_bytes(),
+				event_id.as_bytes(),
+				Some(&verdict),
+			) {
+				warn!(?error, %event_id, "Failed to refresh flags for purged outlier");
+			}
+		}
 		if let Err(error) = self
 			.services
 			.server_keys

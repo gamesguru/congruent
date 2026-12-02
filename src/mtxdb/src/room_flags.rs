@@ -76,6 +76,9 @@ impl RoomFlagsAdapter {
 		if outlier {
 			changes.push(FlagChange::set(short_id, Flag::Outlier));
 			changes.push(FlagChange::clear(short_id, Flag::Timeline));
+		} else {
+			changes.push(FlagChange::clear(short_id, Flag::Outlier));
+			changes.push(FlagChange::set(short_id, Flag::Timeline));
 		}
 		changes.extend(verdict_flag_changes(short_id, verdict.as_ref()));
 		self.update(room_id, &changes)?;

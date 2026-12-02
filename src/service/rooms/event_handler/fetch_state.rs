@@ -116,11 +116,12 @@ where
 		("consecutive_picks", 100.0),
 	];
 
-	let (state_pdu_ids, fetched_unknown_events): (
+	let (state_pdu_ids, fetched_unknown_events, complete): (
 		Vec<OwnedEventId>,
 		Vec<(OwnedEventId, conduwuit::matrix::pdu::RawJson)>,
+		bool,
 	) = if let Some(response) = fetched_response {
-		response
+		(response.0, response.1, true)
 	} else {
 		'found: {
 			while let Some(server) = pool.next_scored(weights) {
@@ -297,7 +298,7 @@ where
 					debug!(%server, "fetch_state: used fallback server for /state_ids -> /event/ ladder");
 				}
 
-				break 'found (state_ids_res.pdu_ids, fetched_events);
+				break 'found (state_ids_res.pdu_ids, fetched_events, failed_ids.is_empty());
 			}
 
 			warn!(
@@ -308,20 +309,27 @@ where
 			return Err(last_err);
 		}
 	};
-	self.fetch_state_ids_cache.insert(
-		cache_key.clone(),
-		(Instant::now(), state_pdu_ids.clone(), fetched_unknown_events.clone()),
-	);
-	let evict = if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES {
-		self.fetch_state_ids_cache
-			.iter()
-			.find(|entry| entry.key() != &cache_key)
-			.map(|entry| entry.key().clone())
+	// A partial `/state_ids` ladder that failed to fetch some referenced events
+	// must not be reused: the cached shape would make later callers skip the
+	// federation retry and reconstruct state without those events.
+	if complete {
+		self.fetch_state_ids_cache.insert(
+			cache_key.clone(),
+			(Instant::now(), state_pdu_ids.clone(), fetched_unknown_events.clone()),
+		);
+		let evict = if self.fetch_state_ids_cache.len() > MAX_FETCHED_STATE_ID_RESPONSES {
+			self.fetch_state_ids_cache
+				.iter()
+				.find(|entry| entry.key() != &cache_key)
+				.map(|entry| entry.key().clone())
+		} else {
+			None
+		};
+		if let Some(evict) = evict {
+			self.fetch_state_ids_cache.remove(&evict);
+		}
 	} else {
-		None
-	};
-	if let Some(evict) = evict {
-		self.fetch_state_ids_cache.remove(&evict);
+		self.fetch_state_ids_cache.remove(&cache_key);
 	}
 	// Recursive auth/state validation below can call fetch_state again for
 	// this anchor. Release the singleflight lock now that the immutable remote
@@ -531,6 +539,7 @@ where
 	// Construct the returned state map
 	let mut state: HashMap<ShortStateKey, OwnedEventId> =
 		HashMap::with_capacity(state_pdu_ids.len());
+	let mut unresolved_state_slot = false;
 	for eid in state_pdu_ids {
 		// Read from our outlier store or timeline
 		let Ok(pdu) = self.services.timeline.get_pdu(&eid) else {
@@ -546,8 +555,14 @@ where
 		// A rejected outlier (e.g. missing auth events from a corrupted auth
 		// chain) must never represent resolved room state. If we have a valid
 		// local prior state event for this slot, use the local event ID;
-		// otherwise skip the slot completely.
-		let target_eid = if self.services.pdu_metadata.is_event_rejected(&eid)?
+		// otherwise skip the slot completely. Such a snapshot is not cached:
+		// the rejection is retryable and a later acceptance must not be masked
+		// by a stale 30-second snapshot.
+		let rejected = self.services.pdu_metadata.is_event_rejected(&eid)?;
+		if rejected {
+			unresolved_state_slot = true;
+		}
+		let target_eid = if rejected
 			&& !self
 				.services
 				.pdu_metadata
@@ -608,18 +623,22 @@ where
 		return Err!(Database("Incoming event refers to wrong create event."));
 	}
 
-	self.fetch_state_cache
-		.insert(cache_key.clone(), (Instant::now(), state.clone()));
-	let evict = if self.fetch_state_cache.len() > MAX_FETCHED_STATE_SNAPSHOTS {
-		self.fetch_state_cache
-			.iter()
-			.find(|entry| entry.key() != &cache_key)
-			.map(|entry| entry.key().clone())
+	if unresolved_state_slot {
+		self.fetch_state_cache.remove(&cache_key);
 	} else {
-		None
-	};
-	if let Some(evict) = evict {
-		self.fetch_state_cache.remove(&evict);
+		self.fetch_state_cache
+			.insert(cache_key.clone(), (Instant::now(), state.clone()));
+		let evict = if self.fetch_state_cache.len() > MAX_FETCHED_STATE_SNAPSHOTS {
+			self.fetch_state_cache
+				.iter()
+				.find(|entry| entry.key() != &cache_key)
+				.map(|entry| entry.key().clone())
+		} else {
+			None
+		};
+		if let Some(evict) = evict {
+			self.fetch_state_cache.remove(&evict);
+		}
 	}
 
 	Ok(Some(state))

@@ -661,6 +661,7 @@ where
 				&& new_room_state.is_some(),
 			was_joined_before_state_install: None,
 			mtxdb_prewritten: false,
+			keys_pinned: false,
 		};
 
 		Box::pin(self.services.timeline.append_incoming_pdu(
@@ -689,8 +690,8 @@ where
 	}
 
 	// Pin before anything derived from this event changes, so an event deferred
-	// for a missing key leaves the caches alone. The append pins again, which
-	// changes nothing.
+	// for a missing key leaves the caches alone. Tell the append that the pin
+	// is already done so it does not scan and sync the same keys a second time.
 	if !soft_fail {
 		self.services
 			.timeline
@@ -749,6 +750,7 @@ where
 			&& new_room_state.is_some(),
 		was_joined_before_state_install: None,
 		mtxdb_prewritten: false,
+		keys_pinned: true,
 	};
 
 	let pdu_id = Box::pin(self.services.timeline.append_incoming_pdu(

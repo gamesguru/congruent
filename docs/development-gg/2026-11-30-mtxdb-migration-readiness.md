@@ -34,9 +34,10 @@ The fixes now have three parts.
   safely retry from the original keys.
 - The v21 `eventid_metadata` layout conversion now runs before the topological
   index and PDU-count migrations read metadata using the current layout. It
-  selects the v19 or v20 decoder from the source database version, preventing
-  valid v19 rows from being misread and overwritten with incorrect positions or
-  lost redaction links. The rewrite and its marker are one transaction, so an
+  identifies each row's v19/v20/current layout from the row bytes rather than
+  from the source database version, so a v20 database whose rows are still in
+  the v19 layout is not misread or overwritten with incorrect positions or lost
+  redaction links. The rewrite and its marker are one transaction, so an
   interrupted start re-converts from the original legacy rows. The topological
   rebuild also stores `pdu_count` from each converted stream key, because the
   older locator-based backfill cannot cover the partial `eventid_pduid` map.
@@ -170,7 +171,8 @@ M=(
   "MIGRATE_SKIP_ROOMS=$SKIP"
   MIGRATE_NO_STATE_HAMTS=1
 )
-test ! -e "$OUT" && echo "ok: $OUT does not exist"
+test ! -e "$OUT" || { echo "error: $OUT already exists; choose a fresh output directory" >&2; exit 1; }
+echo "ok: $OUT does not exist"
 ```
 
 1. Confirm `mtxdb --version` matches the `mtxdb` commit in `Cargo.lock`
