@@ -243,9 +243,18 @@ pub fn build(
 		.ruma_route(&client::turn_server_route)
 		.ruma_route(&client::send_event_to_device_route)
 		.ruma_route(&client::create_content_route)
-		.ruma_route(&client::get_content_thumbnail_route)
-		.ruma_route(&client::get_content_route)
-		.ruma_route(&client::get_content_as_filename_route)
+		.route(
+			"/_matrix/client/v1/media/thumbnail/{server_name}/{media_id}",
+			get(client::get_content_thumbnail_route_http),
+		)
+		.route(
+			"/_matrix/client/v1/media/download/{server_name}/{media_id}",
+			get(client::get_content_route_http),
+		)
+		.route(
+			"/_matrix/client/v1/media/download/{server_name}/{media_id}/{filename}",
+			get(client::get_content_as_filename_route_http),
+		)
 		.route(
 			"/_matrix/client/v1/media/download/{server_name}/{media_id}/",
 			get(redirect_download_no_filename),
@@ -430,9 +439,18 @@ pub fn build(
 			.ruma_route(&client::create_content_async_route)
 			.ruma_route(&client::get_media_config_legacy_route)
 			.ruma_route(&client::get_media_preview_legacy_route)
-			.ruma_route(&client::get_content_legacy_route)
-			.ruma_route(&client::get_content_as_filename_legacy_route)
-			.ruma_route(&client::get_content_thumbnail_legacy_route)
+			.route(
+				"/_matrix/media/v3/download/{server_name}/{media_id}",
+				get(client::get_content_legacy_legacy_route),
+			)
+			.route(
+				"/_matrix/media/v3/download/{server_name}/{media_id}/{filename}",
+				get(client::get_content_as_filename_legacy_legacy_route),
+			)
+			.route(
+				"/_matrix/media/v3/thumbnail/{server_name}/{media_id}",
+				get(client::get_content_thumbnail_legacy_legacy_route),
+			)
 			.route("/_matrix/media/v1/config", get(client::get_media_config_legacy_legacy_route))
 			.route("/_matrix/media/v1/upload", post(client::create_content_legacy_route))
 			.route(

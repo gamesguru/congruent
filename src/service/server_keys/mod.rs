@@ -60,11 +60,19 @@ const MSC4499_PROMOTION_WINDOW_MS: u64 = 604_800_000;
 /// this only reclaims its space and its share of the pending limits.
 const PENDING_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 
-/// Minimum interval between forced rollover refreshes for the same
-/// origin/key. Signature failures are attacker-triggerable, and a successful
-/// refresh clears the fetch backoff, so without this a stream of forged
-/// requests would cause one outbound key request each.
-const ROLLOVER_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Window and burst limit for forced rollover refreshes per origin/key.
+/// Signature failures are attacker-triggerable, and a successful refresh clears
+/// the fetch backoff, so without a limit a stream of forged requests would
+/// cause one outbound key request each. A small burst is allowed because a real
+/// key replacement can immediately follow an unrelated failed signature.
+const ROLLOVER_REFRESH_WINDOW: Duration = Duration::from_secs(30);
+const ROLLOVER_REFRESH_BURST: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct RolloverRefreshState {
+	window_start: std::time::Instant,
+	attempts: u32,
+}
 
 pub struct Service {
 	interrupt: Notify,
@@ -78,10 +86,10 @@ pub struct Service {
 	/// Uses MutexMap (same pattern as resolver) — concurrent calls for the
 	/// same server serialize on the mutex; the second caller re-checks cache.
 	fetching: MutexMap<OwnedServerName, ()>,
-	/// Last forced rollover refresh attempt per origin and key ID. Limits how
-	/// often a failed signature can trigger an outbound key fetch.
+	/// Forced rollover refresh attempts per origin and key ID. Limits how often
+	/// a failed signature can trigger an outbound key fetch.
 	rollover_refresh:
-		RwLock<BTreeMap<(OwnedServerName, OwnedServerSigningKeyId), std::time::Instant>>,
+		RwLock<BTreeMap<(OwnedServerName, OwnedServerSigningKeyId), RolloverRefreshState>>,
 	/// Parsed key-body and retirement evidence from retained signed payloads.
 	/// Invalidated whenever a new payload is committed for that origin.
 	key_history: Arc<StdRwLock<get::KeyHistoryCache>>,

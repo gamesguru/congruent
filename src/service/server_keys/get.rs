@@ -925,14 +925,19 @@ pub async fn refresh_active_verify_key(
 	{
 		let now = Instant::now();
 		let mut refreshes = self.rollover_refresh.write().await;
-		refreshes.retain(|_, last| now.duration_since(*last) < Duration::from_hours(1));
-		if refreshes
-			.get(&refresh_key)
-			.is_some_and(|last| now.duration_since(*last) < super::ROLLOVER_REFRESH_COOLDOWN)
-		{
+		refreshes
+			.retain(|_, state| now.duration_since(state.window_start) < Duration::from_hours(1));
+		let state = refreshes
+			.entry(refresh_key.clone())
+			.or_insert(super::RolloverRefreshState { window_start: now, attempts: 0 });
+		if now.duration_since(state.window_start) >= super::ROLLOVER_REFRESH_WINDOW {
+			state.window_start = now;
+			state.attempts = 0;
+		}
+		if state.attempts >= super::ROLLOVER_REFRESH_BURST {
 			return Err!(Request(NotFound("signing-key rollover refresh is cooling down")));
 		}
-		refreshes.insert(refresh_key.clone(), now);
+		state.attempts = state.attempts.saturating_add(1);
 		while refreshes.len() > 4096 {
 			let Some(evict) = refreshes.keys().find(|key| **key != refresh_key).cloned() else {
 				break;
