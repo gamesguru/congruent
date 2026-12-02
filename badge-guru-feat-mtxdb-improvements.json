@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Complement Tests (GitHub)",
-  "message": "1132 pass, 4 skip, 0 fail",
-  "color": "yellow"
+  "message": "1123 pass, 4 skip, 9 fail",
+  "color": "red"
 }
