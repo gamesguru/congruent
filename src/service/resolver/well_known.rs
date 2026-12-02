@@ -4,6 +4,29 @@ use conduwuit::{
 
 #[implement(super::Service)]
 pub(super) async fn request_well_known(&self, dest: &str) -> Result<Option<String>> {
+	let started = std::time::Instant::now();
+	let started_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get();
+	debug!(
+		target: "sender_debug",
+		dest,
+		ts_ms = started_ms,
+		"well-known lookup starting"
+	);
+	let result = self.request_well_known_inner(dest).await;
+	debug!(
+		target: "sender_debug",
+		dest,
+		elapsed = ?started.elapsed(),
+		ok = result.is_ok(),
+		found = matches!(result, Ok(Some(_))),
+		ts_ms = slipstream::MilliSecondsSinceUnixEpoch::now().get(),
+		"well-known lookup finished"
+	);
+	result
+}
+
+#[implement(super::Service)]
+async fn request_well_known_inner(&self, dest: &str) -> Result<Option<String>> {
 	trace!("Requesting well known for {dest}");
 	let response = self
 		.services

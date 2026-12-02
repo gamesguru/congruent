@@ -236,13 +236,12 @@ where
 		futures::stream::empty().boxed()
 	} else {
 		for state_set in state_sets {
-			let mut conflicting_for_this_fork = Vec::new();
-			for (key, id) in state_set {
-				if conflicting.contains_key(key) {
-					conflicting_for_this_fork.push(id.clone());
-				}
-			}
-			let auth_chain = auth_chain_fetch(conflicting_for_this_fork).await;
+			// V2's auth-chain difference is defined over each complete fork
+			// state set. Restricting this to conflicting state keys can leave an
+			// event in the difference even when an unconflicted event places it
+			// in both forks' auth chains, allowing it to override newer resolved
+			// state during the iterative auth check.
+			let auth_chain = auth_chain_fetch(state_set.values().cloned().collect()).await;
 			auth_chain_sets.push(auth_chain);
 		}
 		get_auth_chain_diff(&auth_chain_sets).boxed()
@@ -724,7 +723,7 @@ where
 	Id: Clone + Eq + Hash + Send + Sync + 'a,
 	Hasher: BuildHasher + Send + Sync,
 {
-	use roaring::RoaringBitmap;
+	use rezzy::bitmap::Bitmap;
 
 	if auth_chain_sets.len() == 2 {
 		let diff: Vec<Id> = auth_chain_sets[0]
@@ -745,12 +744,12 @@ where
 		}
 	}
 
-	let mut union = RoaringBitmap::new();
-	let mut intersection = RoaringBitmap::new();
+	let mut union = Bitmap::new();
+	let mut intersection = Bitmap::new();
 	let mut first = true;
 
 	for set in auth_chain_sets {
-		let mut bitmap = RoaringBitmap::new();
+		let mut bitmap = Bitmap::new();
 		for id in set {
 			if let Some(&idx) = id_to_index.get(id) {
 				bitmap.insert(idx);
@@ -762,7 +761,7 @@ where
 			first = false;
 		} else {
 			union |= &bitmap;
-			intersection &= bitmap;
+			intersection &= &bitmap;
 		}
 	}
 
@@ -2328,6 +2327,135 @@ mod tests {
 			assert!(resolved.values().any(|eid| eid == &id) || init.contains_key(&id), "{id}");
 		}
 		assert_eq!(expected.len(), resolved.len());
+	}
+
+	/// Differential test for the auth difference being computed over the
+	/// conflicted events only instead of the full state sets.
+	///
+	/// `IJR` (public join rules) is cited by `IMB`, which is unconflicted, so it
+	/// is in the auth chain of both full state sets and must NOT be in the auth
+	/// difference. It is only in the chain of `IMC` (the conflicted join). If it
+	/// leaks into the conflicted set it is replayed over the partial state and
+	/// can overwrite the newer `JRI` (invite) join rules, admitting `IMC`.
+	async fn auth_difference_scenario(public_era_member: bool) -> StateMap<OwnedEventId> {
+		use futures::future::ready;
+		let mut inner = INITIAL_EVENTS();
+		let extra = vec![
+			to_pdu_event(
+				"JRI",
+				alice(),
+				TimelineEventType::RoomJoinRules,
+				Some(""),
+				to_raw_json_value(&json!({ "join_rule": "invite" })),
+				&["CREATE", "IMA", "IPOWER"],
+				&["IMB"],
+			),
+			to_pdu_event(
+				"T1",
+				alice(),
+				TimelineEventType::RoomTopic,
+				Some(""),
+				to_raw_json_value(&json!({ "topic": "Locked" })),
+				&["CREATE", "IMA", "IPOWER"],
+				&["JRI"],
+			),
+			to_pdu_event(
+				"T2",
+				alice(),
+				TimelineEventType::RoomTopic,
+				Some(""),
+				to_raw_json_value(&json!({ "topic": "Private" })),
+				&["CREATE", "IMA", "IPOWER"],
+				&["JRI"],
+			),
+		];
+		inner.extend(extra.into_iter().map(|ev| (ev.event_id.clone(), ev)));
+		let store = TestStore(inner.clone());
+
+		let to_set = |ids: &[&str]| {
+			ids.iter()
+				.map(|id| {
+					let ev = inner.get(&event_id(id)).unwrap();
+					(ev.event_type().with_state_key(ev.state_key().unwrap()), ev.event_id.clone())
+				})
+				.collect::<StateMap<_>>()
+		};
+
+		// Both forks share CREATE, IMA, IPOWER, JRI and IMB. Fork 2 additionally
+		// has a concurrent join (IMC) made while the room was still public.
+		// Without the public-era member IMB nothing in U cites IJR, so IJR is not
+		// in A(U) and the spec's own difference contains it.
+		let mut shared = vec!["CREATE", "IMA", "IPOWER", "JRI"];
+		if public_era_member {
+			shared.push("IMB");
+		}
+		let with = |extra: &[&'static str]| {
+			let mut ids = shared.clone();
+			ids.extend_from_slice(extra);
+			to_set(&ids)
+		};
+		let state_set_1 = with(&["T1"]);
+		let state_set_2 = with(&["IMC", "T2"]);
+
+		// Reference: exact spec auth difference over the FULL state sets.
+		let full_chain = |set: &StateMap<OwnedEventId>| {
+			store
+				.auth_event_ids(room_id(), set.values().cloned().collect())
+				.unwrap()
+		};
+		let (c1, c2) = (full_chain(&state_set_1), full_chain(&state_set_2));
+		let spec_diff: HashSet<OwnedEventId> = c1.symmetric_difference(&c2).cloned().collect();
+		assert_eq!(
+			spec_diff.contains(&event_id("IJR")),
+			!public_era_member,
+			"IJR is in both full chains via IMB, so the spec difference excludes it"
+		);
+
+		let state_sets = [state_set_1, state_set_2];
+		let ev_map = &store.0;
+		// The resolver now passes each complete fork state set to this callback,
+		// so keep the callback literal. Expanding IDs here would choose the wrong
+		// fork when the supplied IDs overlap across forks.
+		let auth_chain_fetch =
+			|ids: Vec<OwnedEventId>| ready(store.auth_event_ids(room_id(), ids).unwrap());
+		let fetcher = |id: OwnedEventId| ready(ev_map.get(&id).cloned());
+		let resolved = super::resolve(
+			&RoomVersionId::V6,
+			&state_sets,
+			&fetcher,
+			None::<&fn(Vec<OwnedEventId>) -> std::future::Ready<Vec<PduEvent>>>,
+			&auth_chain_fetch,
+			None::<&fn(Vec<OwnedEventId>)>,
+		)
+		.await
+		.expect("resolution succeeds");
+		resolved
+	}
+
+	fn charlie_joined(resolved: &StateMap<OwnedEventId>) -> bool {
+		resolved.contains_key(&(StateEventType::RoomMember, charlie().as_str().into()))
+	}
+
+	/// Current behaviour: auth chains of the conflicting events only. With the
+	/// invite-only join rules in force, charlie's join must be rejected.
+	#[conduwuit_macros::async_test]
+	async fn auth_difference_uses_full_state_sets() {
+		let resolved = auth_difference_scenario(true).await;
+		let join_rules_key = (StateEventType::RoomJoinRules, "".into());
+		assert_eq!(resolved.get(&join_rules_key), Some(&event_id("JRI")));
+		assert!(
+			!charlie_joined(&resolved),
+			"charlie joined an invite-only room: auth difference leaked an event from A(U) \
+			 (resolved: {resolved:?})"
+		);
+	}
+
+	/// Variant without the public-era member: IJR is not in A(U), so the spec's
+	/// own difference contains it and the resolved state changes accordingly.
+	#[conduwuit_macros::async_test]
+	async fn auth_difference_variant_without_public_era_member() {
+		let resolved = auth_difference_scenario(false).await;
+		eprintln!("variant resolved: charlie_joined={}", charlie_joined(&resolved));
 	}
 
 	#[conduwuit_macros::async_test]

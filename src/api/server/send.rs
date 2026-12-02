@@ -504,7 +504,7 @@ async fn inject_state_hash_mismatches(
 		// mismatch.
 		let received_inputs = entry.resolution_inputs().map(ToOwned::to_owned);
 		let local_inputs = if check_inputs {
-			match services.rooms.timeline.get_pdu(&event_id).await {
+			match services.rooms.timeline.get_pdu(&event_id) {
 				| Ok(pdu) =>
 					services
 						.rooms
@@ -853,6 +853,9 @@ async fn handle_room(
 			.server
 			.check_running()
 			.map_err(|_| TransactionError::ShuttingDown)?;
+		// Kept only so a deferred pin can be recorded after the handler takes
+		// ownership of the event.
+		let deferred_value = value.clone();
 		let result = Box::pin(services.rooms.event_handler.handle_incoming_pdu(
 			origin,
 			room_id,
@@ -885,6 +888,40 @@ async fn handle_room(
 			{
 				debug_warn!("Incoming PDU {event_id} rejected on auth: {e}");
 				Ok(())
+			},
+			| other => other,
+		};
+
+		// A missing key body or signed payload is not a bad event. Record it
+		// for retry and keep processing the transaction, so one unevidenced
+		// event cannot hold up everything the sender sends after it.
+		let result = match result {
+			| Err(error) if conduwuit_service::server_keys::is_deferral(&error) => match services
+				.rooms
+				.event_handler
+				.defer_pin_event(&event_id, room_id, origin, &deferred_value, &room_version_id)
+				.await
+			{
+				| Ok(()) => {
+					debug_warn!(
+						%event_id,
+						"Deferred event until its signing-key evidence is available"
+					);
+					Ok(())
+				},
+				| Err(store_error) => {
+					if !store_error
+						.to_string()
+						.contains("deferred key-pin queue is full")
+					{
+						error!(
+							%event_id,
+							"Failed to record deferred event, aborting the transaction: \
+							 {store_error}"
+						);
+					}
+					Err(store_error)
+				},
 			},
 			| other => other,
 		};

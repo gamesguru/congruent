@@ -12,6 +12,7 @@ use self::data::Data;
 use crate::{
 	Dep,
 	rooms::{self, timeline::PdusIterItem},
+	server_keys,
 };
 
 pub struct Service {
@@ -23,6 +24,7 @@ struct Services {
 	short: Dep<rooms::short::Service>,
 	timeline: Dep<rooms::timeline::Service>,
 	state_accessor: Dep<rooms::state_accessor::Service>,
+	server_keys: Dep<server_keys::Service>,
 }
 
 /// Machine-checkable classification of why an event was rejected during
@@ -302,6 +304,7 @@ impl crate::Service for Service {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 				state_accessor: args
 					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
+				server_keys: args.depend::<server_keys::Service>("server_keys"),
 			},
 			db: Data::new(&args),
 		}))
@@ -402,6 +405,22 @@ impl Service {
 		self.db.mark_event_soft_failed(event_id, code)
 	}
 
+	/// Mark the event soft-failed and record when soft-fail finished in one
+	/// verdict update.
+	#[inline]
+	pub fn mark_event_soft_failed_at(
+		&self,
+		event_id: &EventId,
+		code: SoftFailCode,
+		ordering: u64,
+	) -> Result<()> {
+		self.db.mark_event_soft_failed_at(event_id, code, ordering)
+	}
+
+	pub fn get_arrival_ordering(&self, event_id: &EventId) -> Result<Option<u64>> {
+		self.db.get_arrival_ordering(event_id)
+	}
+
 	pub fn get_soft_fail_reason(&self, event_id: &EventId) -> Result<Option<String>> {
 		self.db.get_soft_fail_reason(event_id)
 	}
@@ -413,6 +432,17 @@ impl Service {
 
 	pub fn is_event_rejected(&self, event_id: &EventId) -> Result<bool> {
 		self.db.is_event_rejected(event_id)
+	}
+
+	/// Read authoritative mtxdb verdicts for multiple event IDs in one batch.
+	pub fn get_verdicts<'a, I>(
+		&self,
+		event_ids: I,
+	) -> Result<Vec<Option<conduwuit_mtxdb::verdicts::Verdict>>>
+	where
+		I: IntoIterator<Item = &'a EventId>,
+	{
+		self.db.get_verdicts(event_ids)
 	}
 
 	/// Returns the subset of `event_ids` carrying a rejection or soft-fail
@@ -430,7 +460,33 @@ impl Service {
 	pub fn mark_event_rejected(&self, event_id: &EventId, reason: &str) -> Result<()> {
 		// Resolution caches events together with their verdict.
 		self.services.short.leanevent_cache.invalidate(event_id);
-		self.db.mark_event_rejected(event_id, reason)
+		self.db.mark_event_rejected(event_id, reason)?;
+		self.release_pins_if_permanent(event_id)
+	}
+
+	/// Batch variant of [`Self::mark_event_rejected`]: same verdict merge
+	/// semantics, but the markers are staged in one transaction per verdict
+	/// bucket instead of one per event.
+	pub fn mark_events_rejected(&self, event_ids: &[&EventId], reason: &str) -> Result<()> {
+		for &event_id in event_ids {
+			self.services.short.leanevent_cache.invalidate(event_id);
+		}
+		self.db.mark_events_rejected(event_ids, reason)?;
+		// Read the resulting verdicts in one batch; only permanently rejected
+		// events need a pin release, so the common retryable case performs no
+		// per-event storage reads here.
+		let verdicts = self.db.get_verdicts(event_ids.iter().copied())?;
+		for (&event_id, verdict) in event_ids.iter().zip(verdicts) {
+			let permanent = verdict
+				.and_then(|value| value.rejection)
+				.is_some_and(|code| !RejectionCode::from_u8(code).is_retryable());
+			if permanent
+				&& let Err(error) = self.services.server_keys.release_event_keys_now(event_id)
+			{
+				warn!(%event_id, "Failed to release keys of permanently rejected event: {error}");
+			}
+		}
+		Ok(())
 	}
 
 	/// Directly marks an event as rejected, bypassing timeline checks.
@@ -440,7 +496,27 @@ impl Service {
 		reason: &str,
 	) -> Result<()> {
 		self.services.short.leanevent_cache.invalidate(event_id);
-		self.db.mark_event_rejected(event_id, reason)
+		self.db.mark_event_rejected(event_id, reason)?;
+		self.release_pins_if_permanent(event_id)
+	}
+
+	/// A permanently rejected event must not keep its key bodies pinned. A
+	/// retryable rejection may still be undone, and an accepted or soft-failed
+	/// event still uses its keys for authorization, so those keep their pins.
+	///
+	/// A failed release is logged, not returned: the rejection must persist,
+	/// and a leaked pin only retains a key for longer than necessary.
+	fn release_pins_if_permanent(&self, event_id: &EventId) -> Result<()> {
+		if !self.is_event_permanently_rejected(event_id)? {
+			return Ok(());
+		}
+		if let Err(error) = self.services.server_keys.release_event_keys_now(event_id) {
+			warn!(
+				%event_id,
+				"Failed to release keys of permanently rejected event: {error}"
+			);
+		}
+		Ok(())
 	}
 
 	pub fn unmark_event_soft_failed(&self, event_id: &EventId) -> Result<()> {

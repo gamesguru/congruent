@@ -1,4 +1,9 @@
-use std::{borrow::Borrow, collections::HashMap, iter::once, time::Duration};
+use std::{
+	borrow::Borrow,
+	collections::{BTreeSet, HashMap},
+	iter::once,
+	time::Duration,
+};
 
 use conduwuit::{
 	Err, PduCount, Result, debug, debug_info, debug_warn, err, error, info,
@@ -343,6 +348,11 @@ async fn join_room_by_id_helper_remote(
 	state_lock: RoomMutexGuard,
 	json_body: Option<&CanonicalJsonValue>,
 ) -> Result {
+	// The local state was checked before starting federation. Do not hold that
+	// lock across `make_join`/`send_join`; the response is revalidated against
+	// current local state after the federation lock is reacquired below.
+	drop(state_lock);
+
 	info!("Joining {room_id} over federation.");
 
 	let (make_join_response, remote_server) =
@@ -569,11 +579,75 @@ async fn join_room_by_id_helper_remote(
 		remote_server,
 		join_event,
 		event_id,
-		state_lock,
 		*send_join_response,
 		remote_latest_events,
 	))
 	.await
+}
+
+/// Persist the validated room-create event before any dependent outliers.
+///
+/// send_join room_state and auth_chain are validated concurrently, so the create
+/// event can be yielded after events whose outlier writes require the room
+/// version. Adding it first establishes the room version and lets the outlier
+/// write guard accept the rest of the response.
+async fn persist_send_join_create_event(
+	services: &Services,
+	room_id: &RoomId,
+	expected_version: &RoomVersionId,
+	state: &[(slipstream::OwnedEventId, CanonicalJsonObject)],
+	auth_chain: &[(slipstream::OwnedEventId, CanonicalJsonObject)],
+) -> Result<Option<slipstream::OwnedEventId>> {
+	let create_event = state.iter().chain(auth_chain).find(|(event_id, value)| {
+		value.get("type").and_then(|value| value.as_str()) == Some("m.room.create")
+			&& PduEvent::from_id_val(event_id, value.clone(), Some(room_id)).is_ok()
+			&& pdu_fits(&mut value.clone())
+	});
+
+	let Some((event_id, value)) = create_event else {
+		// Existing rooms may omit the create event from send_join. Confirm that
+		// their version is already available before processing dependent outliers.
+		if let Err(error) = services.rooms.short.get_room_version(room_id).await {
+			return Err!(BadServerResponse(
+				"send_join response has no m.room.create event and no existing room version is \
+				 available: {error}"
+			));
+		}
+		return Ok(None);
+	};
+
+	// The create event fixes the room version for every later outlier, so it
+	// must agree with the version `make_join` told us to build the join with.
+	let claimed = value
+		.get("content")
+		.and_then(|content| content.as_object())
+		.and_then(|content| content.get("room_version"))
+		.and_then(|version| version.as_str())
+		.unwrap_or("1");
+	if claimed != expected_version.as_str() {
+		return Err!(BadServerResponse(
+			"send_join create event claims room version {claimed}, but make_join returned \
+			 {expected_version}"
+		));
+	}
+
+	services
+		.rooms
+		.outlier
+		.add_pdu_outlier(event_id, value, Some(room_id))
+		.await;
+
+	// `add_pdu_outlier` stages the body and metadata without returning an error.
+	// Only skip re-adding the create event later if it was actually persisted;
+	// a missing room version or mtxdb write would otherwise leave the new room
+	// without its create event.
+	if let Err(error) = services.rooms.outlier.get_outlier_pdu_json(event_id) {
+		return Err!(BadServerResponse(
+			"Failed to persist send_join create event {event_id}: {error}"
+		));
+	}
+
+	Ok(Some(event_id.clone()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,7 +659,6 @@ async fn join_room_by_id_helper_remote_process(
 	remote_server: OwnedServerName,
 	join_event: CanonicalJsonObject,
 	event_id: slipstream::OwnedEventId,
-	state_lock: RoomMutexGuard,
 	send_join_response: federation::membership::create_join_event::v2::Response,
 	remote_latest_events: Vec<slipstream::OwnedEventId>,
 ) -> Result {
@@ -596,19 +669,19 @@ async fn join_room_by_id_helper_remote_process(
 	);
 
 	info!("Acquiring server signing keys for response events");
-	let resp_events = &send_join_response.room_state;
-	let resp_state = &resp_events.state;
-	let resp_auth = &resp_events.auth_chain;
 	services
 		.server_keys
-		.acquire_events_pubkeys(resp_auth.iter().chain(resp_state.iter()))
+		.acquire_events_pubkeys(
+			send_join_response
+				.room_state
+				.auth_chain
+				.iter()
+				.chain(send_join_response.room_state.state.iter()),
+		)
 		.boxed()
 		.await;
 
-	info!("Going through send_join response room_state");
-	let cork = services.db.cork_and_flush();
-	let mut outlier_event_ids: Vec<slipstream::OwnedEventId> = Vec::new();
-	let state = services
+	let validated_state: Vec<(slipstream::OwnedEventId, CanonicalJsonObject)> = services
 		.server_keys
 		.concurrent_validate_and_add_events(send_join_response.room_state.state, &room_version_id)
 		.filter_map(|res| async {
@@ -620,49 +693,113 @@ async fn join_room_by_id_helper_remote_process(
 				},
 			}
 		})
-		.fold(
-			(HashMap::new(), Vec::new()),
-			|(mut state, mut eids), (event_id, value)| async move {
-				let pdu = match PduEvent::from_id_val(&event_id, value.clone(), Some(room_id)) {
-					| Ok(pdu) => pdu,
-					| Err(e) => {
-						warn!(%room_id, "Invalid PDU in send_join response, dropped from joined state: {e:?}: {value:#?}");
-						return (state, eids);
-					},
-				};
-				if !pdu_fits(&mut value.clone()) {
-					warn!(
-						"dropping incoming PDU {event_id} in room {room_id} from room join \
-						 because it exceeds 65535 bytes or is otherwise too large."
-					);
-					return (state, eids);
-				}
-				services
-					.rooms
-					.outlier
-					.add_pdu_outlier(&event_id, &value, Some(room_id))
-					.await;
-				if let Err(error) = services.rooms.pdu_metadata.clear_pdu_markers(&event_id) {
-					warn!(%error, %event_id, "failed to clear pdu markers");
-				}
-				eids.push(event_id.clone());
-				if let Some(state_key) = &pdu.state_key {
-					let shortstatekey = services
-						.rooms
-						.short
-						.get_or_create_shortstatekey(&pdu.kind.to_string().into(), state_key)
-						.boxed()
-						.await;
-
-					state.insert(shortstatekey, pdu.event_id.clone());
-				}
-				(state, eids)
-			},
-		)
+		.collect()
 		.boxed()
 		.await;
 
-	let (state, mut state_eids) = state;
+	let validated_auth: Vec<(slipstream::OwnedEventId, CanonicalJsonObject)> = services
+		.server_keys
+		.concurrent_validate_and_add_events(
+			send_join_response.room_state.auth_chain,
+			&room_version_id,
+		)
+		.filter_map(|res| async {
+			match res {
+				| Ok(val) => Some(val),
+				| Err(e) => {
+					info!("Could not validate send_join response auth_chain event: {e:?}");
+					None
+				},
+			}
+		})
+		.collect()
+		.boxed()
+		.await;
+
+	// Serialize the local acceptance phase with `/send`, backfill retries, and
+	// pin release. Network key acquisition and signature validation above stay
+	// outside this lock.
+	let federation_guard = services
+		.rooms
+		.event_handler
+		.mutex_federation
+		.lock(room_id)
+		.await;
+	let state_lock = services.rooms.state.mutex.lock(room_id).await;
+	// Recheck authoritative room state after waiting for both locks. The
+	// participation cache is updated immediately before the state-root pointer;
+	// if installing that pointer failed in a previous join, the cache may say
+	// joined even though the current state still lacks this membership event.
+	match services
+		.rooms
+		.state_accessor
+		.get_member(room_id, sender_user)
+		.await
+	{
+		| Ok(membership) if membership.membership == MembershipState::Join => {
+			info!(%sender_user, %room_id, "Join completed while send_join response was being validated");
+			return Ok(());
+		},
+		| Ok(membership) if membership.membership == MembershipState::Ban => {
+			return Err!(Request(Forbidden("This user is banned from the room and cannot join")));
+		},
+		| Ok(_) => (),
+		| Err(error) if error.is_not_found() => (),
+		| Err(error) => return Err(error),
+	}
+
+	let prewritten_create_event = persist_send_join_create_event(
+		services,
+		room_id,
+		&room_version_id,
+		&validated_state,
+		&validated_auth,
+	)
+	.await?;
+	let prewritten_create_event = prewritten_create_event.as_ref();
+
+	info!("Going through send_join response room_state");
+	let cork = services.db.cork_and_flush();
+	let mut outlier_event_ids: Vec<slipstream::OwnedEventId> = Vec::new();
+	let mut state = HashMap::new();
+	let mut state_eids = Vec::new();
+	for (event_id, value) in validated_state {
+		let pdu = match PduEvent::from_id_val(&event_id, value.clone(), Some(room_id)) {
+			| Ok(pdu) => pdu,
+			| Err(e) => {
+				warn!(%room_id, "Invalid PDU in send_join response, dropped from joined state: {e:?}: {value:#?}");
+				continue;
+			},
+		};
+		if !pdu_fits(&mut value.clone()) {
+			warn!(
+				"dropping incoming PDU {event_id} in room {room_id} from room join because it \
+				 exceeds 65535 bytes or is otherwise too large."
+			);
+			continue;
+		}
+		if prewritten_create_event != Some(&event_id) {
+			services
+				.rooms
+				.outlier
+				.add_pdu_outlier(&event_id, &value, Some(room_id))
+				.await;
+		}
+		if let Err(error) = services.rooms.pdu_metadata.clear_pdu_markers(&event_id) {
+			warn!(%error, %event_id, "failed to clear pdu markers");
+		}
+		state_eids.push(event_id.clone());
+		if let Some(state_key) = &pdu.state_key {
+			let shortstatekey = services
+				.rooms
+				.short
+				.get_or_create_shortstatekey(&pdu.kind.to_string().into(), state_key)
+				.boxed()
+				.await;
+
+			state.insert(shortstatekey, pdu.event_id.clone());
+		}
+	}
 	outlier_event_ids.append(&mut state_eids);
 
 	let mut lattice = rezzy::incremental::LtHash::default();
@@ -697,47 +834,32 @@ async fn join_room_by_id_helper_remote_process(
 
 	info!("Going through send_join response auth_chain");
 	let cork = services.db.cork_and_flush();
-	let auth_eids: Vec<slipstream::OwnedEventId> = services
-		.server_keys
-		.concurrent_validate_and_add_events(
-			send_join_response.room_state.auth_chain,
-			&room_version_id,
-		)
-		.filter_map(|res| async {
-			match res {
-				| Ok(val) => Some(val),
-				| Err(e) => {
-					info!("Could not validate send_join response auth_chain event: {e:?}");
-					None
-				},
-			}
-		})
-		.fold(Vec::new(), |mut eids, (event_id, value)| async move {
-			if PduEvent::from_id_val(&event_id, value.clone(), Some(room_id)).is_err() {
-				info!("Invalid PDU in send_join auth_chain: {event_id}: {value:#?}");
-				return eids;
-			}
-			if !pdu_fits(&mut value.clone()) {
-				warn!(
-					"dropping incoming PDU {event_id} in room {room_id} from room join \
-					 auth_chain because it exceeds 65535 bytes or is otherwise too large."
-				);
-				return eids;
-			}
+	let mut auth_eids = Vec::new();
+	for (event_id, value) in validated_auth {
+		if PduEvent::from_id_val(&event_id, value.clone(), Some(room_id)).is_err() {
+			info!("Invalid PDU in send_join auth_chain: {event_id}: {value:#?}");
+			continue;
+		}
+		if !pdu_fits(&mut value.clone()) {
+			warn!(
+				"dropping incoming PDU {event_id} in room {room_id} from room join auth_chain \
+				 because it exceeds 65535 bytes or is otherwise too large."
+			);
+			continue;
+		}
+		if prewritten_create_event != Some(&event_id) {
 			trace!(%event_id, "Adding PDU as an outlier from send_join auth_chain");
 			services
 				.rooms
 				.outlier
 				.add_pdu_outlier(&event_id, &value, Some(room_id))
 				.await;
-			if let Err(error) = services.rooms.pdu_metadata.clear_pdu_markers(&event_id) {
-				warn!(%error, %event_id, "failed to clear pdu markers");
-			}
-			eids.push(event_id);
-			eids
-		})
-		.boxed()
-		.await;
+		}
+		if let Err(error) = services.rooms.pdu_metadata.clear_pdu_markers(&event_id) {
+			warn!(%error, %event_id, "failed to clear pdu markers");
+		}
+		auth_eids.push(event_id);
+	}
 
 	outlier_event_ids.extend(auth_eids);
 
@@ -758,7 +880,7 @@ async fn join_room_by_id_helper_remote_process(
 			.boxed()
 			.await
 		{
-			if let Ok(pdu) = services.rooms.timeline.get_pdu(event_id).boxed().await {
+			if let Ok(pdu) = services.rooms.timeline.get_pdu(event_id) {
 				auth_events.insert((ty, sk), pdu);
 			}
 		}
@@ -768,7 +890,7 @@ async fn join_room_by_id_helper_remote_process(
 	// but the join event's own auth events (e.g. the authorising user's
 	// membership for a restricted join) arrive in the auth chain.
 	for auth_event_id in &parsed_join_pdu.auth_events {
-		if let Ok(pdu) = services.rooms.timeline.get_pdu(auth_event_id).await {
+		if let Ok(pdu) = services.rooms.timeline.get_pdu(auth_event_id) {
 			if let Some(sk) = pdu.state_key.clone() {
 				auth_events
 					.entry((StateEventType::from(pdu.kind.to_string()), sk))
@@ -789,21 +911,62 @@ async fn join_room_by_id_helper_remote_process(
 		return Err!(Request(Forbidden("Auth check failed")));
 	}
 
+	// The validated send_join state and auth chain become local authorization
+	// context when the state root is published below. Pin their signing bodies
+	// first: later timeline promotion also pins, but it happens after publishing
+	// this state and currently logs promotion failures without undoing the join.
+	// One call batches the verification and uses a single disk sync.
+	//
+	// A missing body (deferral) or storage failure aborts the join rather than
+	// publishing state whose evidence could be evicted while it is served. The
+	// client can retry the join; carrying on and queueing would leave the new
+	// room's authorization context unprotected. Pins already written before a
+	// storage failure remain, which only retains those keys for longer.
+	let mut pin_events = Vec::new();
+	let mut pin_event_ids = BTreeSet::new();
+	for event_id in &outlier_event_ids {
+		if !pin_event_ids.insert(event_id.clone()) {
+			continue;
+		}
+		let value = services
+			.rooms
+			.outlier
+			.get_outlier_pdu_json(event_id)
+			.map_err(|error| {
+				err!(Database("Cannot read validated send_join event {event_id}: {error}"))
+			})?;
+		pin_events.push((event_id.clone(), value));
+	}
+	services
+		.server_keys
+		.pin_accepted_events(&pin_events, &room_version_id)
+		.await
+		.map_err(|error| {
+			err!(Database("Cannot retain signing keys for send_join state: {error}"))
+		})?;
+
 	let mut entries = Vec::with_capacity(state.len());
 	for (&shortstatekey, event_id) in &state {
-		let shorteventid = services
+		if let Ok((kind, state_key)) = services
 			.rooms
 			.short
-			.get_or_create_shorteventid(event_id)
-			.await;
-		entries.push((shortstatekey, shorteventid));
+			.get_statekey_from_short(shortstatekey)
+			.await
+		{
+			entries.push((
+				service::rooms::state_hamt::hamt_key(&kind, &state_key),
+				services
+					.rooms
+					.state_hamt
+					.leaf_value_in(&room_version_id, event_id.as_str())?,
+			));
+		}
 	}
 	drop(state);
 
-	let structural_key =
-		service::rooms::state_hamt::room_structural_key(&services.globals.server_secret, room_id);
+	let structural_key = service::rooms::state_hamt::room_structural_key(room_id);
 	let (root_handle, root_node) =
-		rezzy::hamt::build_hamt_root_handle(&structural_key, &lattice, entries)
+		service::rooms::state_hamt::build_root(&structural_key, &lattice, entries)
 			.map_err(|e| err!(error!("Failed to build HAMT root for join: {e:?}")))?;
 	let pending_nodes = services
 		.rooms
@@ -828,6 +991,11 @@ async fn join_room_by_id_helper_remote_process(
 		.state_cache
 		.is_joined(sender_user, room_id)
 		.await;
+	services
+		.rooms
+		.state
+		.ensure_room_state_rebuilt(room_id)
+		.await?;
 
 	debug!("Registering joined members for new room");
 	// Register the room's joined members/servers (including remote users such as
@@ -848,7 +1016,8 @@ async fn join_room_by_id_helper_remote_process(
 	services
 		.rooms
 		.state
-		.set_room_state_hamt(room_id, &root_handle, &state_lock)?;
+		.set_room_state_hamt(room_id, &root_handle, &state_lock)
+		.await?;
 
 	// Promote auth chain + state outliers to the backfilled timeline.
 	// This makes the room's origin events (create, initial joins, power
@@ -935,6 +1104,8 @@ async fn join_room_by_id_helper_remote_process(
 			prev_state_root_handle: previous_root_handle,
 			advance_current_state: false,
 			was_joined_before_state_install: Some((sender_user, was_joined_before_state_install)),
+			mtxdb_prewritten: false,
+			keys_pinned: false,
 		},
 	))
 	.await?;
@@ -944,6 +1115,7 @@ async fn join_room_by_id_helper_remote_process(
 	// First-join history is obtained by the client's normal backfill flow.
 	if had_timeline_before_join && !missing_latest.is_empty() {
 		drop(state_lock);
+		drop(federation_guard);
 		handle_missing_join_extremities(
 			services,
 			room_id,

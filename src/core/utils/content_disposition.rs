@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write as _};
 
 use slipstream::http_headers::{ContentDisposition, ContentDispositionType};
 
@@ -88,6 +88,44 @@ pub fn make_content_disposition(
 	)
 }
 
+/// Render a `Content-Disposition` header value as ASCII. Non-ASCII file names
+/// are sent as RFC 5987 `filename*` with an ASCII fallback, because modern
+/// `http` rejects non-visible-ASCII `String` header values.
+#[must_use]
+pub fn content_disposition_header(value: &ContentDisposition) -> String {
+	let mut header = value.disposition.to_string();
+	if let Some(filename) = &value.filename {
+		let fallback: String = filename
+			.chars()
+			.map(|character| if character.is_ascii() { character } else { '_' })
+			.collect();
+		let fallback = fallback.replace('\\', "\\\\").replace('"', "\\\"");
+		header.push_str("; filename=\"");
+		header.push_str(&fallback);
+		header.push('"');
+		if !filename.is_ascii() {
+			header.push_str("; filename*=UTF-8''");
+			for byte in filename.bytes() {
+				let allowed = byte.is_ascii_alphanumeric()
+					|| matches!(
+						byte,
+						b'!' | b'#'
+							| b'$' | b'&' | b'+' | b'-'
+							| b'.' | b'^' | b'_' | b'`'
+							| b'|' | b'~'
+					);
+				if allowed {
+					header.push(char::from(byte));
+				} else {
+					header.push('%');
+					let _ = write!(header, "{byte:02X}");
+				}
+			}
+		}
+	}
+	header
+}
+
 #[cfg(test)]
 mod tests {
 	#[test]
@@ -99,5 +137,16 @@ mod tests {
 	#[test]
 	fn preserves_empty_names() {
 		assert_eq!("", super::sanitise_filename(""));
+	}
+
+	#[test]
+	fn unicode_filenames_use_an_ascii_rfc5987_header() {
+		use slipstream::http_headers::{ContentDisposition, ContentDispositionType};
+
+		let value = ContentDisposition::new(ContentDispositionType::Inline)
+			.with_filename(Some("🐔.png".to_owned()));
+		let header = super::content_disposition_header(&value);
+		assert!(header.is_ascii());
+		assert_eq!(header, "inline; filename=\"_.png\"; filename*=UTF-8''%F0%9F%90%94.png");
 	}
 }

@@ -233,6 +233,27 @@ impl Map {
 		self.write(key, value);
 	}
 
+	/// Write a value and return storage errors to the caller instead of
+	/// panicking. Use this when a failed write must change the operation's
+	/// outcome (for example, when persisting a deferred event).
+	pub fn try_put<K, V>(&self, key: K, value: V) -> Result
+	where
+		K: DbKey + Debug,
+		V: DbKey,
+	{
+		let mut kb = KeyBuf::new();
+		let key = ser::serialize(&mut kb, key)?.to_vec();
+		let mut vb = ValBuf::new();
+		let value = ser::serialize(&mut vb, value)?.to_vec();
+		self.db.commit_batch(vec![batch::DbOp::Insert {
+			map_name: self.name,
+			key: key.clone(),
+			value,
+		}])?;
+		self.watchers.wake(&key);
+		Ok(())
+	}
+
 	pub fn insert<K, V>(&self, key: &K, value: V)
 	where
 		K: AsRef<[u8]> + ?Sized,
@@ -310,6 +331,19 @@ impl Map {
 		self.remove_raw(key.as_ref());
 	}
 
+	/// Remove a value and return storage errors to the caller instead of
+	/// panicking.
+	pub fn try_remove<K>(&self, key: &K) -> Result
+	where
+		K: AsRef<[u8]> + ?Sized + Debug,
+	{
+		let key = key.as_ref();
+		self.db
+			.commit_batch(vec![batch::DbOp::Remove { map_name: self.name, key: key.to_vec() }])?;
+		self.watchers.wake(key);
+		Ok(())
+	}
+
 	pub fn remove_raw(&self, key: &[u8]) {
 		self.db
 			.commit_batch(vec![batch::DbOp::Remove { map_name: self.name, key: key.to_vec() }])
@@ -374,6 +408,14 @@ impl Map {
 
 	pub fn raw_stream(&self) -> impl Stream<Item = Result<KeyVal<'static>>> + Send {
 		materialized(self.raw_items(crate::util::IteratorMode::Start))
+	}
+
+	/// Whether the map has no rows, without materializing the whole map.
+	pub fn is_empty(&self) -> Result<bool> { self.db.is_empty(self.name) }
+
+	/// Read the map's raw key/value rows synchronously for startup migrations.
+	pub fn raw_entries(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+		self.raw_items(crate::util::IteratorMode::Start)
 	}
 
 	pub fn raw_stream_from<P>(

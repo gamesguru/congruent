@@ -15,7 +15,10 @@ use http_body_util::{BodyExt, Full};
 
 use self::handler::{RouterExt, any, delete, get, post, put};
 pub(super) use self::{
-	args::{Args as Ruma, authenticate_user, authenticate_user_with_body},
+	args::{
+		Args as Ruma, authenticate_user, authenticate_user_with_body,
+		authenticate_user_with_body_and_device,
+	},
 	response::{ApiError, IntoResponse, Response, RumaResponse},
 };
 use crate::{admin, client, server};
@@ -240,9 +243,18 @@ pub fn build(
 		.ruma_route(&client::turn_server_route)
 		.ruma_route(&client::send_event_to_device_route)
 		.ruma_route(&client::create_content_route)
-		.ruma_route(&client::get_content_thumbnail_route)
-		.ruma_route(&client::get_content_route)
-		.ruma_route(&client::get_content_as_filename_route)
+		.route(
+			"/_matrix/client/v1/media/thumbnail/{server_name}/{media_id}",
+			get(client::get_content_thumbnail_route_http),
+		)
+		.route(
+			"/_matrix/client/v1/media/download/{server_name}/{media_id}",
+			get(client::get_content_route_http),
+		)
+		.route(
+			"/_matrix/client/v1/media/download/{server_name}/{media_id}/{filename}",
+			get(client::get_content_as_filename_route_http),
+		)
 		.route(
 			"/_matrix/client/v1/media/download/{server_name}/{media_id}/",
 			get(redirect_download_no_filename),
@@ -285,6 +297,11 @@ pub fn build(
 		.route(
 			"/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/{action}",
 			post(client::update_delayed_event_route),
+		)
+		.route(
+			"/_matrix/client/unstable/org.matrix.msc4140/rooms/{room_id}/delayed_event/\
+			 {event_type}/{txn_id}",
+			put(client::schedule_delayed_event_route),
 		)
 		.ruma_route(&client::get_tags_route)
 		.ruma_route(&client::update_tag_route)
@@ -331,7 +348,10 @@ pub fn build(
 			"/_synapse/admin/v1/register",
 			get(client::synapse_register_nonce).post(client::synapse_register),
 		)
-		.route("/_synapse/admin/v1/send_server_notice", post(client::synapse_send_server_notice))
+		.route(
+			"/_synapse/admin/v1/send_server_notice",
+			post(client::synapse_send_server_notice),
+		)
 		.route(
 			"/_synapse/admin/v1/send_server_notice/{txn_id}",
 			put(client::synapse_send_server_notice_txn),
@@ -419,9 +439,18 @@ pub fn build(
 			.ruma_route(&client::create_content_async_route)
 			.ruma_route(&client::get_media_config_legacy_route)
 			.ruma_route(&client::get_media_preview_legacy_route)
-			.ruma_route(&client::get_content_legacy_route)
-			.ruma_route(&client::get_content_as_filename_legacy_route)
-			.ruma_route(&client::get_content_thumbnail_legacy_route)
+			.route(
+				"/_matrix/media/v3/download/{server_name}/{media_id}",
+				get(client::get_content_legacy_legacy_route),
+			)
+			.route(
+				"/_matrix/media/v3/download/{server_name}/{media_id}/{filename}",
+				get(client::get_content_as_filename_legacy_legacy_route),
+			)
+			.route(
+				"/_matrix/media/v3/thumbnail/{server_name}/{media_id}",
+				get(client::get_content_thumbnail_legacy_legacy_route),
+			)
 			.route("/_matrix/media/v1/config", get(client::get_media_config_legacy_legacy_route))
 			.route("/_matrix/media/v1/upload", post(client::create_content_legacy_route))
 			.route(

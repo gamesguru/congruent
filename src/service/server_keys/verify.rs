@@ -5,7 +5,7 @@ use conduwuit::{
 };
 use slipstream::{
 	CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, RoomVersionId,
-	ServerName, UserId, signatures::Verified,
+	ServerName, ServerSigningKeyId, UserId, signatures::Verified, sswire::Base64,
 };
 
 /// Extract the origin server(s) from an event and strip all non-origin
@@ -17,7 +17,7 @@ use slipstream::{
 /// For room versions V1/V2, the "origin" includes both the sender's server and
 /// the event_id's server (since event_ids were server-assigned). For V3+,
 /// event_ids are content-hash-derived, so only the sender's server matters.
-fn isolate_origin_signatures(
+pub(super) fn isolate_origin_signatures(
 	event: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
 ) -> CanonicalJsonObject {
@@ -208,6 +208,18 @@ pub async fn verify_event_at(
 	room_version: Option<&RoomVersionId>,
 	context: &'static str,
 ) -> Result<Verified> {
+	self.verify_event_at_with_metadata(event, room_version, context, None)
+		.await
+}
+
+#[implement(super::Service)]
+pub(crate) async fn verify_event_at_with_metadata(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: Option<&RoomVersionId>,
+	context: &'static str,
+	metadata: Option<&super::EventKeyMetadataCache>,
+) -> Result<Verified> {
 	let room_version = room_version.unwrap_or(&RoomVersionId::V12);
 
 	// Per spec, only the origin server's signature is required.
@@ -216,9 +228,32 @@ pub async fn verify_event_at(
 	// Strip non-origin signatures before verification.
 	let event = isolate_origin_signatures(event, room_version);
 
-	let keys = self.get_event_keys(&event, room_version).await?;
-
-	let result = slipstream::signatures::verify_event(&keys, &event, room_version);
+	let keys = match metadata {
+		| Some(metadata) =>
+			self.get_event_keys_with_metadata(&event, room_version, metadata)
+				.await?,
+		| None => self.get_event_keys(&event, room_version).await?,
+	};
+	let retry_room_version = room_version.clone();
+	let worker_room_version = room_version.clone();
+	let (event, keys, initial_result) = self
+		.services
+		.server
+		.runtime()
+		.spawn_blocking(move || {
+			let result =
+				slipstream::signatures::verify_event(&keys, &event, &worker_room_version);
+			(event, keys, result)
+		})
+		.await?;
+	let result = match initial_result {
+		| Ok(verified) => Ok(verified),
+		| Err(original_error) => self
+			.verify_with_retained_key_bodies(&event, &retry_room_version, &keys)
+			.await
+			.map(|(verified, _)| verified)
+			.ok_or(original_error),
+	};
 	if let Err(ref e) = result {
 		let event_id = event
 			.get("event_id")
@@ -243,6 +278,184 @@ pub async fn verify_event_at(
 	}
 
 	result.map_err(Into::into)
+}
+
+/// Returns the result together with the key map that verified the event.
+#[implement(super::Service)]
+pub(super) async fn verify_with_retained_key_bodies(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	base_keys: &super::PubKeyMap,
+) -> Option<(Verified, super::PubKeyMap)> {
+	self.verify_with_retained_key_bodies_and_evidence(event, room_version, base_keys, &[])
+		.await
+}
+
+#[implement(super::Service)]
+pub(super) async fn verify_with_retained_key_bodies_and_evidence(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	base_keys: &super::PubKeyMap,
+	evidence: &[super::KeyPinEvidence],
+) -> Option<(Verified, super::PubKeyMap)> {
+	use slipstream::signatures::required_keys;
+
+	let required = required_keys(event, room_version).ok()?;
+	let event_ts = event
+		.get("origin_server_ts")
+		.and_then(slipstream::json::Value::as_i64)
+		.and_then(|ts| u64::try_from(ts).ok())
+		.map(slipstream::MilliSecondsSinceUnixEpoch)?;
+	let validity_policy = super::get::validity_policy_for_version(room_version);
+	let mut candidates = vec![base_keys.clone()];
+	for (origin, key_ids) in required {
+		for key_id in key_ids {
+			// Try the body the key record currently binds first, then the
+			// retained history and any pending evidence.
+			let mut bodies = Vec::new();
+			if let Some(current) = base_keys
+				.get(&origin)
+				.and_then(|server_keys| server_keys.get(&key_id))
+				.cloned()
+			{
+				bodies.push(current);
+			}
+			for body in self.retained_event_key_bodies(
+				&origin,
+				&key_id,
+				event_ts,
+				validity_policy,
+				evidence,
+			) {
+				if !bodies.contains(&body) {
+					bodies.push(body);
+				}
+			}
+			if bodies.is_empty() {
+				continue;
+			}
+			let mut expanded = Vec::new();
+			for candidate in &candidates {
+				for body in &bodies {
+					let mut candidate = candidate.clone();
+					candidate
+						.entry(origin.clone())
+						.or_default()
+						.insert(key_id.clone(), body.clone());
+					expanded.push(candidate);
+					if expanded.len() >= 128 {
+						break;
+					}
+				}
+				if expanded.len() >= 128 {
+					break;
+				}
+			}
+			if !expanded.is_empty() {
+				candidates = expanded;
+			}
+		}
+	}
+	let room_version = room_version.clone();
+	let event = event.clone();
+	self.services
+		.server
+		.runtime()
+		.spawn_blocking(move || {
+			candidates.into_iter().find_map(|keys| {
+				slipstream::signatures::verify_event(&keys, &event, &room_version)
+					.ok()
+					.map(|verified| (verified, keys))
+			})
+		})
+		.await
+		.ok()
+		.flatten()
+}
+
+/// The object `event`'s signatures cover: its redacted form, with the
+/// signatures restored for `verify_json`, which checks what it is given.
+fn redacted_for_signature_check(
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+) -> Option<CanonicalJsonObject> {
+	let mut event = event.clone();
+	if !matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2) {
+		event.remove("event_id");
+	}
+	let CanonicalJsonValue::Object(all_signatures) = event.get("signatures")? else {
+		return None;
+	};
+	let CanonicalJsonValue::Object(origin_signatures) = all_signatures.get(origin.as_str())?
+	else {
+		return None;
+	};
+	let signature = origin_signatures.get(key_id.as_str())?.clone();
+	let redacted = rezzy::try_canonical_redacted_json(
+		&slipstream::json::Value::Object(event),
+		room_version.as_str(),
+	)
+	.ok()?;
+	let mut redacted: CanonicalJsonObject = slipstream::codec::from_str(&redacted).ok()?;
+	// `verify_json` skips signatures it has no key for, but it errors if none
+	// match. Keep only the signature this payload-backed candidate proves, so
+	// the check stays scoped even if `keys` ever carries more than one signer.
+	let mut origin_signatures = CanonicalJsonObject::new();
+	origin_signatures.insert(key_id.to_string(), signature);
+	let mut signatures = CanonicalJsonObject::new();
+	signatures.insert(origin.to_string(), CanonicalJsonValue::Object(origin_signatures));
+	redacted.insert("signatures".to_owned(), CanonicalJsonValue::Object(signatures));
+	Some(redacted)
+}
+
+/// Whether `body` validates the signature from `origin` under `key_id` on
+/// `redacted`, as returned by `redacted_for_signature_check`.
+fn body_verifies_signature(
+	redacted: &CanonicalJsonObject,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	body: &Base64,
+) -> bool {
+	let mut keys = super::PubKeyMap::new();
+	let mut set = super::PubKeys::new();
+	set.insert(key_id.to_owned(), body.clone());
+	keys.insert(origin.to_owned(), set);
+	slipstream::signatures::verify_json(&keys, redacted).is_ok()
+}
+
+/// Whether `event` has a signature from `origin` under `key_id` that a
+/// payload-backed body can prove. Candidate bodies come from retained signed
+/// payloads, pending copies, or `evidence`, and must be eligible at the event's
+/// timestamp. Unlike a whole-event check, this is scoped to one origin, so the
+/// deferred worker can decide whether to query notaries for that origin alone.
+#[implement(super::Service)]
+pub fn event_signature_is_backed(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	origin: &ServerName,
+	key_id: &ServerSigningKeyId,
+	evidence: &[super::KeyPinEvidence],
+) -> bool {
+	let Some(event_ts) = event
+		.get("origin_server_ts")
+		.and_then(slipstream::json::Value::as_i64)
+		.and_then(|ts| u64::try_from(ts).ok())
+		.map(slipstream::MilliSecondsSinceUnixEpoch)
+	else {
+		return false;
+	};
+	let Some(redacted) = redacted_for_signature_check(event, room_version, origin, key_id) else {
+		return false;
+	};
+	let validity_policy = super::get::validity_policy_for_version(room_version);
+	self.retained_event_key_bodies(origin, key_id, event_ts, validity_policy, evidence)
+		.iter()
+		.any(|body| body_verifies_signature(&redacted, origin, key_id, body))
 }
 
 #[implement(super::Service)]
@@ -288,4 +501,93 @@ where
 				res.unwrap_or_else(|e| Err(conduwuit::err!(Database("Join task failed: {e}"))))
 			},
 		)
+}
+
+#[cfg(test)]
+mod tests {
+	use slipstream::{
+		CanonicalJsonObject, CanonicalJsonValue, OwnedServerSigningKeyId, RoomVersionId,
+		ServerName,
+		signatures::{Ed25519KeyPair, hash_and_sign_event},
+		sswire::Base64,
+	};
+
+	use super::{body_verifies_signature, redacted_for_signature_check};
+
+	fn signed_event(
+		room_version: &RoomVersionId,
+	) -> (CanonicalJsonObject, Ed25519KeyPair, OwnedServerSigningKeyId) {
+		let der = Ed25519KeyPair::generate().unwrap();
+		let pair = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
+		let key_id =
+			OwnedServerSigningKeyId::parse(format!("ed25519:{}", pair.version())).unwrap();
+		// Redaction drops `content.body` and the unknown top-level key, so the
+		// signature does not cover the event as written.
+		let mut event: CanonicalJsonObject = slipstream::codec::from_str(
+			r#"{"type":"m.room.message","room_id":"!r:origin.example",
+				"sender":"@a:origin.example","origin_server_ts":1,
+				"content":{"msgtype":"m.text","body":"hello"},"extra":true}"#,
+		)
+		.unwrap();
+		if matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2) {
+			event.insert(
+				"event_id".to_owned(),
+				CanonicalJsonValue::String("$event:origin.example".into()),
+			);
+		}
+		hash_and_sign_event("origin.example", &pair, &mut event, room_version).unwrap();
+		let other_der = Ed25519KeyPair::generate().unwrap();
+		let other = Ed25519KeyPair::from_der(&other_der, "other".to_owned()).unwrap();
+		hash_and_sign_event("relay.example", &other, &mut event, room_version).unwrap();
+		(event, pair, key_id)
+	}
+
+	#[test]
+	fn matching_body_verifies_redacted_signature_without_relay_keys() {
+		let room_version = RoomVersionId::V12;
+		let (event, pair, key_id) = signed_event(&room_version);
+		let origin = ServerName::parse("origin.example").unwrap();
+		let redacted =
+			redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
+		assert!(body_verifies_signature(
+			&redacted,
+			&origin,
+			&key_id,
+			&Base64::new(pair.public_key().to_vec()),
+		));
+	}
+
+	#[test]
+	fn another_body_does_not_verify_the_signature() {
+		let room_version = RoomVersionId::V12;
+		let (event, _pair, key_id) = signed_event(&room_version);
+		let origin = ServerName::parse("origin.example").unwrap();
+		let redacted =
+			redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
+		let der = Ed25519KeyPair::generate().unwrap();
+		let other = Ed25519KeyPair::from_der(&der, "test".to_owned()).unwrap();
+		assert!(!body_verifies_signature(
+			&redacted,
+			&origin,
+			&key_id,
+			&Base64::new(other.public_key().to_vec()),
+		));
+	}
+
+	#[test]
+	fn v1_and_v2_signatures_keep_the_event_id() {
+		for room_version in [RoomVersionId::V1, RoomVersionId::V2] {
+			let (event, pair, key_id) = signed_event(&room_version);
+			let origin = ServerName::parse("origin.example").unwrap();
+			let redacted =
+				redacted_for_signature_check(&event, &room_version, &origin, &key_id).unwrap();
+			assert_eq!(redacted.get("event_id"), event.get("event_id"));
+			assert!(body_verifies_signature(
+				&redacted,
+				&origin,
+				&key_id,
+				&Base64::new(pair.public_key().to_vec()),
+			));
+		}
+	}
 }

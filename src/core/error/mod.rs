@@ -93,6 +93,10 @@ pub enum Error {
 	ContentDisposition(#[from] slipstream::http_headers::ContentDispositionParseError),
 	#[error("{0}")]
 	Database(Cow<'static, str>),
+	/// An otherwise-valid event is waiting for signing-key evidence before it
+	/// can be accepted. Callers may persist and retry the event.
+	#[error("Deferred signing-key evidence: {0}")]
+	ServerKeyEvidenceDeferred(Cow<'static, str>),
 	#[error("Feature '{0}' is not available on this server.")]
 	FeatureDisabled(Cow<'static, str>),
 	#[error("Remote server {0} responded with: {1}")]

@@ -7,14 +7,15 @@ use conduwuit::{
 		ReadyExt,
 		stream::{BroadbandExt, TryIgnore},
 	},
+	warn,
 };
-use database::{Deserialized, Json, Map};
+use database::Map;
 use futures::{FutureExt, Stream, StreamExt};
 use slipstream::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, RoomId,
 };
 
-use crate::{Dep, rooms, rooms::short::ShortRoomId};
+use crate::{Dep, rooms, rooms::short::ShortRoomId, server_keys};
 
 pub struct Service {
 	db: Data,
@@ -22,29 +23,37 @@ pub struct Service {
 }
 
 struct Data {
-	eventid_pdu: Arc<Map>,
 	eventid_metadata: Arc<Map>,
 	shorteventid_shortprevevents: Arc<Map>,
-	shorteventid_shortauthevents: Arc<Map>,
+	mtxdb_events: conduwuit_mtxdb::events::EventAdapter,
+	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
+	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
 }
 
 struct Services {
 	short: Dep<rooms::short::Service>,
 	timeline: Dep<rooms::timeline::Service>,
+	server_keys: Dep<server_keys::Service>,
 }
 
 impl crate::Service for Service {
 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
 			db: Data {
-				eventid_pdu: args.db["eventid_pdu"].clone(),
 				eventid_metadata: args.db["eventid_metadata"].clone(),
 				shorteventid_shortprevevents: args.db["shorteventid_shortprevevents"].clone(),
-				shorteventid_shortauthevents: args.db["shorteventid_shortauthevents"].clone(),
+				mtxdb_events: conduwuit_mtxdb::events::EventAdapter::new(args.mtxdb.clone()),
+				mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
+					args.mtxdb.clone(),
+				),
+				mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter::new(
+					args.mtxdb.clone(),
+				),
 			},
 			services: Services {
 				short: args.depend::<rooms::short::Service>("rooms::short"),
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
+				server_keys: args.depend::<server_keys::Service>("server_keys"),
 			},
 		}))
 	}
@@ -54,22 +63,28 @@ impl crate::Service for Service {
 
 /// Returns the pdu from the outlier tree.
 #[implement(Service)]
-pub async fn get_outlier_pdu_json(&self, event_id: &EventId) -> Result<CanonicalJsonObject> {
-	self.db
-		.eventid_pdu
-		.get(event_id.as_bytes())
-		.await
-		.deserialized()
+pub fn get_outlier_pdu_json(&self, event_id: &EventId) -> Result<CanonicalJsonObject> {
+	let room_id = self
+		.db
+		.mtxdb_events
+		.locate_event(event_id.as_bytes())
+		.map_err(|error| conduwuit::err!(Database("mtxdb event lookup failed: {error}")))?
+		.ok_or_else(|| conduwuit::err!(Request(NotFound("event not found in mtxdb"))))?;
+	let bytes = self
+		.db
+		.mtxdb_events
+		.get_event(&room_id, event_id.as_bytes())
+		.map_err(|error| conduwuit::err!(Database("mtxdb event lookup failed: {error}")))?
+		.ok_or_else(|| conduwuit::err!(Request(NotFound("event body not found in mtxdb"))))?;
+	let bytes = rooms::stored_event::with_event_id(event_id.as_bytes(), bytes)?;
+	database::from_json_slice(&bytes)
 }
 
 /// Returns the pdu from the outlier tree.
 #[implement(Service)]
-pub async fn get_pdu_outlier(&self, event_id: &EventId) -> Result<PduEvent> {
-	self.db
-		.eventid_pdu
-		.get_nocache(event_id.as_bytes())
-		.await
-		.deserialized()
+pub fn get_pdu_outlier(&self, event_id: &EventId) -> Result<PduEvent> {
+	let json = self.get_outlier_pdu_json(event_id)?;
+	Ok(slipstream::codec::from_value(&slipstream::json::Value::Object(json))?)
 }
 
 #[implement(Service)]
@@ -88,7 +103,7 @@ pub fn stream_keys(&self) -> impl Stream<Item = OwnedEventId> + Send + '_ {
 #[implement(Service)]
 pub fn stream(&self) -> impl Stream<Item = (OwnedEventId, PduEvent)> + Send + '_ {
 	self.stream_keys().broad_filter_map(move |eid| async move {
-		let pdu = self.get_pdu_outlier(&eid).await.ok()?;
+		let pdu = self.get_pdu_outlier(&eid).ok()?;
 		Some((eid, pdu))
 	})
 }
@@ -129,7 +144,7 @@ pub fn room_stream<'a>(
 		.broad_filter_map(move |(eid, meta_short_room_id)| {
 			let room_id = room_id_clone.clone();
 			async move {
-				let pdu = self.get_pdu_outlier(&eid).await.ok()?;
+				let pdu = self.get_pdu_outlier(&eid).ok()?;
 				// If metadata had a 0 short_room_id, we must check the actual PDU room_id
 				if meta_short_room_id == 0
 					&& pdu.room_id().map(OwnedRoomId::as_str) != Some(&*room_id)
@@ -194,7 +209,7 @@ fn add_pdu_outlier_inner(
 ) {
 	let mut batch = database::Batch::new();
 	self.add_pdu_outlier_batch(&mut batch, event_id, pdu, room_id);
-	self.db.eventid_pdu.apply_batch(batch);
+	self.db.eventid_metadata.apply_batch(batch);
 }
 
 /// Determine the room a PDU belongs to, mirroring the priority order used in
@@ -207,17 +222,10 @@ fn derive_room_id(
 	room_id: Option<&RoomId>,
 	event_id: &EventId,
 ) -> Option<OwnedRoomId> {
-	pdu.get("room_id")
-		.and_then(CanonicalJsonValue::as_str)
-		.and_then(|r| OwnedRoomId::parse(r).ok())
-		.or_else(|| room_id.map(ToOwned::to_owned))
-		.or_else(|| {
-			let is_create =
-				pdu.get("type").and_then(CanonicalJsonValue::as_str) == Some("m.room.create");
-			is_create
-				.then(|| event_id.as_str().replace('$', "!"))
-				.and_then(|r| OwnedRoomId::parse(r).ok())
-		})
+	let mut pdu = pdu.clone();
+	pdu.entry("event_id".to_owned())
+		.or_insert_with(|| CanonicalJsonValue::String(event_id.as_str().to_owned()));
+	conduwuit::matrix::event::room_id_from_pdu(&pdu, room_id).ok()
 }
 
 /// Append the PDU as an outlier using a Batch.
@@ -247,6 +255,15 @@ pub fn add_pdu_outlier_batch_demote<'a>(
 	self.add_pdu_outlier_batch_impl(batch, event_id, pdu, room_id, true);
 }
 
+/// Stage an outlier body and, when it parses, metadata and legacy prev edges.
+/// `room_id` supplies room context; `demote` permits replacing timeline metadata.
+/// Otherwise, a known timeline event is left untouched.
+///
+/// When the room version can be resolved through the local fallback chain
+/// (mtxdb metadata, collection metadata, then the legacy room-version map),
+/// also write the event and edges to mtxdb separately from `batch`. A missing
+/// version (after those fallbacks) or an mtxdb write failure skips staging the
+/// outlier, because mtxdb is authoritative. Short-ID allocation failures panic.
 #[implement(Service)]
 fn add_pdu_outlier_batch_impl<'a>(
 	&'a self,
@@ -257,8 +274,8 @@ fn add_pdu_outlier_batch_impl<'a>(
 	demote: bool,
 ) {
 	// Guard: never overwrite an event that already has a timeline entry.
-	// The eventid_pdu and eventid_metadata tables are shared between timeline
-	// and outlier paths. Re-adding a timeline event as an outlier would set
+	// Event metadata is shared between timeline and outlier paths. Re-adding a
+	// timeline event as an outlier would set
 	// is_outlier=true and zero out deprecated_local_topo_depth, making the event
 	// invisible to /sync's timeline iterator (the "stuck state" bug).
 	if let Ok(existing_meta) = self.db.eventid_metadata.get_blocking(event_id.as_bytes()) {
@@ -277,18 +294,115 @@ fn add_pdu_outlier_batch_impl<'a>(
 	pdu.insert("event_id".to_owned(), CanonicalJsonValue::String(event_id.as_str().to_owned()));
 
 	let room_id_from_pdu = derive_room_id(&pdu, room_id, event_id);
+	let Some(room_id) = room_id_from_pdu.as_ref() else {
+		warn!(%event_id, "Skipping outlier without a room ID; mtxdb is authoritative");
+		return;
+	};
 
 	// --- Phase 1: Write ---
-	self.db
-		.eventid_pdu
-		.batch_raw_put(batch, event_id.as_bytes(), Json(&pdu));
-
 	if let Ok(parsed_pdu) =
 		slipstream::codec::from_value::<PduEvent>(&slipstream::json::Value::Object(pdu.clone()))
 	{
-		let short_room_id = room_id_from_pdu
-			.as_ref()
-			.map_or(0, |rid| self.services.short.get_or_create_shortroomid_blocking(rid));
+		let json = slipstream::codec::to_string(&pdu);
+		let prev: Vec<_> = parsed_pdu.prev_events().map(EventId::as_bytes).collect();
+		let auth: Vec<_> = parsed_pdu.auth_events().map(EventId::as_bytes).collect();
+		// A create event names its own room version; it is committed in the
+		// same mtxdb transaction as the event body below, never before it.
+		let create_version =
+			if parsed_pdu.kind == slipstream::events::TimelineEventType::RoomCreate {
+				match parsed_pdu
+					.get_content::<slipstream::events::room::create::RoomCreateEventContent>()
+				{
+					| Ok(content) => Some(content.room_version),
+					| Err(error) => {
+						warn!(?error, %room_id, %event_id, "Skipping invalid room-create outlier");
+						return;
+					},
+				}
+			} else {
+				None
+			};
+		if create_version.is_none() {
+			if let Err(error) = self.services.short.get_room_version_blocking(room_id) {
+				if error.is_not_found() {
+					warn!(
+						%room_id,
+						%event_id,
+						"Skipping outlier before room version is established"
+					);
+				} else {
+					warn!(
+						?error,
+						%room_id,
+						%event_id,
+						"Room-version lookup failed; skipping outlier"
+					);
+				}
+				return;
+			}
+		}
+		for auth_event in parsed_pdu.auth_events() {
+			let _ = self
+				.services
+				.short
+				.get_or_create_shorteventid_blocking(auth_event);
+		}
+		// A matching body and auth-edge row means the event write already
+		// completed atomically. Repair a partial write instead of skipping it.
+		let already_stored = self
+			.db
+			.mtxdb_events
+			.event_matches_with_edges(room_id.as_bytes(), event_id.as_bytes(), json.as_bytes())
+			.unwrap_or(false);
+		if !already_stored {
+			if let Err(error) =
+				rooms::timeline::retry::retry_stale_blocking(|| match create_version.as_ref() {
+					| Some(version) => self.db.mtxdb_events.write_create_event_with_room_version(
+						room_id.as_bytes(),
+						event_id.as_bytes(),
+						json.as_bytes(),
+						&prev,
+						&auth,
+						version.as_str(),
+					),
+					| None => self.db.mtxdb_events.write_event_with_edges(
+						room_id.as_bytes(),
+						event_id.as_bytes(),
+						json.as_bytes(),
+						&prev,
+						&auth,
+					),
+				}) {
+				warn!(
+					?error,
+					%room_id,
+					%event_id,
+					"Failed to write outlier event and auth edges to mtxdb; not storing the event"
+				);
+				return;
+			}
+		}
+		if let Err(error) =
+			self.db
+				.mtxdb_room_flags
+				.mark_present(room_id.as_bytes(), event_id.as_bytes(), true)
+		{
+			warn!(?error, %room_id, %event_id, "Failed to update room flags for outlier");
+		}
+		// The mtxdb record is already committed with the create event (or was
+		// from an earlier write); this idempotent call refreshes the legacy map
+		// and the in-memory cache, and repairs a create stored before the
+		// version was bundled with it.
+		if let Some(version) = create_version.as_ref() {
+			if let Err(error) = self.services.short.set_room_version(room_id, version) {
+				warn!(?error, %room_id, %event_id, "Skipping outlier without mtxdb room-version metadata");
+				return;
+			}
+		}
+		let short_room_id = self
+			.services
+			.short
+			.get_or_create_shortroomid_blocking(room_id);
 
 		// `PduEvent::rejected` is `#[serde(skip)]` (bookkeeping only, never on
 		// the wire), so a freshly-parsed `parsed_pdu` always reports
@@ -334,46 +448,72 @@ fn add_pdu_outlier_batch_impl<'a>(
 		self.db
 			.shorteventid_shortprevevents
 			.batch_put(batch, &key_bytes, &val_bytes);
-
-		let auth_shorts: Vec<rooms::short::ShortEventId> = parsed_pdu
-			.auth_events()
-			.map(|auth| {
-				self.services
-					.short
-					.get_or_create_shorteventid_blocking(auth)
-			})
-			.collect();
-
-		let auth_val_bytes = auth_shorts
-			.iter()
-			.flat_map(|s| s.to_be_bytes())
-			.collect::<Vec<u8>>();
-
-		self.db
-			.shorteventid_shortauthevents
-			.batch_put(batch, &key_bytes, &auth_val_bytes);
 	}
 }
 
 /// Apply a batch of outlier insertions
 #[implement(Service)]
 pub fn apply_outlier_batch(&self, batch: database::Batch<'_>) {
-	self.db.eventid_pdu.apply_batch(batch);
+	self.db.eventid_metadata.apply_batch(batch);
 }
 
 /// Remove the PDU from the outlier tree.
+///
+/// Returns `true` when the event was actually removed, meaning it can no longer
+/// be used for authorization. That releases its key pins. An event that is in
+/// the timeline is only unflagged and keeps them.
 #[implement(Service)]
-pub async fn remove_outlier(&self, event_id: &EventId) {
+pub async fn remove_outlier(&self, event_id: &EventId, room_id: Option<&RoomId>) -> bool {
 	if !self
 		.services
 		.timeline
 		.non_outlier_pdu_exists(event_id)
 		.await
 	{
-		self.db.eventid_pdu.remove(event_id.as_bytes());
 		self.db.eventid_metadata.remove(event_id.as_bytes());
+		// The event body and its auth edges remain in mtxdb, so they could still
+		// be loaded as authorization context. Record an authoritative permanent
+		// rejection before releasing the pins that would otherwise keep those
+		// keys verifiable.
+		let rejection = rooms::pdu_metadata::RejectionCode::AuthCheckFailed;
+		self.services.short.leanevent_cache.invalidate(event_id);
+		if let Err(error) = self
+			.db
+			.mtxdb_verdicts
+			.update(event_id.as_bytes(), |verdict| {
+				if verdict.rejection.is_none_or(|old| {
+					rooms::pdu_metadata::RejectionCode::from_u8(old).is_retryable()
+				}) {
+					verdict.rejection = Some(rejection.to_u8());
+				}
+			}) {
+			warn!(?error, %event_id, "Failed to record rejection for purged outlier");
+		} else if let Some(room_id) = room_id
+			&& let Ok(Some(verdict)) = self.db.mtxdb_verdicts.get(event_id.as_bytes())
+		{
+			if let Err(error) = self.db.mtxdb_room_flags.refresh_verdict_flags(
+				room_id.as_bytes(),
+				event_id.as_bytes(),
+				Some(&verdict),
+			) {
+				warn!(?error, %event_id, "Failed to refresh flags for purged outlier");
+			}
+		}
+		if let Err(error) = self
+			.services
+			.server_keys
+			.release_event_keys_in_room(event_id, room_id)
+			.await
+		{
+			warn!(
+				%event_id,
+				"Failed to release keys of removed outlier: {error}"
+			);
+		}
+		true
 	} else {
 		self.clear_outlier_flag(event_id);
+		false
 	}
 }
 
