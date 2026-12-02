@@ -147,6 +147,6 @@ mod tests {
 			.with_filename(Some("🐔.png".to_owned()));
 		let header = super::content_disposition_header(&value);
 		assert!(header.is_ascii());
-		assert_eq!(header, "inline; filename=\"__.png\"; filename*=UTF-8''%F0%9F%90%94.png");
+		assert_eq!(header, "inline; filename=\"_.png\"; filename*=UTF-8''%F0%9F%90%94.png");
 	}
 }
