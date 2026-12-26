@@ -164,8 +164,7 @@ impl VerdictAdapter {
 			let _write_lock = self.store.write_lock(ShardType::EventDag, collection);
 			let tx = self.store.begin_transaction();
 			let nodes: Vec<NodeId> = entries.iter().map(|(node, _)| *node).collect();
-			let (values, version) =
-				tx.get_with_collection_version(ShardType::EventDag, collection, &nodes)?;
+			let values = tx.get_for_update(ShardType::EventDag, collection, &nodes)?;
 			let mut updates = Vec::with_capacity(entries.len());
 			for ((node, event_id), value) in entries.iter().zip(values) {
 				let mut verdict = match value {
@@ -183,7 +182,6 @@ impl VerdictAdapter {
 				change(event_id, &mut verdict);
 				updates.push((*node, *event_id, verdict));
 			}
-			tx.expect_collection_version(ShardType::EventDag, collection, version)?;
 			for (node, event_id, verdict) in updates {
 				if verdict.is_empty() {
 					tx.remove(ShardType::EventDag, collection, node)?;
@@ -209,8 +207,7 @@ impl VerdictAdapter {
 		let collection = event_verdict_collection_id(&node);
 		let _write_lock = self.store.write_lock(ShardType::EventDag, collection);
 		let tx = self.store.begin_transaction();
-		let (values, version) =
-			tx.get_with_collection_version(ShardType::EventDag, collection, &[node])?;
+		let values = tx.get_for_update(ShardType::EventDag, collection, &[node])?;
 		let mut verdict = match values.into_iter().next().flatten() {
 			| Some(bytes) => {
 				let (stored_event, verdict) = decode_verdict(&bytes)?;
@@ -226,15 +223,12 @@ impl VerdictAdapter {
 		let previous = verdict.clone();
 		change(&mut verdict);
 		if verdict == previous {
-			// Preserve the read-modify-write's collection fence even when this
-			// call is a no-op. Another process may update the verdict after our
-			// read; without validating the version, this call could return while
+			// Commit even a no-op, to check the read. Another process may update
+			// the verdict after it; otherwise this call could return while
 			// silently skipping a change that became necessary concurrently.
-			tx.expect_collection_version(ShardType::EventDag, collection, version)?;
 			tx.commit()?;
 			return Ok(false);
 		}
-		tx.expect_collection_version(ShardType::EventDag, collection, version)?;
 		self.stage(&tx, event_id, &verdict)?;
 		tx.commit()?;
 		Ok(true)

@@ -18,7 +18,6 @@ use crate::StorageError;
 
 pub type CollectionId = [u8; 16];
 pub type NodeId = [u8; 16];
-pub type VersionedRead = (Vec<Option<Vec<u8>>>, u64);
 
 /// How often the maintenance thread syncs the pools.
 ///
@@ -481,26 +480,22 @@ pub struct MtxdbTransaction<'a> {
 }
 
 impl<'a> MtxdbTransaction<'a> {
-	/// Read records through this transaction and capture the collection version
-	/// from the same read. Pass that version to [`Self::expect_collection_version`]
-	/// before committing any writes based on the result.
-	pub fn get_with_collection_version(
+	/// Read records through this transaction, and make its commit fail with
+	/// [`StorageError::StaleRead`] if any of them, present or absent, has
+	/// changed since.
+	pub fn get_for_update(
 		&self,
 		shard: ShardType,
 		collection: CollectionId,
 		nodes: &[NodeId],
-	) -> Result<VersionedRead, StorageError> {
+	) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
 		self.counters.reads.fetch_add(1, Ordering::Relaxed);
-		let (values, version) = self
+		Ok(self
 			.tx
-			.get_with_collection_version(shard, &collection, nodes)?;
-		Ok((
-			values
-				.into_iter()
-				.map(|value| value.map(|node| node.bytes.to_vec()))
-				.collect(),
-			version,
-		))
+			.get_for_update(shard, &collection, nodes)?
+			.into_iter()
+			.map(|value| value.map(|node| node.bytes.to_vec()))
+			.collect())
 	}
 
 	/// Read records through this transaction's staged writes first, then the

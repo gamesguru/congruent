@@ -110,9 +110,8 @@ pub fn set_room_version(
 /// whatever else `tx` writes (for example the room's create event).
 ///
 /// Idempotent for an identical version; a different recorded version is a
-/// `Collision`. The write is guarded by the collection version, so a racing
-/// writer surfaces as `StaleRead` at commit and the caller retries the whole
-/// transaction.
+/// `Collision`. `tx` depends on the stored record, so a racing writer surfaces
+/// as `StaleRead` at commit and the caller retries the whole transaction.
 pub fn stage_room_version(
 	tx: &MtxdbTransaction<'_>,
 	room_id: &[u8],
@@ -121,8 +120,7 @@ pub fn stage_room_version(
 	let collection = version_collection(room_id);
 	let node = version_node();
 	let record = encode_record(room_id, version)?;
-	let (values, collection_version) =
-		tx.get_with_collection_version(ShardType::ServerInfo, collection, &[node])?;
+	let values = tx.get_for_update(ShardType::ServerInfo, collection, &[node])?;
 	if let Some(existing) = values.into_iter().next().flatten() {
 		return match decode_record(&existing, room_id)? {
 			| Some(existing) if existing == version => Ok(()),
@@ -134,8 +132,7 @@ pub fn stage_room_version(
 				Err(StorageError::Collision("room-version collection key collision".into())),
 		};
 	}
-	tx.put(ShardType::ServerInfo, collection, node, &record)?;
-	tx.expect_collection_version(ShardType::ServerInfo, collection, collection_version)
+	tx.put(ShardType::ServerInfo, collection, node, &record)
 }
 
 /// Read a room version from the collection header written by the mtxdb importer.
