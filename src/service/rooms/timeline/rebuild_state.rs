@@ -518,8 +518,7 @@ impl super::Service {
 			| "1" => rezzy::StateResVersion::V1,
 			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
 				rezzy::StateResVersion::V2,
-			| "12" => rezzy::StateResVersion::V2_1,
-			| _ => rezzy::StateResVersion::V2_1_1,
+			| _ => rezzy::StateResVersion::V2_1,
 		};
 
 		// ── Compute state at all events via rezzy streaming ──
@@ -866,15 +865,9 @@ impl super::Service {
 			| "1" => rezzy::StateResVersion::V1,
 			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
 				rezzy::StateResVersion::V2,
-			| "12" => rezzy::StateResVersion::V2_1,
-			| _ => rezzy::StateResVersion::V2_1_1,
+			| _ => rezzy::StateResVersion::V2_1,
 		};
-		let is_v2_1_plus = matches!(
-			version,
-			rezzy::StateResVersion::V2_1
-				| rezzy::StateResVersion::V2_1_1
-				| rezzy::StateResVersion::V2_2
-		);
+		let is_v2_1_plus = version.is_v2_1_plus();
 
 		// 3. Compute auth chains (needed for both V2 auth diff and V2_1+ context)
 		let mut union_auth = Bitmap::new();

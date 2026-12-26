@@ -28,8 +28,6 @@ pub fn to_state_res_version(room_version_id: &RoomVersionId) -> StateResVersion 
 
 	if rv.state_res == RoomVersion::V1.state_res {
 		StateResVersion::V1
-	} else if rv.state_res == RoomVersion::V12_1.state_res {
-		StateResVersion::V2_1_1
 	} else if rv.state_res == RoomVersion::V12.state_res {
 		StateResVersion::V2_1
 	} else {

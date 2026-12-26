@@ -238,41 +238,36 @@ where
 		| "1" => rezzy::StateResVersion::V1,
 		| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
 			rezzy::StateResVersion::V2,
-		| "12" => rezzy::StateResVersion::V2_1,
-		| _ => rezzy::StateResVersion::V2_1_1,
+		| _ => rezzy::StateResVersion::V2_1,
 	};
 
 	let timeline = &self.services.timeline;
 	let prefetch_cache_ref = prefetch_cache;
 	let meta = &self.services.pdu_metadata;
-	let prefetched_auth_context: HashMap<OwnedEventId, conduwuit_core::PduEvent> = if matches!(
-		version,
-		rezzy::StateResVersion::V2_1
-			| rezzy::StateResVersion::V2_1_1
-			| rezzy::StateResVersion::V2_2
-	) {
-		let starting_events: Vec<OwnedEventId> = lean_state_sets
-			.iter()
-			.flat_map(rezzy::PersistentOrdMap::values)
-			.filter_map(|event_id| OwnedEventId::parse(event_id.as_str()).ok())
-			.collect();
-		match timeline.get_mtxdb_auth_context(room_id, &starting_events) {
-			| Ok(events) => events
-				.into_iter()
-				.map(|event| (event.event_id.clone(), event))
-				.collect(),
-			| Err(error) => {
-				debug!(
-					%error,
-					room_id = %room_id,
-					"Failed to preload mtxdb auth context; using event-by-event lookup"
-				);
-				HashMap::new()
-			},
-		}
-	} else {
-		HashMap::new()
-	};
+	let prefetched_auth_context: HashMap<OwnedEventId, conduwuit_core::PduEvent> =
+		if version.is_v2_1_plus() {
+			let starting_events: Vec<OwnedEventId> = lean_state_sets
+				.iter()
+				.flat_map(rezzy::PersistentOrdMap::values)
+				.filter_map(|event_id| OwnedEventId::parse(event_id.as_str()).ok())
+				.collect();
+			match timeline.get_mtxdb_auth_context(room_id, &starting_events) {
+				| Ok(events) => events
+					.into_iter()
+					.map(|event| (event.event_id.clone(), event))
+					.collect(),
+				| Err(error) => {
+					debug!(
+						%error,
+						room_id = %room_id,
+						"Failed to preload mtxdb auth context; using event-by-event lookup"
+					);
+					HashMap::new()
+				},
+			}
+		} else {
+			HashMap::new()
+		};
 	let prefetched_auth_context_ref = &prefetched_auth_context;
 	let fetch_pdu = move |eid: &OwnedEventId| -> Option<conduwuit_core::PduEvent> {
 		// This synchronous provider may block only on database-pool I/O. The
@@ -343,12 +338,7 @@ where
 		fetch_pdu,
 	};
 
-	let resolved_lean = if matches!(
-		version,
-		rezzy::StateResVersion::V2_1
-			| rezzy::StateResVersion::V2_1_1
-			| rezzy::StateResVersion::V2_2
-	) {
+	let resolved_lean = if version.is_v2_1_plus() {
 		// V2.1+ subgraph computation needs full auth chain visibility.
 		// Build event context by BFS-walking auth chains from all fork state events.
 		let ctx = collect_auth_context(
@@ -431,12 +421,7 @@ where
 	// listed in the create event's `additional_creators`, always sort with
 	// `i64::MAX` power for state-resolution purposes -- this overrides
 	// whatever (if anything) the power-levels event says about them.
-	let explicitly_privilege_room_creators = matches!(
-		version,
-		rezzy::StateResVersion::V2_1
-			| rezzy::StateResVersion::V2_1_1
-			| rezzy::StateResVersion::V2_2
-	);
+	let explicitly_privilege_room_creators = version.is_v2_1_plus();
 
 	// Scan the full auth chain up-front so both the create event and a
 	// power-levels event can be found regardless of which order they appear

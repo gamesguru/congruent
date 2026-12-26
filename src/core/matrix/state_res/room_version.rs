@@ -31,14 +31,6 @@ pub enum StateResolutionVersion {
 	V2,
 	/// State resolution for room at version 12 or later.
 	V2_1,
-	/// State resolution v2.1.1 (MSC4297)
-	V2_1_1,
-}
-
-impl StateResolutionVersion {
-	pub fn begin_iterative_auth_checks_with_empty_state_map(&self) -> bool {
-		matches!(self, Self::V2_1_1)
-	}
 }
 
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
@@ -134,10 +126,6 @@ impl RoomVersion {
 		room_ids_as_hashes: true,
 		..Self::V11
 	};
-	pub const V12_1: Self = Self {
-		state_res: StateResolutionVersion::V2_1_1,
-		..Self::V12
-	};
 	pub const V2: Self = Self {
 		state_res: StateResolutionVersion::V2,
 		..Self::V1
@@ -179,7 +167,6 @@ impl RoomVersion {
 			| RoomVersionId::V10 => Self::V10,
 			| RoomVersionId::V11 => Self::V11,
 			| RoomVersionId::V12 => Self::V12,
-			| ver if ver.as_str() == "12.1" => Self::V12_1,
 			| ver if crate::info::room_version::is_msc3389(ver) => Self::V10,
 			// TODO: verify against the MSC4311 spec; V10 is inferred from the
 			// version name (`org.matrix.msc4311.10`), not from the MSC text.
