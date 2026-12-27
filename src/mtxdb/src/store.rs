@@ -4,9 +4,8 @@ use std::{
 	hash::{DefaultHasher, Hash, Hasher},
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicU64, Ordering},
 	},
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -19,12 +18,6 @@ use crate::StorageError;
 pub type CollectionId = [u8; 16];
 pub type NodeId = [u8; 16];
 
-/// How often the maintenance thread syncs the pools.
-///
-/// This is the upper bound on how long a published-but-unflushed journal group
-/// can wait before it is durable, and it gives the shared WAL opportunities to
-/// reclaim. The background committer below flushes much more frequently.
-const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// Group-commit window for the shared WAL. A published event is durable within
 /// this window, and bursty writes coalesce into a single fsync.
 const GROUP_COMMIT_INTERVAL: Duration = Duration::from_millis(10);
@@ -124,15 +117,9 @@ pub struct WriteLockSnapshot {
 /// adapters. Matrix codecs and key derivation do not belong here.
 pub struct MtxdbStore {
 	db: Arc<Database>,
-	maintenance: Mutex<Option<Maintenance>>,
 	write_locks: Box<[Mutex<()>]>,
 	write_lock_counters: WriteLockStats,
 	operation_counters: OperationStats,
-}
-
-struct Maintenance {
-	stop: Arc<AtomicBool>,
-	handle: Option<JoinHandle<()>>,
 }
 
 /// Result of one journal-reclaim attempt. The segment length is reported after
@@ -159,7 +146,6 @@ impl MtxdbStore {
 	pub fn new(db: Arc<Database>) -> Self {
 		Self {
 			db,
-			maintenance: Mutex::new(None),
 			write_locks: (0..WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
 			write_lock_counters: WriteLockStats::default(),
 			operation_counters: OperationStats::default(),
@@ -180,9 +166,7 @@ impl MtxdbStore {
 		// committer and the rest are idempotent.
 		db.pool(ShardType::EventDag)
 			.start_background_commit(GroupCommitConfig::with_interval(GROUP_COMMIT_INTERVAL))?;
-		let store = Self::new(Arc::new(db));
-		store.start_maintenance(MAINTENANCE_INTERVAL)?;
-		Ok(store)
+		Ok(Self::new(Arc::new(db)))
 	}
 
 	#[must_use]
@@ -390,9 +374,6 @@ impl MtxdbStore {
 	pub fn journal_segment_len(&self) -> u64 { self.db.coordinator().segment_len() }
 
 	/// Sync every pool and drain any background checkpoint tail.
-	///
-	/// The periodic maintenance thread syncs pools individually; shutdown calls
-	/// this after the thread is stopped so the final telemetry sees completed tails.
 	pub fn checkpoint_all(&self) -> Result<(), StorageError> {
 		let mut first_error = None;
 		for shard in ShardType::ALL {
@@ -405,69 +386,10 @@ impl MtxdbStore {
 		}
 		first_error.map_or(Ok(()), Err)
 	}
-
-	/// Start the periodic WAL/checkpoint maintenance thread.
-	///
-	/// Idempotent: a second call while the thread is running is a no-op. The
-	/// thread holds the database (not this adapter), so it keeps working across
-	/// clones of the `Arc<MtxdbStore>`.
-	#[allow(
-		clippy::disallowed_macros,
-		reason = "conduwuit_core::warn expands through the log crate"
-	)]
-	pub fn start_maintenance(&self, interval: Duration) -> Result<(), StorageError> {
-		let mut guard = self
-			.maintenance
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
-		if guard.is_some() {
-			return Ok(());
-		}
-		let db = Arc::clone(&self.db);
-		let stop = Arc::new(AtomicBool::new(false));
-		let thread_stop = Arc::clone(&stop);
-		let handle = std::thread::Builder::new()
-			.name("mtxdb-maintenance".to_owned())
-			.spawn(move || {
-				while !thread_stop.load(Ordering::Acquire) {
-					std::thread::park_timeout(interval);
-					if thread_stop.load(Ordering::Acquire) {
-						break;
-					}
-					for shard in ShardType::ALL {
-						if let Err(error) = db.pool(shard).sync_all() {
-							conduwuit_core::warn!(
-								"mtxdb: periodic {shard:?} checkpoint failed: {error}"
-							);
-						}
-					}
-				}
-			})
-			.map_err(StorageError::Io)?;
-		*guard = Some(Maintenance { stop, handle: Some(handle) });
-		Ok(())
-	}
-
-	/// Stop the periodic maintenance thread. Safe to call more than once.
-	pub fn stop_maintenance(&self) {
-		let mut guard = self
-			.maintenance
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
-		let Some(mut maintenance) = guard.take() else {
-			return;
-		};
-		maintenance.stop.store(true, Ordering::Release);
-		if let Some(handle) = maintenance.handle.take() {
-			handle.thread().unpark();
-			let _ = handle.join();
-		}
-	}
 }
 
 impl Drop for MtxdbStore {
 	fn drop(&mut self) {
-		self.stop_maintenance();
 		for shard in ShardType::ALL {
 			let _ = self.db.pool(shard).stop_background_commit();
 		}

@@ -337,9 +337,7 @@ impl Services {
 			manager.stop().await;
 		}
 
-		// Stop periodic syncing before the final sync and drain checkpoint tails
-		// before recording the storage counters.
-		self.mtxdb.stop_maintenance();
+		// Drain checkpoint tails before recording the storage counters.
 		if let Err(error) = self.mtxdb.checkpoint_all() {
 			warn!("Failed to checkpoint mtxdb during shutdown: {error}");
 		}
