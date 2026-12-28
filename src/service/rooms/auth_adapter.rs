@@ -10,7 +10,10 @@
 
 use std::collections::HashMap;
 
-use conduwuit_core::matrix::{Event, PduEvent, state_key::StateKey, state_res::RoomVersion};
+use conduwuit_core::{
+	Result,
+	matrix::{Event, PduEvent, state_key::StateKey, state_res::RoomVersion},
+};
 use rezzy::{LeanEvent, StateResVersion, auth::StateProvider};
 use slipstream::{RoomVersionId, events::StateEventType};
 
@@ -19,20 +22,30 @@ use slipstream::{RoomVersionId, events::StateEventType};
 /// Delegates to `RoomVersion::new()` which already has the canonical
 /// version→state_res mapping, then converts to rezzy's enum.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics on unrecognized room versions (via `RoomVersion::new()`).
-#[must_use]
-pub fn to_state_res_version(room_version_id: &RoomVersionId) -> StateResVersion {
-	let rv = RoomVersion::new(room_version_id).expect("unsupported room version");
+/// Returns an error on unrecognized room versions (via `RoomVersion::new()`).
+pub fn try_state_res_version(room_version_id: &RoomVersionId) -> Result<StateResVersion> {
+	let rv = RoomVersion::new(room_version_id)?;
 
-	if rv.state_res == RoomVersion::V1.state_res {
+	Ok(if rv.state_res == RoomVersion::V1.state_res {
 		StateResVersion::V1
 	} else if rv.state_res == RoomVersion::V12.state_res {
 		StateResVersion::V2_1
 	} else {
 		StateResVersion::V2
-	}
+	})
+}
+
+/// Infallible form of [`try_state_res_version`], for callers that have already
+/// checked that the room version is supported.
+///
+/// # Panics
+///
+/// Panics on unrecognized room versions (via `RoomVersion::new()`).
+#[must_use]
+pub fn to_state_res_version(room_version_id: &RoomVersionId) -> StateResVersion {
+	try_state_res_version(room_version_id).expect("unsupported room version")
 }
 
 /// Convert any `Event` into a `LeanEvent<String>` suitable for rezzy's
@@ -208,7 +221,7 @@ impl RoomStateProvider {
 	pub async fn new(
 		room_id: &slipstream::RoomId,
 		state_accessor: &crate::rooms::state_accessor::Service,
-	) -> conduwuit_core::Result<Self> {
+	) -> Result<Self> {
 		let provider = PduStateProvider::from_room_state(room_id, state_accessor).await;
 
 		let version = state_accessor.get_state_res_version(room_id).await?;
@@ -239,6 +252,29 @@ mod tests {
 			depth: 1,
 			..Default::default()
 		}
+	}
+
+	// -----------------------------------------------------------------
+	// Regression: state resolution matched raw version strings and sent the
+	// experimental V10-based room versions to the V12 algorithm.
+	// -----------------------------------------------------------------
+	#[test]
+	fn state_res_version_covers_every_known_room_version() {
+		let version = |id: &str| {
+			try_state_res_version(&RoomVersionId::try_from(id).expect("valid room version"))
+		};
+
+		assert_eq!(version("1").unwrap(), StateResVersion::V1);
+		for id in ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11"] {
+			assert_eq!(version(id).unwrap(), StateResVersion::V2, "room version {id}");
+		}
+		assert_eq!(version("12").unwrap(), StateResVersion::V2_1);
+
+		for id in ["org.matrix.msc3389.10", "org.matrix.msc4311.10"] {
+			assert_eq!(version(id).unwrap(), StateResVersion::V2, "room version {id}");
+		}
+
+		assert!(version("org.example.unknown").is_err(), "unknown versions must not be guessed");
 	}
 
 	// -----------------------------------------------------------------

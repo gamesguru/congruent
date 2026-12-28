@@ -42,6 +42,7 @@ fn to_usize(v: u32) -> usize { usize::try_from(v).expect("u32 fits in usize") }
 /// are kept in-memory so fork resolution never hits RocksDB.
 struct RebuildCtx {
 	room_version: RoomVersionId,
+	state_res_version: rezzy::StateResVersion,
 	events_meta: Vec<EventMeta>,
 	event_set: HashSet<OwnedEventId>,
 	eid_to_idx: HashMap<OwnedEventId, u32>,
@@ -98,6 +99,7 @@ impl super::Service {
 		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
 
 		let ctx = RebuildCtx {
+			state_res_version: rooms::auth_adapter::try_state_res_version(&room_version)?,
 			room_version,
 			events_meta,
 			event_set,
@@ -513,13 +515,7 @@ impl super::Service {
 			lean_start.elapsed(),
 		);
 
-		// ── Map room version to StateResVersion ──
-		let version = match ctx.room_version.as_str() {
-			| "1" => rezzy::StateResVersion::V1,
-			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
-				rezzy::StateResVersion::V2,
-			| _ => rezzy::StateResVersion::V2_1,
-		};
+		let version = ctx.state_res_version;
 
 		// ── Compute state at all events via rezzy streaming ──
 		let batch_start = Instant::now();
@@ -860,13 +856,8 @@ impl super::Service {
 			unconflicted.len(),
 		);
 
-		// 2. Map room version early — needed to decide auth chain diff vs subgraph
-		let version = match ctx.room_version.as_str() {
-			| "1" => rezzy::StateResVersion::V1,
-			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
-				rezzy::StateResVersion::V2,
-			| _ => rezzy::StateResVersion::V2_1,
-		};
+		// 2. The room version decides auth chain diff vs subgraph
+		let version = ctx.state_res_version;
 		let is_v2_1_plus = version.is_v2_1_plus();
 
 		// 3. Compute auth chains (needed for both V2 auth diff and V2_1+ context)
