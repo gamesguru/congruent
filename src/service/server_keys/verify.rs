@@ -395,11 +395,7 @@ fn redacted_for_signature_check(
 		return None;
 	};
 	let signature = origin_signatures.get(key_id.as_str())?.clone();
-	let redacted = rezzy::try_canonical_redacted_json(
-		&slipstream::json::Value::Object(event),
-		room_version.as_str(),
-	)
-	.ok()?;
+	let redacted = slipstream::signatures::canonical_redacted_event(&event, room_version).ok()?;
 	let mut redacted: CanonicalJsonObject = slipstream::codec::from_str(&redacted).ok()?;
 	// `verify_json` skips signatures it has no key for, but it errors if none
 	// match. Keep only the signature this payload-backed candidate proves, so
