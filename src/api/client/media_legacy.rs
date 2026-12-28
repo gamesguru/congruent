@@ -1,7 +1,7 @@
 #![allow(deprecated)]
 
 use conduwuit::{Err, Result, debug, err, utils::math::ruma_from_usize};
-use conduwuit_service::media::{CACHE_CONTROL_IMMUTABLE, CORP_CROSS_ORIGIN, Dim, FileMeta};
+use conduwuit_service::media::{Dim, FileMeta};
 use slipstream::{
 	Mxc,
 	api::client::media::{
@@ -16,6 +16,7 @@ use crate::{
 	router::{
 		ApiError,
 		extract::{ClientIp, State},
+		response::{Response, media_file_response},
 	},
 };
 
@@ -216,7 +217,7 @@ pub(crate) async fn get_content_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content::v3::Request>,
-) -> Result<get_content::v3::Response> {
+) -> Result<Response> {
 	debug!(%client, "legacy media download request");
 	let mxc = Mxc {
 		server_name: &body.server_name,
@@ -261,13 +262,7 @@ pub(crate) async fn get_content_legacy_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content::v3::Response {
-		file,
-		content_type,
-		content_disposition,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/media/v1/download/{serverName}/{mediaId}`
@@ -286,11 +281,10 @@ pub(crate) async fn get_content_legacy_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content::v3::Request>,
-) -> std::result::Result<RumaResponse<get_content::v3::Response>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
 	get_content_legacy_route(State(services), ClientIp(client), body)
 		.await
-		.map(RumaResponse)
-		.map_err(Into::into)
+		.map_err(ApiError)
 }
 
 /// # `GET /_matrix/media/v3/download/{serverName}/{mediaId}/{fileName}`
@@ -305,7 +299,7 @@ pub(crate) async fn get_content_as_filename_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_as_filename::v3::Request>,
-) -> Result<get_content_as_filename::v3::Response> {
+) -> Result<Response> {
 	debug!(%client, "legacy media filename request");
 	let mxc = Mxc {
 		server_name: &body.server_name,
@@ -352,13 +346,7 @@ pub(crate) async fn get_content_as_filename_legacy_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content_as_filename::v3::Response {
-		file,
-		content_type,
-		content_disposition,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/media/v1/download/{serverName}/{mediaId}/{fileName}`
@@ -377,11 +365,10 @@ pub(crate) async fn get_content_as_filename_legacy_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_as_filename::v3::Request>,
-) -> std::result::Result<RumaResponse<get_content_as_filename::v3::Response>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
 	get_content_as_filename_legacy_route(State(services), ClientIp(client), body)
 		.await
-		.map(RumaResponse)
-		.map_err(Into::into)
+		.map_err(ApiError)
 }
 
 /// # `GET /_matrix/media/v3/thumbnail/{serverName}/{mediaId}`
@@ -396,7 +383,7 @@ pub(crate) async fn get_content_thumbnail_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_thumbnail::v3::Request>,
-) -> Result<get_content_thumbnail::v3::Response> {
+) -> Result<Response> {
 	debug!(%client, "legacy media thumbnail request");
 	let mxc = Mxc {
 		server_name: &body.server_name,
@@ -438,13 +425,7 @@ pub(crate) async fn get_content_thumbnail_legacy_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content_thumbnail::v3::Response {
-		file,
-		content_type,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-		content_disposition,
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/media/v1/thumbnail/{serverName}/{mediaId}`
@@ -463,9 +444,8 @@ pub(crate) async fn get_content_thumbnail_legacy_legacy_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_thumbnail::v3::Request>,
-) -> std::result::Result<RumaResponse<get_content_thumbnail::v3::Response>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
 	get_content_thumbnail_legacy_route(State(services), ClientIp(client), body)
 		.await
-		.map(RumaResponse)
-		.map_err(Into::into)
+		.map_err(ApiError)
 }

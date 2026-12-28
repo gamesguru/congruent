@@ -368,7 +368,22 @@ async fn auth_server(
 
 	let keys: PubKeys = [(x_matrix.key.clone(), key.key)].into();
 	let keys: PubKeyMap = [(origin.to_owned(), keys)].into();
-	if let Err(e) = slipstream::signatures::verify_json(&keys, authorization) {
+	let verification = match slipstream::signatures::verify_json(&keys, authorization.clone()) {
+		| Ok(()) => Ok(()),
+		| Err(original_error) => match services
+			.server_keys
+			.refresh_active_verify_key(origin, &x_matrix.key)
+			.await
+		{
+			| Ok(refreshed) => {
+				let refreshed_keys: PubKeys = [(x_matrix.key.clone(), refreshed.key)].into();
+				let refreshed_keys: PubKeyMap = [(origin.to_owned(), refreshed_keys)].into();
+				slipstream::signatures::verify_json(&refreshed_keys, authorization)
+			},
+			| Err(_) => Err(original_error),
+		},
+	};
+	if let Err(e) = verification {
 		debug_error!("Failed to verify federation request from {origin}: {e}");
 		if request.parts.uri.to_string().contains('@') {
 			warn!(

@@ -98,16 +98,9 @@ pub(super) async fn list_outliers(
 				},
 		}
 
-		let room_id_str = pdu.room_id().map_or_else(
-			|| {
-				if pdu.kind == "m.room.create" {
-					event_id.as_str().replace('$', "!")
-				} else {
-					"unknown".to_owned()
-				}
-			},
-			|r| r.as_str().to_owned(),
-		);
+		let room_id_str = pdu
+			.room_id_derived()
+			.map_or_else(|| "unknown".to_owned(), |r| r.as_str().to_owned());
 		let sender = pdu.sender();
 		let kind = pdu.kind.to_string();
 		let ts = pdu.origin_server_ts;
@@ -161,7 +154,7 @@ pub(super) async fn purge_outliers(
 ) -> Result {
 	// Fast path: single event by ID
 	if let Some(ref eid) = event_id {
-		self.services.rooms.outlier.remove_outlier(eid).await;
+		self.services.rooms.timeline.remove_outlier(eid).await;
 		return self.write_str(&format!("Purged outlier {eid}")).await;
 	}
 
@@ -210,7 +203,7 @@ pub(super) async fn purge_outliers(
 			let skipped = std::sync::Arc::clone(&skipped);
 			async move {
 				if force {
-					self.services.rooms.outlier.remove_outlier(&event_id).await;
+					self.services.rooms.timeline.remove_outlier(&event_id).await;
 					purged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				} else if self
 					.services

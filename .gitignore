@@ -33,6 +33,7 @@ modules.xml
 /target
 target-stage
 target/
+vendor/
 
 ### vscode ###
 .vscode/*
@@ -123,6 +124,9 @@ doc_build/
 test_logs.jsonl
 test_results.jsonl
 __pycache__/
+
+# binary files & stuff
+*.pdf
 
 # submodules and unwanted tracks and such
 matrix-spec-txt/

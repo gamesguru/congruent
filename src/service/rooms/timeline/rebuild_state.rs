@@ -6,19 +6,19 @@ use std::{
 use conduwuit::utils::timeline_sorter::sort_timeline_events;
 use conduwuit_core::{
 	Result, debug, err, info,
+	info::room_version::is_msc3389,
 	matrix::{StateKey, event::Event, state_res::StateMap},
-	utils::IterStream,
 	warn,
 };
-use futures::StreamExt;
+use rezzy::bitmap::Bitmap;
 use slipstream::{
-	OwnedEventId, RoomId, RoomVersionId,
+	OwnedEventId, OwnedUserId, RoomId, RoomVersionId,
 	events::{StateEventType, TimelineEventType},
 };
 
 use crate::rooms::{
 	self,
-	short::{ShortEventId, ShortStateKey},
+	state_hamt::{StateHamtKey, StateHamtValue, hamt_key},
 };
 
 /// Event metadata extracted during Phase 1 streaming.
@@ -34,7 +34,7 @@ type EventMeta = (
 	u64,
 );
 
-/// Safe u32 -> usize for Vec indexing of roaring bitmap indices.
+/// Safe u32 -> usize for Vec indexing of bitmap indices.
 #[inline]
 fn to_usize(v: u32) -> usize { usize::try_from(v).expect("u32 fits in usize") }
 
@@ -43,11 +43,12 @@ fn to_usize(v: u32) -> usize { usize::try_from(v).expect("u32 fits in usize") }
 /// are kept in-memory so fork resolution never hits RocksDB.
 struct RebuildCtx {
 	room_version: RoomVersionId,
+	state_res_version: rezzy::StateResVersion,
 	events_meta: Vec<EventMeta>,
 	event_set: HashSet<OwnedEventId>,
 	eid_to_idx: HashMap<OwnedEventId, u32>,
 	idx_to_eid: Vec<OwnedEventId>,
-	auth_chain_bitmaps: Vec<roaring::RoaringBitmap>,
+	auth_chain_bitmaps: Vec<Bitmap>,
 	/// State event PDUs indexed by the same u32 as eid_to_idx.
 	/// `None` for message events (never needed for resolution).
 	state_pdus: Vec<Option<rezzy::LeanEvent>>,
@@ -99,6 +100,7 @@ impl super::Service {
 		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
 
 		let ctx = RebuildCtx {
+			state_res_version: rooms::auth_adapter::try_state_res_version(&room_version)?,
 			room_version,
 			events_meta,
 			event_set,
@@ -116,9 +118,8 @@ impl super::Service {
 
 		// Phase 5: Final multi-head extremity merge
 		eprintln!("[rebuild_state] Phase 5: merge extremities...");
-		let current_root = self
-			.rebuild_merge_extremities(room_id, &ctx, &event_root, current_root)
-			.await?;
+		let current_root =
+			self.rebuild_merge_extremities(room_id, &ctx, &event_root, current_root)?;
 		eprintln!("[rebuild_state] Phase 5 done");
 
 		// Phase 6: Apply final state. This mirrors the legacy `force_state_quiet`
@@ -128,10 +129,14 @@ impl super::Service {
 		// events that only exist as outliers). Callers that need the derived
 		// membership cache rebuilt run `reconcile_membership` afterwards.
 		let state_lock = self.services.state.mutex.lock(room_id).await;
-		self.services
-			.state
-			.set_room_state_hamt(room_id, &current_root, &state_lock)?;
+		self.services.state.set_room_state_hamt_after_rebuild(
+			room_id,
+			&current_root,
+			&state_lock,
+			&[],
+		)?;
 		self.services.state_cache.update_joined_count(room_id).await;
+		self.services.state.clear_state_rebuild_pending(room_id);
 
 		eprintln!("[rebuild_state] Phase 6 done: state applied");
 		Ok(())
@@ -161,9 +166,21 @@ impl super::Service {
 			.unwrap_or(RoomVersionId::V1);
 
 		for eid in sorted {
-			let (pdu, _json) = self.db.get_from_eventid_pdu(&eid).await.map_err(|e| {
-				conduwuit::err!(Database("rebuild_state: missing PDU {eid}: {e}"))
-			})?;
+			let count = entries.get(&eid).map(|entry| entry.0);
+			let db = self.db.clone();
+			let runtime = self.services.server.runtime().clone();
+			let lookup_id = eid.clone();
+			let (pdu, _json) = runtime
+				.spawn_blocking(move || db.get_from_eventid_pdu(&lookup_id))
+				.await
+				.map_err(|e| {
+					conduwuit::err!(Database(
+						"rebuild_state: blocking PDU read failed for {eid}: {e}"
+					))
+				})?
+				.map_err(|e| {
+					conduwuit::err!(Database("rebuild_state: missing PDU {eid}: {e}"))
+				})?;
 			let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
 			let auth: Vec<OwnedEventId> = pdu.auth_events().map(ToOwned::to_owned).collect();
 			let is_state = pdu.state_key().is_some();
@@ -189,6 +206,41 @@ impl super::Service {
 				}
 			}
 
+			// Derive the DAG-only caches in the same pass. These are pure
+			// functions of the event bodies, so imports can omit them.
+			if *pdu.kind() == TimelineEventType::RoomMember {
+				if let Some(Ok(user_id)) = pdu.state_key().map(OwnedUserId::parse) {
+					if pdu
+						.get_content::<slipstream::events::room::member::RoomMemberEventContent>()
+						.is_ok_and(|content| {
+							content.membership
+								== slipstream::events::room::member::MembershipState::Join
+						}) {
+						self.services
+							.state_cache
+							.mark_as_once_joined(&user_id, room_id);
+					}
+				}
+			}
+
+			if let Some(count) = count {
+				if let Ok(content) = pdu.get_content::<super::ExtractRelatesToEventId>() {
+					if let Ok(related_count) =
+						self.get_pdu_count(&content.relates_to.event_id).await
+					{
+						self.services
+							.pdu_metadata
+							.add_relation(count, related_count);
+					}
+				}
+			}
+
+			if !prev.is_empty() {
+				self.services
+					.pdu_metadata
+					.mark_as_referenced(room_id, prev.iter().map(AsRef::as_ref));
+			}
+
 			events_meta.push((eid.clone(), prev, auth, state_key, depth));
 			// Keep state event PDUs for fork resolution; drop messages
 			state_pdus.push(if is_state { Some(pdu_to_lean(&pdu)) } else { None });
@@ -212,7 +264,7 @@ impl super::Service {
 
 	fn rebuild_auth_chains(
 		events_meta: &[EventMeta],
-	) -> (HashMap<OwnedEventId, u32>, Vec<OwnedEventId>, Vec<roaring::RoaringBitmap>) {
+	) -> (HashMap<OwnedEventId, u32>, Vec<OwnedEventId>, Vec<Bitmap>) {
 		let start = Instant::now();
 
 		// Pass 1: Index all events
@@ -229,7 +281,7 @@ impl super::Service {
 		// Pass 2: Iterative post-order traversal on auth DAG for transitive closures.
 		// Uses an explicit stack instead of recursion (Rust has no TCO).
 		let n = events_meta.len();
-		let mut bitmaps: Vec<Option<roaring::RoaringBitmap>> = vec![None; n];
+		let mut bitmaps: Vec<Option<Bitmap>> = vec![None; n];
 		let mut visiting = vec![false; n]; // Cycle detection
 
 		for i in 0..n {
@@ -263,7 +315,7 @@ impl super::Service {
 				}
 
 				if all_resolved {
-					let mut chain = roaring::RoaringBitmap::new();
+					let mut chain = Bitmap::new();
 					for auth_id in auth_events {
 						if let Some(&auth_idx) = eid_to_idx.get(auth_id) {
 							let auth_usize = to_usize(auth_idx);
@@ -281,7 +333,7 @@ impl super::Service {
 		}
 
 		// Unwrap all Options into final Vec
-		let final_bitmaps: Vec<roaring::RoaringBitmap> =
+		let final_bitmaps: Vec<Bitmap> =
 			bitmaps.into_iter().map(Option::unwrap_or_default).collect();
 
 		debug!(
@@ -294,6 +346,40 @@ impl super::Service {
 }
 
 impl super::Service {
+	/// Applies a set of mutations to an existing root and persists only the
+	/// changed spines.
+	///
+	/// This is the incremental counterpart to [`Self::store_hamt_root`]: a
+	/// single-parent state event changes exactly one entry, so rebuilding the
+	/// whole tree only to hash and re-emit every unchanged node is wasted work.
+	/// The supplied `lattice` is the already-computed full lattice for the
+	/// post-mutation state; it is recorded as a checkpoint, matching the
+	/// rebuild path's existing lattice records.
+	fn store_hamt_mutation(
+		&self,
+		room_id: &RoomId,
+		prev: &rezzy::hamt::RootHandle,
+		mutations: Vec<(StateHamtKey, Option<StateHamtValue>)>,
+		lattice: &rezzy::incremental::LtHash,
+	) -> Result<rezzy::hamt::RootHandle> {
+		let structural_key = rooms::state_hamt::room_structural_key(room_id);
+		let (root_handle, deferred_nodes) = self.services.state.persist_state_hamt_mutations(
+			room_id,
+			&structural_key,
+			prev,
+			mutations,
+			lattice,
+			&[],
+		)?;
+
+		self.services
+			.state_hamt
+			.store
+			.publish_nodes(room_id.as_bytes(), &deferred_nodes)?;
+
+		Ok(root_handle)
+	}
+
 	/// Builds and persists a HAMT root for `entries`, using the supplied
 	/// pre-computed state lattice.
 	///
@@ -304,13 +390,12 @@ impl super::Service {
 	fn store_hamt_root(
 		&self,
 		room_id: &RoomId,
-		entries: Vec<(ShortStateKey, ShortEventId)>,
+		entries: Vec<(StateHamtKey, StateHamtValue)>,
 		lattice: &rezzy::incremental::LtHash,
 	) -> Result<rezzy::hamt::RootHandle> {
-		let structural_key =
-			rooms::state_hamt::room_structural_key(&self.services.globals.server_secret, room_id);
+		let structural_key = rooms::state_hamt::room_structural_key(room_id);
 		let (root_handle, root_node) =
-			rezzy::hamt::build_hamt_root_handle(&structural_key, lattice, entries)
+			rooms::state_hamt::build_root(&structural_key, lattice, entries)
 				.map_err(|e| err!(error!("rebuild_state: failed to build HAMT root: {e:?}")))?;
 
 		self.services
@@ -318,61 +403,44 @@ impl super::Service {
 			.store
 			.persist_node_recursive(room_id.as_bytes(), root_node)?;
 
+		// Rebuild materializes a complete lattice for every root it computes,
+		// so each one is a checkpoint rather than a chain. Write it directly to
+		// mtxdb; the redb lattice mirror is now read-only compatibility for
+		// data written before this path existed.
 		let encoded = lattice.to_bytes();
-		self.db.db["state_hamt_root_lattices"].insert(&root_handle.structural_hash, &encoded);
+		let record = conduwuit_mtxdb::lattice::encode_checkpoint(&encoded).ok_or_else(|| {
+			err!(Database(error!("rebuild_state: failed to encode root lattice checkpoint")))
+		})?;
+		self.services
+			.state_hamt
+			.store
+			.put_root_lattice(&root_handle.structural_hash, &record)?;
 
 		Ok(root_handle)
-	}
-
-	/// Reconstructs an LtHash lattice for a set of `(shortstatekey, shorteventid)`
-	/// entries by resolving them to their `(type, state_key, event_id)` triples.
-	/// Used by Phase 5, which materializes a handful of extremity roots.
-	async fn lattice_for_short_entries(
-		&self,
-		entries: &[(ShortStateKey, ShortEventId)],
-	) -> Result<rezzy::incremental::LtHash> {
-		let mut lattice = rezzy::incremental::LtHash::default();
-
-		let shortstatekeys: Vec<ShortStateKey> = entries
-			.iter()
-			.map(|(shortstatekey, _)| *shortstatekey)
-			.collect();
-		let string_keys: Vec<Result<(StateEventType, StateKey)>> = self
-			.services
-			.short
-			.multi_get_statekey_from_short(shortstatekeys.iter().copied().stream())
-			.collect()
-			.await;
-
-		for ((_shortstatekey, shorteventid), key_result) in entries.iter().zip(string_keys) {
-			if let Ok((event_type, state_key)) = key_result {
-				if let Ok(event_id) = self
-					.services
-					.short
-					.get_eventid_from_short::<OwnedEventId>(*shorteventid)
-					.await
-				{
-					lattice.insert(
-						event_type.to_string().as_str(),
-						state_key.as_str(),
-						event_id.as_str(),
-					);
-				}
-			}
-		}
-
-		Ok(lattice)
 	}
 
 	/// Writes a chunk of `shorteventid -> serialized RootHandle` mappings to
 	/// the `shorteventid_roothandle` map. Used by rebuild-state to bound the
 	/// number of pending writes; the caller holds a database cork, so these
 	/// land in the same in-memory batch.
-	fn write_roothandle_entries(&self, entries: &[(u64, Vec<u8>)]) {
+	fn write_roothandle_entries(&self, entries: &[(u64, Vec<u8>)]) -> Result<()> {
+		// mtxdb is authoritative for short-ID event roots; the redb map is the
+		// legacy mirror. Write mtxdb first so a failure leaves both stores on
+		// the old roots instead of shadowing a partially repaired mirror.
+		let roots: Vec<(u64, &[u8])> = entries
+			.iter()
+			.map(|(shorteventid, bytes)| (*shorteventid, bytes.as_slice()))
+			.collect();
+		self.services
+			.state_hamt
+			.store
+			.put_short_event_roots(&roots)?;
+
 		let map = self.db.db["shorteventid_roothandle"].clone();
 		for (shorteventid, bytes) in entries {
 			map.insert(&shorteventid.to_be_bytes(), bytes);
 		}
+		Ok(())
 	}
 }
 
@@ -387,6 +455,50 @@ enum StateUpdateOwned {
 	Unchanged {
 		parent_event_id: String,
 	},
+}
+
+/// Compute the state at each target event and send it to `tx`. Rezzy's stable
+/// rules reject every event of an MSC3389 room, so those name their own rules.
+fn stream_state(
+	room_version: &RoomVersionId,
+	target_ids: &[String],
+	events: &HashMap<String, rezzy::LeanEvent>,
+	version: rezzy::StateResVersion,
+	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
+) {
+	if is_msc3389(room_version) {
+		let rules = rezzy::unstable::msc3389::Msc3389;
+		stream_state_with(rules, target_ids, events, version, tx);
+	} else {
+		stream_state_with(rezzy::basespec::rules::Stable, target_ids, events, version, tx);
+	}
+}
+
+fn stream_state_with<R: rezzy::basespec::rules::Rules>(
+	rules: R,
+	target_ids: &[String],
+	events: &HashMap<String, rezzy::LeanEvent>,
+	version: rezzy::StateResVersion,
+	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
+) {
+	let target_refs: Vec<&String> = target_ids.iter().collect();
+	// Empty (`""`) state-key sentinel for the `(EventType, K)` lookups
+	let empty_key = String::new();
+	let result =
+		rezzy::StreamingInputs::with_rules(rules, &target_refs, events, version, &empty_key)
+			.try_compute_optimized(|id, update| {
+				let owned_update = match update {
+					| rezzy::StateUpdate::New { state, hash } =>
+						StateUpdateOwned::New { state, hash: Box::new(*hash) },
+					| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
+						StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
+				};
+				tx.blocking_send((id, owned_update))
+					.map_err(|_| "state output channel closed")
+			});
+	if result == Err(rezzy::StateComputationError::CycleDetected) {
+		warn!("streaming state computation detected cycle; results incomplete");
+	}
 }
 
 impl super::Service {
@@ -407,41 +519,14 @@ impl super::Service {
 
 		// ── Pre-cache short IDs ──
 		let precache_start = Instant::now();
-		let mut unique_state_keys: HashSet<(String, String)> = HashSet::new();
-		for (_, _, _, state_key, _) in &ctx.events_meta {
-			if let Some((ty, sk)) = state_key {
-				unique_state_keys.insert((ty.clone(), sk.clone()));
-			}
-		}
-
-		let mut ssk_cache: HashMap<
-			rezzy::basespec::event_types::EventType,
-			HashMap<String, u64>,
-		> = HashMap::with_capacity(unique_state_keys.len());
-		for (ty, sk) in &unique_state_keys {
-			let ssk = self
-				.services
-				.short
-				.get_or_create_shortstatekey(&ty.as_str().into(), sk)
-				.await;
-			ssk_cache
-				.entry(ty.clone().into())
-				.or_default()
-				.insert(sk.clone(), ssk);
-		}
-
 		let mut sei_cache: HashMap<OwnedEventId, u64> =
-			HashMap::with_capacity(ctx.events_meta.len());
-		let mut sei_str_cache: HashMap<String, u64> =
 			HashMap::with_capacity(ctx.events_meta.len());
 		for (eid, ..) in &ctx.events_meta {
 			let sei = self.services.short.get_or_create_shorteventid(eid).await;
-			sei_str_cache.insert(eid.to_string(), sei);
 			sei_cache.insert(eid.clone(), sei);
 		}
 		debug!(
-			"rebuild_state: pre-cached {} shortstatekeys + {} shorteventids in {:?}",
-			ssk_cache.len(),
+			"rebuild_state: pre-cached {} shorteventids in {:?}",
 			sei_cache.len(),
 			precache_start.elapsed(),
 		);
@@ -475,14 +560,7 @@ impl super::Service {
 			lean_start.elapsed(),
 		);
 
-		// ── Map room version to StateResVersion ──
-		let version = match ctx.room_version.as_str() {
-			| "1" => rezzy::StateResVersion::V1,
-			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
-				rezzy::StateResVersion::V2,
-			| "12" => rezzy::StateResVersion::V2_1,
-			| _ => rezzy::StateResVersion::V2_1_1,
-		};
+		let version = ctx.state_res_version;
 
 		// ── Compute state at all events via rezzy streaming ──
 		let batch_start = Instant::now();
@@ -502,29 +580,9 @@ impl super::Service {
 
 		// Spawn synchronous rezzy pipeline on a blocking thread
 		let lean_events_moved = lean_events;
+		let room_version = ctx.room_version.clone();
 		drop(self.services.server.runtime().spawn_blocking(move || {
-			let target_refs: Vec<&String> = target_ids_owned.iter().collect();
-			// Empty (`""`) state-key sentinel for the `(EventType, K)` lookups
-			let empty_key = String::new();
-			let result = rezzy::StreamingInputs::new(
-				&target_refs,
-				&lean_events_moved,
-				version,
-				&empty_key,
-			)
-			.try_compute_optimized(|id, update| {
-				let owned_update = match update {
-					| rezzy::StateUpdate::New { state, hash } =>
-						StateUpdateOwned::New { state, hash: Box::new(*hash) },
-					| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
-						StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
-				};
-				tx.blocking_send((id, owned_update))
-					.map_err(|_| "state output channel closed")
-			});
-			if result == Err(rezzy::StateComputationError::CycleDetected) {
-				warn!("streaming state computation detected cycle; results incomplete");
-			}
+			stream_state(&room_version, &target_ids_owned, &lean_events_moved, version, &tx);
 		}));
 
 		// ── Consume stream and write a HAMT root for each event ──
@@ -621,29 +679,74 @@ impl super::Service {
 							n_new_deduped = n_new_deduped.saturating_add(1);
 							existing_root.clone()
 						} else {
-							// Build the (shortstatekey, shorteventid) entries for
-							// storage from the resolved state and pre-cached short IDs.
-							let tc0 = Instant::now();
-							let mut entries = Vec::with_capacity(state.len());
-							for (key, ev_id_str) in &state {
-								let ssk = ssk_cache
-									.get(&key.0)
-									.and_then(|keys| keys.get(&key.1))
-									.copied()
-									.unwrap_or(0);
-								let sei = sei_str_cache.get(ev_id_str).copied().unwrap_or(0);
-								entries.push((ssk, sei));
-							}
-							t_compress = t_compress.saturating_add(tc0.elapsed());
+							// A state event with at most one parent changes exactly
+							// one logical entry. Apply that entry to the parent's
+							// already-persisted root and write only its changed
+							// spines, instead of rebuilding and re-hashing the whole
+							// state tree.
+							let incremental = if state_key.is_some() && prev.len() <= 1 {
+								// A missing parent root means this room has a gap;
+								// only the full resolved state can be trusted.
+								let parent = match prev.first() {
+									| Some(parent) => event_root.get(parent).cloned(),
+									| None => Some(empty_root.clone()),
+								};
+								let (ty, sk) =
+									state_key.as_ref().expect("state_key checked above");
+								parent.and_then(|parent| {
+									self.store_hamt_mutation(
+										room_id,
+										&parent,
+										vec![(
+											(ty.clone(), sk.clone()),
+											Some(
+												self.services
+													.state_hamt
+													.leaf_value_in(
+														&ctx.room_version,
+														eid.as_str(),
+													)
+													.ok()?,
+											),
+										)],
+										&hash,
+									)
+									.ok()
+								})
+							} else {
+								None
+							};
 
-							let ts0 = Instant::now();
-							// `hash` is rezzy's incrementally-maintained lattice
-							// for this exact state, so reuse it directly as the
-							// root's state-group lattice.
-							let root = self.store_hamt_root(room_id, entries, &hash)?;
+							let root = if let Some(root) = incremental {
+								root
+							} else {
+								// Fork resolution or a missing parent root: fall
+								// back to building the complete tree.
+								let tc0 = Instant::now();
+								let entries: Vec<(StateHamtKey, StateHamtValue)> = state
+									.iter()
+									.map(|(key, ev_id_str)| {
+										Ok((
+											(key.0.as_str().to_owned(), key.1.clone()),
+											self.services
+												.state_hamt
+												.leaf_value_in(&ctx.room_version, ev_id_str)?,
+										))
+									})
+									.collect::<Result<_>>()?;
+								t_compress = t_compress.saturating_add(tc0.elapsed());
+
+								let ts0 = Instant::now();
+								// `hash` is rezzy's incrementally-maintained lattice
+								// for this exact state, so reuse it directly as the
+								// root's state-group lattice.
+								let root = self.store_hamt_root(room_id, entries, &hash)?;
+								t_save = t_save.saturating_add(ts0.elapsed());
+								root
+							};
+
 							lthash_to_root.insert(*hash, root.clone());
 							groups_compressed = groups_compressed.saturating_add(1);
-							t_save = t_save.saturating_add(ts0.elapsed());
 							root
 						}
 					},
@@ -662,7 +765,7 @@ impl super::Service {
 			if shorteventid != 0 {
 				pdu_root_entries.push((shorteventid, rooms::state::root_handle_to_bytes(&root)));
 				if pdu_root_entries.len() >= 4096 {
-					self.write_roothandle_entries(&pdu_root_entries);
+					self.write_roothandle_entries(&pdu_root_entries)?;
 					pdu_root_entries.clear();
 				}
 			}
@@ -679,7 +782,7 @@ impl super::Service {
 		}
 
 		if !pdu_root_entries.is_empty() {
-			self.write_roothandle_entries(&pdu_root_entries);
+			self.write_roothandle_entries(&pdu_root_entries)?;
 		}
 
 		drop(cork.take());
@@ -706,7 +809,7 @@ impl super::Service {
 
 	/// Resolve a fork between multiple parent state sets using in-memory PDUs
 	/// and `rezzy`. Pre-separates unconflicted/conflicted, computes auth
-	/// difference via roaring bitmaps, then builds LeanEvents from the
+	/// difference via bitmap set operations, then builds LeanEvents from the
 	/// pre-cached state PDUs (zero RocksDB I/O).
 	fn resolve_fork_with_states(
 		ctx: &RebuildCtx,
@@ -778,28 +881,17 @@ impl super::Service {
 			unconflicted.len(),
 		);
 
-		// 2. Map room version early — needed to decide auth chain diff vs subgraph
-		let version = match ctx.room_version.as_str() {
-			| "1" => rezzy::StateResVersion::V1,
-			| "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" =>
-				rezzy::StateResVersion::V2,
-			| "12" => rezzy::StateResVersion::V2_1,
-			| _ => rezzy::StateResVersion::V2_1_1,
-		};
-		let is_v2_1_plus = matches!(
-			version,
-			rezzy::StateResVersion::V2_1
-				| rezzy::StateResVersion::V2_1_1
-				| rezzy::StateResVersion::V2_2
-		);
+		// 2. The room version decides auth chain diff vs subgraph
+		let version = ctx.state_res_version;
+		let is_v2_1_plus = version.is_v2_1_plus();
 
 		// 3. Compute auth chains (needed for both V2 auth diff and V2_1+ context)
-		let mut union_auth = roaring::RoaringBitmap::new();
-		let mut intersect_auth = roaring::RoaringBitmap::new();
+		let mut union_auth = Bitmap::new();
+		let mut intersect_auth = Bitmap::new();
 		let mut first = true;
 
 		for map in fork_states {
-			let mut chain = roaring::RoaringBitmap::new();
+			let mut chain = Bitmap::new();
 			for eid in map.values() {
 				if let Some(&idx) = ctx.eid_to_idx.get(eid) {
 					chain.insert(idx);
@@ -819,7 +911,7 @@ impl super::Service {
 		// V2 only: auth chain diff events are also conflicted.
 		// V2_1+ (MSC4297): uses conflicted state subgraph instead.
 		if !is_v2_1_plus {
-			let auth_diff = std::ops::Sub::sub(&union_auth, &intersect_auth);
+			let auth_diff = std::ops::Sub::sub(union_auth.clone(), &intersect_auth);
 			for idx in auth_diff {
 				conflicted_eids.insert(ctx.idx_to_eid[to_usize(idx)].clone());
 			}
@@ -911,14 +1003,22 @@ impl super::Service {
 			.iter()
 			.map(|(key, value)| (key.clone(), value.clone()))
 			.collect();
-		let resolved_lean = rezzy::resolve_iterative_sort(rezzy::IterativeInputs::new(
+		let inputs = rezzy::IterativeInputs::new(
 			&unconflicted_state,
 			&conflicted_events,
 			&auth_context,
 			version,
 			&mut pl_cache,
 			&empty_key,
-		));
+		);
+		let resolved_lean = if is_msc3389(&ctx.room_version) {
+			rezzy::resolve::iterative::resolve_iterative_sort_rules(
+				rezzy::unstable::msc3389::Msc3389,
+				inputs,
+			)
+		} else {
+			rezzy::resolve_iterative_sort(inputs)
+		};
 		eprintln!(
 			"[resolve_fork] rezzy::resolve_iterative_sort took {:?}",
 			rezzy_start.elapsed()
@@ -940,16 +1040,13 @@ impl super::Service {
 	// ── Phase 5: Final multi-head extremity merge ──
 	// Handles rooms with multiple forward extremities by merging their state.
 
-	async fn rebuild_merge_extremities(
+	fn rebuild_merge_extremities(
 		&self,
 		room_id: &RoomId,
 		ctx: &RebuildCtx,
 		event_root: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
 		current_root: rezzy::hamt::RootHandle,
 	) -> Result<rezzy::hamt::RootHandle> {
-		use conduwuit::utils::stream::{IterStream, ReadyExt, WidebandExt};
-		use futures::{StreamExt, TryStreamExt};
-
 		let mut has_children: HashSet<&OwnedEventId> = HashSet::new();
 		for (_, prev_events, ..) in &ctx.events_meta {
 			for parent in prev_events {
@@ -990,88 +1087,53 @@ impl super::Service {
 			extremity_roots.len(),
 		);
 
-		// Materialize the union of the extremity states.
-		let mut all_entries: HashMap<ShortStateKey, ShortEventId> = HashMap::new();
+		// Materialize the extremity states, aborting rather than merging a
+		// partial union: dropping an extremity's state would commit incomplete
+		// room state.
+		let mut fork_states: Vec<StateMap<OwnedEventId>> =
+			Vec::with_capacity(extremity_roots.len());
 		for root in &extremity_roots {
-			// Abort rather than merge a partial union: dropping an extremity's
-			// state would commit incomplete room state.
-			let full_state = self
-				.services
-				.state_accessor
-				.load_full_state_hamt(room_id, root)?;
-			for (shortstatekey, shorteventid) in full_state {
-				all_entries.insert(shortstatekey, shorteventid);
+			fork_states.push(
+				self.services
+					.state_accessor
+					.load_full_state_hamt(room_id, root)?,
+			);
+		}
+
+		let mut all_entries: StateMap<OwnedEventId> = StateMap::new();
+		let mut conflicting = 0_usize;
+		for state in &fork_states {
+			for (key, event_id) in state {
+				if let Some(existing) = all_entries.insert(key.clone(), event_id.clone()) {
+					if existing != *event_id {
+						conflicting = conflicting.saturating_add(1);
+					}
+				}
 			}
 		}
 
-		// Build ssk -> set of shorteventid values to detect conflicts
-		let mut ssk_values: HashMap<ShortStateKey, HashSet<ShortEventId>> = HashMap::new();
-		for (&shortstatekey, &shorteventid) in &all_entries {
-			ssk_values
-				.entry(shortstatekey)
-				.or_default()
-				.insert(shorteventid);
-		}
-
-		let conflicting: Vec<ShortStateKey> = ssk_values
-			.iter()
-			.filter(|(_, values)| values.len() > 1)
-			.map(|(shortstatekey, _)| *shortstatekey)
-			.collect();
-
-		if conflicting.is_empty() {
+		if conflicting == 0 {
 			eprintln!(
 				"[rebuild_state] Phase 5: trivial merge, {} state entries, 0 conflicts",
-				ssk_values.len(),
+				all_entries.len(),
 			);
-			let entries: Vec<(ShortStateKey, ShortEventId)> = all_entries.into_iter().collect();
-			let lattice = self.lattice_for_short_entries(&entries).await?;
+			let (entries, lattice) = self.hamt_entries_with_lattice(ctx, &all_entries)?;
 			let merged_root = self.store_hamt_root(room_id, entries, &lattice)?;
 			return Ok(merged_root);
 		}
 
 		eprintln!(
-			"[rebuild_state] Phase 5: {} conflicts across {} unique roots — running N-way \
-			 resolution...",
-			conflicting.len(),
+			"[rebuild_state] Phase 5: {conflicting} conflicts across {} unique roots — running \
+			 N-way resolution...",
 			extremity_roots.len(),
 		);
 
 		debug!(
-			"rebuild_state: {} forward extremities with {} unique roots ({} conflicts) — \
-			 merging via n-way resolution...",
+			"rebuild_state: {} forward extremities with {} unique roots ({conflicting} \
+			 conflicts) — merging via n-way resolution...",
 			num_extremities,
 			extremity_roots.len(),
-			conflicting.len(),
 		);
-
-		let mut fork_maps = Vec::with_capacity(extremity_roots.len());
-		for root in &extremity_roots {
-			let map: HashMap<ShortStateKey, OwnedEventId> = self
-				.services
-				.state_accessor
-				.state_full_ids_hamt(room_id, root)
-				.try_collect()
-				.await?;
-			fork_maps.push(map);
-		}
-
-		let fork_states: Vec<StateMap<OwnedEventId>> = fork_maps
-			.iter()
-			.stream()
-			.wide_then(|fork_map| {
-				let shortstatekeys = fork_map.keys().copied().stream();
-				let event_ids = fork_map.values().cloned().stream();
-				self.services
-					.short
-					.multi_get_statekey_from_short(shortstatekeys)
-					.zip(event_ids)
-					.ready_filter_map(|(ty_sk, id)| Some((ty_sk.ok()?, id)))
-					.collect()
-			})
-			.map(Ok::<_, conduwuit::Error>)
-			.try_collect()
-			.await?;
 
 		let fork_state_refs: Vec<&StateMap<OwnedEventId>> = fork_states.iter().collect();
 		eprintln!(
@@ -1087,23 +1149,121 @@ impl super::Service {
 			resolved_map.len()
 		);
 
-		let mut lattice = rezzy::incremental::LtHash::default();
-		let mut entries: Vec<(ShortStateKey, ShortEventId)> =
-			Vec::with_capacity(resolved_map.len());
-		for ((ty, sk), id) in &resolved_map {
-			lattice.insert(ty.to_string().as_str(), sk.as_str(), id.as_str());
-			let ssk = self
-				.services
-				.short
-				.get_or_create_shortstatekey(ty, sk.as_ref())
-				.await;
-			let sei = self.services.short.get_or_create_shorteventid(id).await;
-			entries.push((ssk, sei));
-		}
+		let (entries, lattice) = self.hamt_entries_with_lattice(ctx, &resolved_map)?;
 
 		debug!("rebuild_state: merged state has {} entries", entries.len());
 		let merged_root = self.store_hamt_root(room_id, entries, &lattice)?;
 
 		Ok(merged_root)
+	}
+
+	/// The state-HAMT leaves and lattice for a resolved state map.
+	fn hamt_entries_with_lattice(
+		&self,
+		ctx: &RebuildCtx,
+		state: &StateMap<OwnedEventId>,
+	) -> Result<(Vec<(StateHamtKey, StateHamtValue)>, rezzy::incremental::LtHash)> {
+		let mut lattice = rezzy::incremental::LtHash::default();
+		let mut entries = Vec::with_capacity(state.len());
+		for ((ty, sk), id) in state {
+			lattice.insert(ty.to_string().as_str(), sk.as_str(), id.as_str());
+			entries.push((
+				hamt_key(ty, sk),
+				self.services
+					.state_hamt
+					.leaf_value_in(&ctx.room_version, id.as_str())?,
+			));
+		}
+		Ok((entries, lattice))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
+
+	const VERSIONS: [&str; 2] = ["10", "org.matrix.msc3389.10"];
+
+	#[test]
+	fn streaming_a_forked_msc3389_room_matches_v10() {
+		for id in VERSIONS {
+			let room_version = RoomVersionId::try_from(id).unwrap();
+			let version = to_state_res_version(&room_version);
+			let events = forked_room::events(id);
+			let targets = [forked_room::MERGE.to_owned()];
+			let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+			stream_state(&room_version, &targets, &events, version, &tx);
+
+			let (_, update) = rx.try_recv().unwrap();
+			let StateUpdateOwned::New { state, .. } = update else {
+				panic!("a merge resolves to a new state");
+			};
+			let topic = state.get(&("m.room.topic".into(), String::new()));
+			assert_eq!(topic.map(String::as_str), Some(forked_room::WINNER), "version {id}");
+			assert_eq!(state.len(), 4, "version {id}");
+		}
+	}
+
+	#[test]
+	fn resolving_a_forked_msc3389_room_matches_v10() {
+		for id in VERSIONS {
+			let mut events: Vec<_> = forked_room::events(id).into_values().collect();
+			events.sort_by_key(|event| event.depth);
+			let parse = |ids: &[String]| -> Vec<OwnedEventId> {
+				ids.iter()
+					.map(|id| OwnedEventId::parse(id.as_str()).unwrap())
+					.collect()
+			};
+			let events_meta: Vec<EventMeta> = events
+				.iter()
+				.map(|event| {
+					(
+						OwnedEventId::parse(event.event_id.as_str()).unwrap(),
+						parse(&event.prev_events),
+						parse(&event.auth_events),
+						event
+							.state_key
+							.clone()
+							.map(|key| (event.event_type.clone(), key)),
+						event.depth,
+					)
+				})
+				.collect();
+			let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+				super::super::Service::rebuild_auth_chains(&events_meta);
+			let room_version = RoomVersionId::try_from(id).unwrap();
+			let ctx = RebuildCtx {
+				state_res_version: to_state_res_version(&room_version),
+				room_version,
+				event_set: events_meta.iter().map(|(id, ..)| id.clone()).collect(),
+				events_meta,
+				eid_to_idx,
+				idx_to_eid,
+				auth_chain_bitmaps,
+				state_pdus: events.into_iter().map(Some).collect(),
+			};
+			let states: Vec<StateMap<OwnedEventId>> =
+				forked_room::states(&forked_room::events(id))
+					.iter()
+					.map(|state| {
+						state
+							.iter()
+							.map(|((kind, key), id)| {
+								(
+									(kind.to_string().into(), key.as_str().into()),
+									OwnedEventId::parse(id.as_str()).unwrap(),
+								)
+							})
+							.collect()
+					})
+					.collect();
+			let states: Vec<_> = states.iter().collect();
+
+			let resolved = super::super::Service::resolve_fork_with_states(&ctx, &states);
+			let topic = resolved.get(&(StateEventType::RoomTopic, StateKey::new()));
+			assert_eq!(topic.map(AsRef::as_ref), Some(forked_room::WINNER), "version {id}");
+			assert_eq!(resolved.len(), 4, "version {id}");
+		}
 	}
 }

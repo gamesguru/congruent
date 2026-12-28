@@ -6,7 +6,7 @@ use conduwuit::{
 };
 use conduwuit_service::{
 	Services,
-	media::{CACHE_CONTROL_IMMUTABLE, CORP_CROSS_ORIGIN, Dim, FileMeta, MXC_LENGTH},
+	media::{Dim, FileMeta, MXC_LENGTH},
 };
 use slipstream::{
 	Mxc, UserId,
@@ -21,8 +21,43 @@ use slipstream::{
 
 use crate::{
 	Ruma,
-	router::extract::{ClientIp, State},
+	router::{
+		extract::{ClientIp, State},
+		response::{Response, media_file_response},
+	},
 };
+
+/// Route wrappers for the file responses built without slipstream's
+/// `Content-Disposition` header conversion, which rejects non-ASCII names.
+pub(crate) async fn get_content_route_http(
+	State(services): State<crate::State>,
+	ClientIp(client): ClientIp,
+	body: Ruma<get_content::v1::Request>,
+) -> std::result::Result<Response, crate::router::ApiError> {
+	get_content_route(State(services), ClientIp(client), body)
+		.await
+		.map_err(crate::router::ApiError)
+}
+
+pub(crate) async fn get_content_as_filename_route_http(
+	State(services): State<crate::State>,
+	ClientIp(client): ClientIp,
+	body: Ruma<get_content_as_filename::v1::Request>,
+) -> std::result::Result<Response, crate::router::ApiError> {
+	get_content_as_filename_route(State(services), ClientIp(client), body)
+		.await
+		.map_err(crate::router::ApiError)
+}
+
+pub(crate) async fn get_content_thumbnail_route_http(
+	State(services): State<crate::State>,
+	ClientIp(client): ClientIp,
+	body: Ruma<get_content_thumbnail::v1::Request>,
+) -> std::result::Result<Response, crate::router::ApiError> {
+	get_content_thumbnail_route(State(services), ClientIp(client), body)
+		.await
+		.map_err(crate::router::ApiError)
+}
 
 /// # `GET /_matrix/client/v1/media/config`
 pub(crate) async fn get_media_config_route(
@@ -89,7 +124,7 @@ pub(crate) async fn get_content_thumbnail_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_thumbnail::v1::Request>,
-) -> Result<get_content_thumbnail::v1::Response> {
+) -> Result<Response> {
 	debug!(%client, "media thumbnail request");
 	let user = body.sender_user();
 
@@ -123,13 +158,7 @@ pub(crate) async fn get_content_thumbnail_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content_thumbnail::v1::Response {
-		file,
-		content_type,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-		content_disposition,
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/client/v1/media/download/{serverName}/{mediaId}`
@@ -139,7 +168,7 @@ pub(crate) async fn get_content_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content::v1::Request>,
-) -> Result<get_content::v1::Response> {
+) -> Result<Response> {
 	debug!(%client, "media download request");
 	let user = body.sender_user();
 
@@ -177,13 +206,7 @@ pub(crate) async fn get_content_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content::v1::Response {
-		file,
-		content_type,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-		content_disposition,
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/client/v1/media/download/{serverName}/{mediaId}/{fileName}`
@@ -193,7 +216,7 @@ pub(crate) async fn get_content_as_filename_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	body: Ruma<get_content_as_filename::v1::Request>,
-) -> Result<get_content_as_filename::v1::Response> {
+) -> Result<Response> {
 	debug!(%client, "media download filename request");
 	let user = body.sender_user();
 
@@ -233,13 +256,7 @@ pub(crate) async fn get_content_as_filename_route(
 		return Err!(Request(NotFound("Media not found.")));
 	};
 
-	Ok(get_content_as_filename::v1::Response {
-		file,
-		content_type,
-		cross_origin_resource_policy: Some(CORP_CROSS_ORIGIN.into()),
-		cache_control: Some(CACHE_CONTROL_IMMUTABLE.into()),
-		content_disposition,
-	})
+	media_file_response(file, content_type, content_disposition)
 }
 
 /// # `GET /_matrix/client/v1/media/preview_url`

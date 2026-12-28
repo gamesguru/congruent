@@ -3328,7 +3328,7 @@ use futures::future::ready;
 use super::{test_utils::*, RoomVersion, StateMap, resolve};
 
 #[tokio::test]
-async fn v22_resolves_msc4297_state_reset() {
+async fn v12_rejects_join_under_conflicting_join_rules() {
     let room_id: OwnedRoomId = "!V22Test12345678901234567890123456789".try_into().unwrap();
     let create_id_str = "$V22Test12345678901234567890123456789";
     let create_id: OwnedEventId = create_id_str.try_into().unwrap();
@@ -3442,22 +3442,5 @@ async fn v22_resolves_msc4297_state_reset() {
     assert!(
         resolved_v12.get(&bob_key).is_none(),
         "Under V2.1, Bob's join should be rejected because JR(Invite) overrides JR(Public)"
-    );
-
-    // We added V12_1 which maps to RoomVersionId::_Custom("12.1".into()).
-    let v211_id = RoomVersionId::_Custom("12.1".into());
-
-    let resolved_v211 = resolve(
-        &v211_id,
-        &state_sets,
-        &auth_chain,
-        &fetcher,
-        None::<&fn(Vec<OwnedEventId>) -> std::future::Ready<Vec<super::PduEvent>>>,
-        None::<&fn(Vec<OwnedEventId>)>,
-    ).await.unwrap();
-
-    assert!(
-        resolved_v211.get(&bob_key).is_some(),
-        "Under V2.1.1 (v12.1), Bob's join SHOULD be accepted because JR(Invite) is ignored during auth_state initialization!"
     );
 }

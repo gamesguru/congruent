@@ -39,6 +39,13 @@ pub fn check(config: &Config) -> Result {
 		));
 	}
 
+	if config.msc4499_signed_payloads_per_origin == 0 {
+		return Err!(Config(
+			"msc4499_signed_payloads_per_origin",
+			"msc4499_signed_payloads_per_origin must be at least 1."
+		));
+	}
+
 	warn_deprecated(config);
 	warn_unknown_key(config);
 

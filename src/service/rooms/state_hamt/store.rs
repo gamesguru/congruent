@@ -14,16 +14,24 @@ use std::{
 
 use conduwuit::{Result, err, warn};
 use rezzy::{
-	hamt::{HamtNode, PersistedInternalNode, RootHandle, StructuralHash},
+	hamt::{PersistedInternalNode, RootHandle, StructuralHash},
 	incremental::LtHash,
 };
 
-use super::orphan_scan::{NodePrefix, OrphanReport, RoomInput, RoomOrphans, SkipReason};
+use super::{
+	StateHamtKey, StateHamtNode, StateHamtValue,
+	orphan_scan::{NodePrefix, OrphanReport, RoomInput, RoomOrphans, SkipReason},
+};
 
 /// A node's structural hash and encoded bytes, held back so it is published to
 /// mtxdb in the same transaction as the roots that reference it.
 pub type PendingNode = (StructuralHash, Vec<u8>);
-type NodeCache = moka::sync::Cache<(Vec<u8>, StructuralHash), Arc<HamtNode<u64, u64>>>;
+type NodeCache = moka::sync::Cache<(Vec<u8>, StructuralHash), Arc<StateHamtNode>>;
+
+/// Hashes per batched mtxdb read while prefetching a frontier. A layer is
+/// normally a few hundred nodes, so 512 keeps a read bounded while still
+/// collapsing most levels into one call.
+const NODE_PREFETCH_CHUNK: usize = 512;
 
 /// Counters describing how much redundant node writing the content-addressed
 /// elision in [`Store`] avoided.
@@ -54,9 +62,7 @@ pub struct Store {
 
 	/// Content-addressed cache of parsed HamtNodes in memory.
 	/// Room is part of the key because mtxdb scopes node records by room.
-	///
-	/// Note: `u64, u64` is currently a placeholder for `ShortStateKey` and
-	/// `ShortEventId` which are the actual domain types.
+	/// Capacity counts nodes, not bytes; leaves hold full strings.
 	node_cache: NodeCache,
 
 	/// Redundant-write counters for the content-addressed elision below.
@@ -107,7 +113,7 @@ impl Store {
 		room_id: &[u8],
 		structural_key: &[u8],
 		hash: &StructuralHash,
-	) -> Result<Arc<HamtNode<u64, u64>>> {
+	) -> Result<Arc<StateHamtNode>> {
 		let cache_key = (room_id.to_vec(), *hash);
 		if let Some(node) = self.node_cache.get(&cache_key) {
 			return Ok(node);
@@ -125,8 +131,172 @@ impl Store {
 		&'a self,
 		room_id: &'a [u8],
 		structural_key: &'a [u8],
-	) -> impl FnMut(&StructuralHash) -> Result<Arc<HamtNode<u64, u64>>, conduwuit::Error> + 'a {
+	) -> impl FnMut(&StructuralHash) -> Result<Arc<StateHamtNode>, conduwuit::Error> + 'a {
 		move |hash: &StructuralHash| self.get_node(room_id, structural_key, hash)
+	}
+
+	/// Resolves `hashes` into the node cache with one mtxdb read per chunk.
+	///
+	/// Cache hits are returned as they are; misses are read together, verified
+	/// against their full structural hash, inserted, and returned in the input
+	/// order. This is the batched equivalent of calling [`Self::get_node`] once
+	/// per hash: the number of mtxdb reads drops from one per miss to one per
+	/// chunk, while every node still crosses `decode_v1_verified`.
+	pub fn prefetch_nodes(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		hashes: &[StructuralHash],
+	) -> Result<Vec<Arc<StateHamtNode>>> {
+		if hashes.is_empty() {
+			return Ok(Vec::new());
+		}
+
+		let mut slots: Vec<Option<Arc<StateHamtNode>>> = vec![None; hashes.len()];
+		let mut missing = Vec::new();
+		for (index, hash) in hashes.iter().enumerate() {
+			match self.node_cache.get(&(room_id.to_vec(), *hash)) {
+				| Some(node) => slots[index] = Some(node),
+				| None => missing.push((index, *hash)),
+			}
+		}
+
+		for chunk in missing.chunks(NODE_PREFETCH_CHUNK) {
+			let chunk_hashes: Vec<StructuralHash> = chunk.iter().map(|(_, hash)| *hash).collect();
+			let stored = self
+				.mtxdb
+				.get_nodes(room_id, &chunk_hashes)
+				.map_err(|error| err!(Database(error!("{error}"))))?;
+			if stored.len() != chunk.len() {
+				return Err(err!(Database(error!(
+					"mtxdb returned {} HAMT nodes for {} hashes",
+					stored.len(),
+					chunk.len()
+				))));
+			}
+
+			for ((index, hash), bytes) in chunk.iter().zip(stored) {
+				let Some(bytes) = bytes else {
+					return Err(err!(Database(error!("State HAMT node not found in mtxdb."))));
+				};
+				let node =
+					PersistedInternalNode::<StateHamtKey, StateHamtValue>::decode_v1_verified(
+						&bytes,
+						structural_key,
+						*hash,
+					)
+					.map_err(|error| err!(Database(error!("{error}"))))?;
+				let node = Arc::new(node);
+				self.node_cache
+					.insert((room_id.to_vec(), *hash), node.clone());
+				slots[*index] = Some(node);
+			}
+		}
+
+		slots
+			.into_iter()
+			.map(|slot| {
+				slot.ok_or_else(|| err!(Database(error!("State HAMT node not found in mtxdb."))))
+			})
+			.collect()
+	}
+
+	/// Fills the node cache with every node reachable from `root`.
+	///
+	/// Walks one breadth-first frontier at a time: for each layer, probe the
+	/// cache for all child hashes, batch the misses, then derive the next
+	/// frontier from the decoded nodes. A follow-up `visit_entries` or
+	/// `PersistedHamtReader` walk over the same root then resolves entirely from
+	/// the cache instead of issuing one mtxdb read per discovered node.
+	///
+	/// `seen` also makes a cyclic or duplicated child graph terminate.
+	pub fn prefetch_subtree(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+	) -> Result<()> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+
+		while !frontier.is_empty() {
+			let nodes = self.prefetch_nodes(room_id, structural_key, &frontier)?;
+			let mut next = Vec::new();
+			for node in nodes {
+				for child in &node.children {
+					let hash = child.structural_hash();
+					if seen.insert(hash) {
+						next.push(hash);
+					}
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(())
+	}
+
+	/// Collects state entries while loading one node frontier at a time.
+	/// Unlike `prefetch_subtree` followed by `visit_entries`, this scans each
+	/// node once and does not traverse the tree a second time through the cache.
+	pub fn collect_entries_batched(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+	) -> Result<Vec<(StateHamtKey, StateHamtValue)>> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+		let mut entries = Vec::new();
+
+		while !frontier.is_empty() {
+			let nodes = self.prefetch_nodes(room_id, structural_key, &frontier)?;
+			let mut next = Vec::new();
+			for node in nodes {
+				entries.extend(node.leaves.iter().cloned());
+				for child in &node.children {
+					let hash = child.structural_hash();
+					if seen.insert(hash) {
+						next.push(hash);
+					}
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(entries)
+	}
+
+	/// Tests for a state type, stopping as soon as a fetched frontier contains
+	/// a matching leaf rather than prefetching the entire room tree.
+	pub fn contains_type_batched(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+		event_type: &str,
+	) -> Result<bool> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+
+		while !frontier.is_empty() {
+			let nodes = self.prefetch_nodes(room_id, structural_key, &frontier)?;
+			let mut next = Vec::new();
+			for node in nodes {
+				if node.leaves.iter().any(|((kind, _), _)| kind == event_type) {
+					return Ok(true);
+				}
+				for child in &node.children {
+					let hash = child.structural_hash();
+					if seen.insert(hash) {
+						next.push(hash);
+					}
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(false)
 	}
 
 	/// Read a node from mtxdb and verify the full structural hash before
@@ -137,7 +307,7 @@ impl Store {
 		room_id: &[u8],
 		structural_key: &[u8],
 		hash: &StructuralHash,
-	) -> Result<Option<Arc<HamtNode<u64, u64>>>> {
+	) -> Result<Option<Arc<StateHamtNode>>> {
 		let nodes = self
 			.mtxdb
 			.get_nodes(room_id, &[*hash])
@@ -146,9 +316,12 @@ impl Store {
 			return Ok(None);
 		};
 
-		let node =
-			PersistedInternalNode::<u64, u64>::decode_v1_verified(&bytes, structural_key, *hash)
-				.map_err(|error| err!(Database(error!("{error}"))))?;
+		let node = PersistedInternalNode::<StateHamtKey, StateHamtValue>::decode_v1_verified(
+			&bytes,
+			structural_key,
+			*hash,
+		)
+		.map_err(|error| err!(Database(error!("{error}"))))?;
 		Ok(Some(Arc::new(node)))
 	}
 
@@ -158,9 +331,10 @@ impl Store {
 	/// Shared by the read and write paths so a node cached right after being
 	/// written is held under exactly the same representation a later read would
 	/// have produced.
-	fn decode_node(hash: &StructuralHash, bytes: &[u8]) -> Result<Arc<HamtNode<u64, u64>>> {
-		let persisted = PersistedInternalNode::<u64, u64>::decode_v1_unverified(bytes)
-			.map_err(|e| err!(Database(error!("{e}"))))?;
+	fn decode_node(hash: &StructuralHash, bytes: &[u8]) -> Result<Arc<StateHamtNode>> {
+		let persisted =
+			PersistedInternalNode::<StateHamtKey, StateHamtValue>::decode_v1_unverified(bytes)
+				.map_err(|e| err!(Database(error!("{e}"))))?;
 
 		if (persisted.datamap & persisted.nodemap) != 0 {
 			return Err(err!(Database(error!(
@@ -181,7 +355,7 @@ impl Store {
 			))));
 		}
 
-		let node = Arc::new(HamtNode {
+		let node = Arc::new(StateHamtNode {
 			datamap: persisted.datamap,
 			nodemap: persisted.nodemap,
 			leaves: persisted.leaves,
@@ -209,7 +383,7 @@ impl Store {
 	pub fn put_node_deferred(
 		&self,
 		room_id: &[u8],
-		node: Arc<HamtNode<u64, u64>>,
+		node: Arc<StateHamtNode>,
 	) -> Result<Vec<PendingNode>> {
 		let hash = node.structural_hash;
 		if self.is_durable(room_id, &hash)? {
@@ -220,7 +394,7 @@ impl Store {
 			return Ok(Vec::new());
 		}
 
-		let persisted: PersistedInternalNode<u64, u64> = node.as_ref().into();
+		let persisted: PersistedInternalNode<StateHamtKey, StateHamtValue> = node.as_ref().into();
 		let bytes = persisted.encode_v1();
 
 		self.write_stats.written.fetch_add(1, Ordering::Relaxed);
@@ -228,7 +402,7 @@ impl Store {
 	}
 
 	/// Stores a node on its own, without a root.
-	pub fn put_node(&self, room_id: &[u8], node: Arc<HamtNode<u64, u64>>) -> Result<()> {
+	pub fn put_node(&self, room_id: &[u8], node: Arc<StateHamtNode>) -> Result<()> {
 		let pending = self.put_node_deferred(room_id, node)?;
 		self.publish_nodes(room_id, &pending)
 	}
@@ -237,7 +411,7 @@ impl Store {
 	pub fn persist_node_recursive_deferred(
 		&self,
 		room_id: &[u8],
-		node: Arc<HamtNode<u64, u64>>,
+		node: Arc<StateHamtNode>,
 	) -> Result<Vec<PendingNode>> {
 		let mut deferred = Vec::new();
 		for child in &node.children {
@@ -252,11 +426,7 @@ impl Store {
 
 	/// Stores a node and all of its resolved children recursively, in one
 	/// transaction and without a root.
-	pub fn persist_node_recursive(
-		&self,
-		room_id: &[u8],
-		node: Arc<HamtNode<u64, u64>>,
-	) -> Result<()> {
+	pub fn persist_node_recursive(&self, room_id: &[u8], node: Arc<StateHamtNode>) -> Result<()> {
 		let pending = self.persist_node_recursive_deferred(room_id, node)?;
 		self.publish_nodes(room_id, &pending)
 	}
@@ -305,6 +475,55 @@ impl Store {
 		self.publish_roots(room_id, nodes, &event_roots, is_state_event.then_some(root_bytes))
 	}
 
+	/// Read the room's current-state root from mtxdb.
+	pub fn root_for_room(&self, room_id: &[u8]) -> Result<Option<Vec<u8>>> {
+		self.mtxdb.root_for_room(room_id).map_err(|error| {
+			err!(Database(error!("Failed to read room state root from mtxdb: {error}")))
+		})
+	}
+
+	/// Read a legacy global event root. New writes populate only the room roots
+	/// and the short-ID index; this serves imported events that predate both.
+	pub fn root_for_event(&self, event_id: &[u8]) -> Result<Option<Vec<u8>>> {
+		self.mtxdb.root_for_event_global(event_id).map_err(|error| {
+			err!(Database(error!("Failed to read legacy event state root from mtxdb: {error}")))
+		})
+	}
+
+	pub fn root_for_short_event(&self, short_event_id: u64) -> Result<Option<Vec<u8>>> {
+		self.mtxdb
+			.root_for_short_event(short_event_id)
+			.map_err(|error| {
+				err!(Database(error!(
+					"Failed to read short event state root from mtxdb: {error}"
+				)))
+			})
+	}
+
+	/// Publish rebuilt event roots for many short event IDs in one mtxdb
+	/// transaction. Used by bulk repair paths such as `yolo reorder-timeline`.
+	pub fn put_short_event_roots(&self, roots: &[(u64, &[u8])]) -> Result<()> {
+		self.mtxdb.put_short_event_roots(roots).map_err(|error| {
+			err!(Database(error!("Failed to write short event state roots to mtxdb: {error}")))
+		})
+	}
+
+	/// Read a content-addressed root lattice, if mtxdb has it.
+	pub fn root_lattice(&self, structural_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+		self.mtxdb.get_lattice(structural_hash).map_err(|error| {
+			err!(Database(error!("Failed to read root lattice from mtxdb: {error}")))
+		})
+	}
+
+	/// Persist a content-addressed root lattice. Idempotent for the same hash.
+	pub fn put_root_lattice(&self, structural_hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
+		self.mtxdb
+			.put_lattice(structural_hash, bytes)
+			.map_err(|error| {
+				err!(Database(error!("Failed to write root lattice to mtxdb: {error}")))
+			})
+	}
+
 	/// Publishes nodes with one or more event roots and an optional current room
 	/// root in one mtxdb transaction.
 	pub fn publish_roots(
@@ -320,6 +539,57 @@ impl Store {
 			.collect();
 		self.mtxdb
 			.publish_roots(room_id, &nodes, event_roots, room_root)
+			.map_err(|error| {
+				err!(Database(error!("Failed to publish HAMT state to mtxdb: {error}")))
+			})
+	}
+
+	/// Publish nodes and roots with an optional lattice in one transaction.
+	pub fn publish_roots_with_lattice(
+		&self,
+		room_id: &[u8],
+		nodes: &[PendingNode],
+		event_roots: &[(&[u8], &[u8])],
+		room_root: Option<&[u8]>,
+		lattice: Option<(&[u8; 32], &[u8])>,
+	) -> Result<()> {
+		let nodes: Vec<([u8; 32], Vec<u8>)> = nodes
+			.iter()
+			.map(|(hash, bytes)| (*hash, bytes.clone()))
+			.collect();
+		self.mtxdb
+			.publish_roots_with_lattice(room_id, &nodes, event_roots, room_root, lattice)
+			.map_err(|error| {
+				err!(Database(error!("Failed to publish HAMT state to mtxdb: {error}")))
+			})
+	}
+
+	/// Publish an event root and its short-ID lookup with the same HAMT nodes.
+	#[allow(clippy::too_many_arguments)]
+	pub fn publish_roots_with_short(
+		&self,
+		room_id: &[u8],
+		nodes: &[PendingNode],
+		event_id: &[u8],
+		short_event_id: u64,
+		root_bytes: &[u8],
+		room_root: Option<&[u8]>,
+		lattice: Option<(&[u8; 32], &[u8])>,
+	) -> Result<()> {
+		let nodes: Vec<([u8; 32], Vec<u8>)> = nodes
+			.iter()
+			.map(|(hash, bytes)| (*hash, bytes.clone()))
+			.collect();
+		self.mtxdb
+			.publish_roots_with_short(
+				room_id,
+				&nodes,
+				event_id,
+				short_event_id,
+				root_bytes,
+				room_root,
+				lattice,
+			)
 			.map_err(|error| {
 				err!(Database(error!("Failed to publish HAMT state to mtxdb: {error}")))
 			})
@@ -418,7 +688,7 @@ impl Store {
 		handles.dedup_by_key(|handle| handle.structural_hash);
 
 		let mut resolver =
-			|hash: &StructuralHash| -> std::result::Result<Arc<HamtNode<u64, u64>>, Missing> {
+			|hash: &StructuralHash| -> std::result::Result<Arc<StateHamtNode>, Missing> {
 				match self.read_node_verified(&room.room_id, &room.structural_key, hash) {
 					| Ok(Some(node)) => Ok(node),
 					| Ok(None) | Err(_) => Err(Missing),
@@ -470,8 +740,9 @@ impl Store {
 	///
 	/// This is the MSC00DC root: `state_group_id` is `BLAKE2b-256(lattice)`
 	/// (rezzy's `LtHash::checksum`), reproducible by any server that
-	/// resolves to the same state — unlike `structural_hash`, which is a
-	/// local-only cache key and must never be compared across servers.
+	/// resolves to the same state. `structural_hash` is reproducible too: the
+	/// leaves are canonical strings and the structural key depends only on the
+	/// room ID, so two servers holding the same state build the same nodes.
 	#[must_use]
 	pub fn root_handle(&self, structural_hash: StructuralHash, lattice: &LtHash) -> RootHandle {
 		RootHandle::from_lthash(structural_hash, lattice)
@@ -574,6 +845,177 @@ mod tests {
 				.as_deref(),
 			Some(&b"state"[..])
 		);
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	#[test]
+	fn prefetch_subtree_batches_frontiers_and_warms_the_cache() {
+		use std::sync::Arc;
+
+		use rezzy::incremental::LtHash;
+
+		let directory = test_path("prefetch-subtree");
+		let _ = fs::remove_dir_all(&directory);
+		let mtxdb =
+			Arc::new(conduwuit_mtxdb::store::MtxdbStore::open(&directory).expect("open mtxdb"));
+		let writer = super::Store::new(Arc::clone(&mtxdb));
+		let room_id = slipstream::OwnedRoomId::parse("!prefetch:test.conduwuit.local").unwrap();
+		let structural_key = crate::rooms::state_hamt::room_structural_key(&room_id);
+		let entries = (0_u64..256).map(|key| {
+			(
+				("m.room.member".to_owned(), format!("@user{key}:test.local")),
+				format!("$event{key}"),
+			)
+		});
+		let (_, root) =
+			crate::rooms::state_hamt::build_root(&structural_key, &LtHash::default(), entries)
+				.expect("build HAMT");
+		let root_hash = root.structural_hash;
+		let mut all = Vec::new();
+		let mut pending = vec![root.clone()];
+		while let Some(node) = pending.pop() {
+			all.push(node.structural_hash);
+			for child in &node.children {
+				if let rezzy::hamt::NodeRef::Resolved(child) = child {
+					pending.push(child.clone());
+				}
+			}
+		}
+		assert!(all.len() > 2, "fixture must contain a multi-level HAMT");
+		writer
+			.persist_node_recursive(room_id.as_bytes(), root)
+			.expect("write tree");
+
+		// Sequential baseline: a fresh store resolves each node on its own.
+		let point = super::Store::new(Arc::clone(&mtxdb));
+		let before = mtxdb.operation_stats().reads;
+		for hash in &all {
+			point
+				.get_node(room_id.as_bytes(), &structural_key, hash)
+				.expect("point read");
+		}
+		let point_reads = mtxdb.operation_stats().reads - before;
+		assert_eq!(point_reads, u64::try_from(all.len()).expect("node count fits u64"));
+
+		// Batched: one read per breadth-first frontier.
+		let batched = super::Store::new(Arc::clone(&mtxdb));
+		let before = mtxdb.operation_stats().reads;
+		batched
+			.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("prefetch subtree");
+		let prefetch_reads = mtxdb.operation_stats().reads - before;
+		assert!(prefetch_reads > 0);
+		assert!(
+			prefetch_reads < point_reads,
+			"frontier reads {prefetch_reads} must beat {point_reads} point reads"
+		);
+
+		// A second pass is served entirely by the cache.
+		let before = mtxdb.operation_stats().reads;
+		batched
+			.prefetch_subtree(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("re-prefetch subtree");
+		assert_eq!(mtxdb.operation_stats().reads, before, "a warm prefetch must not read mtxdb");
+
+		let _ = fs::remove_dir_all(directory);
+	}
+
+	#[test]
+	fn collect_and_type_probe_walk_frontiers_once() {
+		use std::sync::Arc;
+
+		use rezzy::incremental::LtHash;
+
+		fn resolved_leaves(
+			node: &Arc<crate::rooms::state_hamt::StateHamtNode>,
+			out: &mut Vec<(
+				crate::rooms::state_hamt::StateHamtKey,
+				crate::rooms::state_hamt::StateHamtValue,
+			)>,
+		) {
+			out.extend(node.leaves.iter().cloned());
+			for child in &node.children {
+				if let rezzy::hamt::NodeRef::Resolved(child) = child {
+					resolved_leaves(child, out);
+				}
+			}
+		}
+
+		let directory = test_path("collect-frontiers");
+		let _ = fs::remove_dir_all(&directory);
+		let mtxdb =
+			Arc::new(conduwuit_mtxdb::store::MtxdbStore::open(&directory).expect("open mtxdb"));
+		let writer = super::Store::new(Arc::clone(&mtxdb));
+		let room_id = slipstream::OwnedRoomId::parse("!collect:test.conduwuit.local").unwrap();
+		let structural_key = crate::rooms::state_hamt::room_structural_key(&room_id);
+		let records = 128_u64;
+		let entries = (0..records).map(|key| {
+			(
+				("m.room.member".to_owned(), format!("@user{key}:test.local")),
+				format!("$event{key}"),
+			)
+		});
+		let (_, root) =
+			crate::rooms::state_hamt::build_root(&structural_key, &LtHash::default(), entries)
+				.expect("build HAMT");
+		let root_hash = root.structural_hash;
+		writer
+			.persist_node_recursive(room_id.as_bytes(), root.clone())
+			.expect("write tree");
+
+		let mut expected = Vec::new();
+		resolved_leaves(&root, &mut expected);
+		expected.sort_unstable();
+
+		let store = super::Store::new(Arc::clone(&mtxdb));
+		let mut leaves = store
+			.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("collect leaves");
+		leaves.sort_unstable();
+		assert_eq!(leaves, expected);
+
+		let probe_store = super::Store::new(Arc::clone(&mtxdb));
+		let before = mtxdb.operation_stats().reads;
+		assert!(
+			probe_store
+				.contains_type_batched(
+					room_id.as_bytes(),
+					&structural_key,
+					&root_hash,
+					"m.room.member",
+				)
+				.expect("type probe")
+		);
+		let probe_reads = mtxdb.operation_stats().reads.saturating_sub(before);
+
+		let before = mtxdb.operation_stats().reads;
+		store
+			.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("second collect is served from cache");
+		assert_eq!(mtxdb.operation_stats().reads, before, "a warm collect must not read mtxdb");
+
+		let cold = super::Store::new(Arc::clone(&mtxdb));
+		let before = mtxdb.operation_stats().reads;
+		cold.collect_entries_batched(room_id.as_bytes(), &structural_key, &root_hash)
+			.expect("cold collect");
+		let cold_reads = mtxdb.operation_stats().reads.saturating_sub(before);
+		assert!(
+			probe_reads <= cold_reads,
+			"a present-type probe ({probe_reads}) must not read more than a full collect \
+			 ({cold_reads})"
+		);
+
+		assert!(
+			!store
+				.contains_type_batched(
+					room_id.as_bytes(),
+					&structural_key,
+					&root_hash,
+					"m.room.topic",
+				)
+				.expect("absent type probe")
+		);
+
 		let _ = fs::remove_dir_all(directory);
 	}
 }

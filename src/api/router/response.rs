@@ -1,10 +1,41 @@
 use bytes::{Bytes, BytesMut};
-use conduwuit::{Error, error};
-use http::StatusCode;
+use conduwuit::{
+	Error, Result, err, error, utils::content_disposition::content_disposition_header,
+};
+use conduwuit_service::media::{CACHE_CONTROL_IMMUTABLE, CORP_CROSS_ORIGIN};
+use http::{StatusCode, header};
 use http_body_util::Full;
-use slipstream::api::{OutgoingResponse, client::uiaa::UiaaResponse};
+use slipstream::{
+	api::{OutgoingResponse, client::uiaa::UiaaResponse},
+	http_headers::ContentDisposition,
+};
 
 pub(crate) type Response = http::Response<Full<Bytes>>;
+
+/// Build a media download response without letting a non-ASCII filename make
+/// the whole response fail header validation. `Content-Disposition` is encoded
+/// as an ASCII RFC 5987 value.
+pub(crate) fn media_file_response(
+	file: Vec<u8>,
+	content_type: Option<String>,
+	content_disposition: Option<ContentDisposition>,
+) -> Result<Response> {
+	let mut builder = http::Response::builder().status(StatusCode::OK);
+	if let Some(content_type) = content_type {
+		builder = builder.header(header::CONTENT_TYPE, content_type);
+	}
+	if let Some(content_disposition) = content_disposition {
+		builder = builder.header(
+			header::CONTENT_DISPOSITION,
+			content_disposition_header(&content_disposition),
+		);
+	}
+	builder
+		.header("cross-origin-resource-policy", CORP_CROSS_ORIGIN)
+		.header(header::CACHE_CONTROL, CACHE_CONTROL_IMMUTABLE)
+		.body(Full::new(Bytes::from(file)))
+		.map_err(|error| err!(Database("Failed to build media response: {error}")))
+}
 
 pub(crate) trait IntoResponse {
 	fn into_response(self) -> Response;

@@ -19,6 +19,7 @@ pub mod state_accessor;
 pub mod state_cache;
 pub mod state_hamt;
 pub mod state_partial;
+pub(crate) mod stored_event;
 pub mod threads;
 pub mod timeline;
 pub mod typing;

@@ -8,8 +8,9 @@
 //! describe the same point in time) at the cost of lagging the newest events.
 
 use std::{
-	collections::{BTreeMap, HashSet},
-	sync::Arc,
+	collections::{BTreeMap, HashSet, hash_map::DefaultHasher},
+	hash::{Hash, Hasher},
+	sync::{Arc, Mutex, PoisonError},
 };
 
 use conduwuit_core::{
@@ -47,6 +48,64 @@ impl RoomReconciliationState {
 	/// Returns the number of distinct events successfully added to the digest.
 	#[must_use]
 	pub fn known_event_count(&self) -> u64 { self.resident.accumulator().known_event_count() }
+}
+
+/// Fixed lock stripes for snapshot invalidation generations.
+///
+/// An append makes its count and extremities visible before its timeline row, so
+/// a scan can miss the row while both look settled. If the append's invalidation
+/// then runs before the scan caches its result, there is nothing to drop yet, so
+/// the scan must instead notice that an invalidation happened and not cache.
+/// Fixed stripes keep this bookkeeping bounded; a hash collision only causes
+/// unrelated rooms to invalidate each other's in-progress snapshots.
+#[derive(Debug)]
+pub(super) struct SnapshotGenerations([Mutex<u64>; SNAPSHOT_GENERATION_STRIPES]);
+
+const SNAPSHOT_GENERATION_STRIPES: usize = 256;
+
+impl Default for SnapshotGenerations {
+	fn default() -> Self { Self(std::array::from_fn(|_| Mutex::new(0))) }
+}
+
+impl SnapshotGenerations {
+	fn stripe_index(room_id: &RoomId) -> usize {
+		let mut hasher = DefaultHasher::new();
+		room_id.hash(&mut hasher);
+		usize::try_from(hasher.finish()).unwrap_or_default() % SNAPSHOT_GENERATION_STRIPES
+	}
+
+	fn stripe(&self, room_id: &RoomId) -> &Mutex<u64> { &self.0[Self::stripe_index(room_id)] }
+
+	/// Reads the room's generation; call before scanning.
+	fn current(&self, room_id: &RoomId) -> u64 {
+		*self
+			.stripe(room_id)
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Advances the generation and runs `drop_cached`, atomically with respect
+	/// to `publish_if_current`.
+	fn invalidate(&self, room_id: &RoomId, drop_cached: impl FnOnce()) {
+		let mut generation = self
+			.stripe(room_id)
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		*generation = generation.wrapping_add(1);
+		drop_cached();
+	}
+
+	/// Runs `publish` only if the room was not invalidated since `generation`
+	/// was read.
+	fn publish_if_current(&self, room_id: &RoomId, generation: u64, publish: impl FnOnce()) {
+		let current = self
+			.stripe(room_id)
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		if *current == generation {
+			publish();
+		}
+	}
 }
 
 /// Maps a room version onto what MSC4521 needs to know about its event IDs.
@@ -180,6 +239,10 @@ impl Service {
 				err!(Request(UnsupportedRoomVersion("Room version has sender-chosen event IDs.")))
 			})?;
 
+		// Read before scanning: a write that finishes from here on prevents the
+		// result from being cached.
+		let generation = self.reconciliation_generations.current(room_id);
+
 		// The scan is not atomic with the extremities: if they moved while it
 		// ran, the digest and the frame describe different points, so scan again.
 		let mut attempts = 0_u8;
@@ -208,8 +271,11 @@ impl Service {
 				break Arc::new(builder.finish(after_frame, after_count));
 			}
 		};
-		self.reconciliation_cache
-			.insert(room_id.to_owned(), Arc::clone(&state));
+		self.reconciliation_generations
+			.publish_if_current(room_id, generation, || {
+				self.reconciliation_cache
+					.insert(room_id.to_owned(), Arc::clone(&state));
+			});
 		// An append that finished after the scan's last check but before this
 		// insert invalidated an empty slot. Re-check now that the snapshot is
 		// published, so it is not served stale for the whole TTL.
@@ -217,6 +283,13 @@ impl Service {
 			self.reconciliation_cache.invalidate(room_id);
 		}
 		Ok(state)
+	}
+
+	/// Drops the room's cached snapshot and stops any scan already running from
+	/// caching its result. Call only once the write is visible to a scan.
+	pub(super) fn invalidate_reconciliation(&self, room_id: &RoomId) {
+		self.reconciliation_generations
+			.invalidate(room_id, || self.reconciliation_cache.invalidate(room_id));
 	}
 
 	/// Returns the current forward extremities in sorted order without
@@ -242,6 +315,30 @@ mod tests {
 	// carry zero trailing bits for the decoder to accept it, so it ends in `A`.
 	const ID_A: &str = "$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 	const ID_B: &str = "$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+
+	#[test]
+	fn a_scan_overtaken_by_an_invalidation_is_not_published() {
+		let generations = SnapshotGenerations::default();
+		let room = RoomId::parse("!room:example.com").expect("room id");
+		// Stripes may collide by design, so pick a room that lands elsewhere
+		// instead of assuming this pair does.
+		let room_stripe = SnapshotGenerations::stripe_index(&room);
+		let other = (0..SNAPSHOT_GENERATION_STRIPES.saturating_mul(4))
+			.map(|index| RoomId::parse(format!("!other{index}:example.com")).expect("room id"))
+			.find(|candidate| SnapshotGenerations::stripe_index(candidate) != room_stripe)
+			.expect("a room in a different stripe");
+
+		let generation = generations.current(&room);
+		generations.invalidate(&room, || ());
+		let mut published = false;
+		generations.publish_if_current(&room, generation, || published = true);
+		assert!(!published, "an overtaken scan must not be cached");
+
+		let generation = generations.current(&room);
+		generations.invalidate(&other, || ());
+		generations.publish_if_current(&room, generation, || published = true);
+		assert!(published, "another room's writes must not block caching");
+	}
 
 	#[test]
 	fn event_id_kind_tracks_room_version() {

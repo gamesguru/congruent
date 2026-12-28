@@ -20,11 +20,10 @@ RESULTS_FILE="${3:-"${RESULTS_FILE:-$RESULTS_DIR/results.jsonl}"}"
 # after running `cargo build`. Only the debug binary is used.
 COMPLEMENT_BASE_IMAGE="${COMPLEMENT_BASE_IMAGE:-continuwuity:complement}"
 
-# Complement tests that are skipped due to flakiness/reliability issues or we
-# don't implement such features and won't for a long time.
-# This can be overridden by environment variable. TestPartialStateJoin runs by
-# default (fast_joins is enabled in complement.config.toml).
-SKIPPED_COMPLEMENT_TESTS="${SKIPPED_COMPLEMENT_TESTS:-""}"
+# Complement tests that are skipped due to flakiness/reliability issues or
+# unsupported features. Override with SKIPPED_COMPLEMENT_TESTS (set it empty to
+# disable the defaults). MSC4242 uses a room version not supported yet.
+SKIPPED_COMPLEMENT_TESTS="${SKIPPED_COMPLEMENT_TESTS-^TestMSC4242}"
 
 # Partial-state joins only exist with fast_joins, so TestPartialStateJoin cannot
 # pass without it; skip it rather than report its subtests as failures.
@@ -89,6 +88,11 @@ echo "Complement source commit: $SOURCE_COMMIT_SHORT ($SOURCE_COMMIT)"
 echo "Congruent source revision: $CONGRUENT_REVISION"
 echo "Complement test source commit: $COMPLEMENT_COMMIT"
 echo "Complement base image: $COMPLEMENT_BASE_IMAGE"
+if [ -n "${COMPLEMENT_MTXDB_HOST_DIR:-}" ]; then
+	echo "Complement mtxdb path: $COMPLEMENT_MTXDB_HOST_DIR/<container-hostname>/mtxdb (host; mounted at /mtxdb-host/<container-hostname>)"
+else
+	echo "Complement mtxdb path: /var/lib/continuwuity/<SERVER_NAME>/mtxdb (inside each homeserver container)"
+fi
 echo "Complement execution: dirty_runs=${COMPLEMENT_ENABLE_DIRTY_RUNS:-0}, host_cpus=$(nproc 2>/dev/null || echo unknown), go_p=${COMPLEMENT_PACKAGE_PARALLEL}, go_parallel=${COMPLEMENT_TEST_PARALLEL}"
 
 if [ "$RUN_TESTS" = "." ]; then
@@ -138,6 +142,24 @@ COMPLEMENT_WRAPPER_ENV_NAME="${COMPLEMENT_WRAPPER_ENV_PREFIX}COMPLEMENT_WRAPPER_
 printf -v "$COMPLEMENT_WRAPPER_ENV_NAME" '%s' "$COMPLEMENT_WRAPPER_TOKEN"
 declare -x "$COMPLEMENT_WRAPPER_ENV_NAME=$COMPLEMENT_WRAPPER_TOKEN"
 export COMPLEMENT_SHARE_ENV_PREFIX="$COMPLEMENT_WRAPPER_ENV_PREFIX"
+
+# Optionally keep mtxdb files outside disposable Complement containers. Each
+# homeserver gets a hostname-specific directory so its database stays isolated.
+if [ -n "${COMPLEMENT_MTXDB_HOST_DIR:-}" ]; then
+	mkdir -p "$COMPLEMENT_MTXDB_HOST_DIR"
+	COMPLEMENT_MTXDB_HOST_DIR="$(realpath -m "$COMPLEMENT_MTXDB_HOST_DIR")"
+	export COMPLEMENT_HOST_MOUNTS="${COMPLEMENT_HOST_MOUNTS:+$COMPLEMENT_HOST_MOUNTS;}$COMPLEMENT_MTXDB_HOST_DIR:/mtxdb-host"
+	for variable in CONDUWUIT_DATABASE_PATH CONDUWUIT_UID CONDUWUIT_GID; do
+		case "$variable" in
+		CONDUWUIT_DATABASE_PATH) value='/mtxdb-host/@HOSTNAME@' ;;
+		CONDUWUIT_UID) value="$(id -u)" ;;
+		CONDUWUIT_GID) value="$(id -g)" ;;
+		esac
+		propagated_name="${COMPLEMENT_WRAPPER_ENV_PREFIX}${variable}"
+		printf -v "$propagated_name" '%s' "$value"
+		declare -x "$propagated_name=$value"
+	done
+fi
 
 # Cleanup only Complement containers spawned by this wrapper run.
 cleanup_complement_containers() {
@@ -286,6 +308,7 @@ EVENTS_FIFO_DIR="$(mktemp -d "${RESULTS_FILE}.events.XXXXXX")"
 EVENTS_FIFO="${EVENTS_FIFO_DIR}/events"
 test_start_seconds=$SECONDS
 TEST_EXIT_CODE=0
+RUN_COMPLETED=false
 _active_producer=""
 _reported=""
 
@@ -293,6 +316,7 @@ cleanup_results_fifo() {
 	rm -rf "$EVENTS_FIFO_DIR"
 }
 
+# shellcheck disable=SC2329 # invoked from the signal traps below
 _kill_active_producer() {
 	if [ -n "$_active_producer" ]; then
 		kill -- "-$_active_producer" 2>/dev/null || kill -- "$_active_producer" 2>/dev/null || true
@@ -308,15 +332,19 @@ finish() {
 	local merge_script="$toplevel/bin/merge_complement_results.py"
 	if [ -f "$RESULTS_FILE" ] && [ -s "$RESULTS_FILE" ]; then
 		if [ "$RUN_TESTS" = "." ]; then
-			python3 "$merge_script" --dedupe-in-place "$RESULTS_FILE" ||
-				echo "WARN: dedupe of staged results failed ($RESULTS_FILE); keeping raw rows" >&2
-			python3 "$merge_script" --sort-in-place "$RESULTS_FILE" ||
-				echo "WARN: sort of staged results failed ($RESULTS_FILE); keeping arrival order" >&2
-			if cp "$RESULTS_FILE" "$MAIN_RESULTS_FILE"; then
-				echo "refreshed $MAIN_RESULTS_FILE from $(wc -l <"$RESULTS_FILE") staged results"
+			if [ "$RUN_COMPLETED" = true ]; then
+				python3 "$merge_script" --dedupe-in-place "$RESULTS_FILE" ||
+					echo "WARN: dedupe of staged results failed ($RESULTS_FILE); keeping raw rows" >&2
+				python3 "$merge_script" --sort-in-place "$RESULTS_FILE" ||
+					echo "WARN: sort of staged results failed ($RESULTS_FILE); keeping arrival order" >&2
+				if cp "$RESULTS_FILE" "$MAIN_RESULTS_FILE"; then
+					echo "refreshed $MAIN_RESULTS_FILE from $(wc -l <"$RESULTS_FILE") staged results"
+				else
+					echo "MERGE FAILED: refreshing $MAIN_RESULTS_FILE from staged results" >&2
+					TEST_EXIT_CODE=1
+				fi
 			else
-				echo "MERGE FAILED: refreshing $MAIN_RESULTS_FILE from staged results" >&2
-				TEST_EXIT_CODE=1
+				echo "full Complement run did not complete; leaving $MAIN_RESULTS_FILE unchanged"
 			fi
 		else
 			local tmp_merge
@@ -361,8 +389,8 @@ finish() {
 	if [ -f "$LOG_FILE" ] && command -v jq >/dev/null 2>&1; then
 		echo "SLOWEST:"
 		jq -rs '[.[] | select((.Action == "pass" or .Action == "fail") and .Test != null and .Elapsed != null)]
-			| sort_by(-.Elapsed) | .[:8][] | "\(.Elapsed * 10 | round | tostring | if length < 2 then "0" + . else . end | .[:-1] + "." + .[-1:])s \(.Test)"' "$LOG_FILE" 2>/dev/null \
-			| awk '{ printf "  %5s  %s\n", $1, substr($0, index($0, $2)) }' || true
+			| sort_by(-.Elapsed) | .[:8][] | "\(.Elapsed * 10 | round | tostring | if length < 2 then "0" + . else . end | .[:-1] + "." + .[-1:])s \(.Test)"' "$LOG_FILE" 2>/dev/null |
+			awk '{ printf "  %5s  %s\n", $1, substr($0, index($0, $2)) }' || true
 		jq -rs '[.[] | select((.Action == "pass" or .Action == "fail") and .Test == null and .Elapsed != null)]
 			| .[] | "PACKAGE: \(.Package | split("/") | last)  \(.Elapsed)s in go test (of \('"$test_duration_seconds"')s wall)"' "$LOG_FILE" 2>/dev/null || true
 	fi
@@ -449,7 +477,6 @@ run_one_pattern() {
 	wait "$producer_pid"
 	exit_code=$?
 	_active_producer=""
-	set -e
 	return "$exit_code"
 }
 
@@ -463,6 +490,7 @@ for pattern in "${ALT_PATTERNS[@]}"; do
 	fi
 done
 
+RUN_COMPLETED=true
 finish
 
 if [ "$TEST_EXIT_CODE" -ne 0 ]; then

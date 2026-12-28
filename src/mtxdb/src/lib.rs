@@ -13,16 +13,23 @@ use std::{
 pub mod events;
 pub mod keys;
 pub mod marker;
+pub mod room_flags;
+pub mod room_metadata;
 pub mod server_keys;
 pub mod shortids;
 pub mod state;
 pub mod store;
+pub mod timeline;
 pub mod verdicts;
 
+/// Read-plan policy for cold packfile reads (prefetch vs. random advice).
+pub use mtxdb::ReadPlanPolicy;
 /// Database shard type.
 pub use mtxdb::ShardType;
 /// Wire schema of the `mtxdb-export/v1` interchange, shared with the importer.
 pub use mtxdb::export_schema;
+/// Content-addressed state lattice checkpoint/chain codec, owned by mtxdb.
+pub use mtxdb::lattice;
 /// Errors returned while opening or operating the mtxdb database.
 pub use mtxdb::storage::StorageError;
 
