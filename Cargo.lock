@@ -750,8 +750,6 @@ dependencies = [
 name = "conduwuit_mtxdb"
 version = "0.5.10"
 dependencies = [
- "conduwuit_core",
- "log",
  "mtxdb",
  "rezzy",
 ]
@@ -2128,7 +2126,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#a75d6e36f9f7239634a40981334bfbdabb1befc0"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#e63030cecf754bdccf54c37f6a579fdfbef50609"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
