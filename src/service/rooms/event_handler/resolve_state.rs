@@ -350,12 +350,7 @@ where
 		rezzy::resolve::multi::resolve_state_maps(&lean_state_sets, &ctx, version)
 	} else {
 		// V2 and below: lazy BFS is sufficient.
-		rezzy::resolve::multi::resolve_state_maps_lazy_with_diff(
-			&lean_state_sets,
-			&provider,
-			None::<Vec<String>>,
-			version,
-		)
+		resolve_lazy(room_version, version, &lean_state_sets, &provider)
 	};
 
 	// Convert back to Ruma StateMap
@@ -369,6 +364,30 @@ where
 	}
 
 	Ok(resolved)
+}
+
+/// Resolve V2-and-below state. Rezzy's stable rules reject every event of an
+/// MSC3389 room, so those rooms name their own rules.
+fn resolve_lazy(
+	room_version: &RoomVersionId,
+	version: rezzy::StateResVersion,
+	state_sets: &[rezzy::SharedState<String>],
+	provider: &impl rezzy::basespec::rezzy_types::EventProvider<String, rezzy::JsonValue>,
+) -> rezzy::SharedState<String> {
+	use rezzy::resolve::multi;
+
+	let auth_diff = None::<Vec<String>>;
+	if conduwuit_core::info::room_version::is_msc3389(room_version) {
+		multi::resolve_state_maps_lazy_with_diff_with(
+			rezzy::unstable::msc3389::Msc3389,
+			state_sets,
+			provider,
+			auth_diff,
+			version,
+		)
+	} else {
+		multi::resolve_state_maps_lazy_with_diff(state_sets, provider, auth_diff, version)
+	}
 }
 
 // Shared by the V2.1+ production path and its missing-ancestry regressions.
@@ -548,6 +567,25 @@ mod auth_context_tests {
 			event_id: id.to_owned(),
 			auth_events: parents.iter().map(|id| (*id).to_owned()).collect(),
 			..Default::default()
+		}
+	}
+
+	#[test]
+	fn a_forked_msc3389_room_resolves_like_v10() {
+		use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
+
+		for id in ["10", "org.matrix.msc3389.10"] {
+			let version = RoomVersionId::try_from(id).unwrap();
+			let events = forked_room::events(id);
+			let resolved = resolve_lazy(
+				&version,
+				to_state_res_version(&version),
+				&forked_room::states(&events),
+				&events,
+			);
+			let topic = resolved.get(&("m.room.topic".into(), String::new()));
+			assert_eq!(topic.map(String::as_str), Some(forked_room::WINNER), "version {id}");
+			assert_eq!(resolved.len(), 4, "version {id}");
 		}
 	}
 

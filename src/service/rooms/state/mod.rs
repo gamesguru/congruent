@@ -1600,7 +1600,7 @@ impl Service {
 			&content_val,
 			// MSC4291 (v12+): auth_events must NOT reference m.room.create
 			version,
-			room_version_id.as_str(),
+			rooms::auth_adapter::auth_selection_version(room_version_id),
 		);
 		let auth_types: Vec<(StateEventType, StateKey)> = auth_types_raw
 			.into_iter()

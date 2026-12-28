@@ -6,6 +6,7 @@ use std::{
 use conduwuit::utils::timeline_sorter::sort_timeline_events;
 use conduwuit_core::{
 	Result, debug, err, info,
+	info::room_version::is_msc3389,
 	matrix::{StateKey, event::Event, state_res::StateMap},
 	warn,
 };
@@ -456,6 +457,50 @@ enum StateUpdateOwned {
 	},
 }
 
+/// Compute the state at each target event and send it to `tx`. Rezzy's stable
+/// rules reject every event of an MSC3389 room, so those name their own rules.
+fn stream_state(
+	room_version: &RoomVersionId,
+	target_ids: &[String],
+	events: &HashMap<String, rezzy::LeanEvent>,
+	version: rezzy::StateResVersion,
+	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
+) {
+	if is_msc3389(room_version) {
+		let rules = rezzy::unstable::msc3389::Msc3389;
+		stream_state_with(rules, target_ids, events, version, tx);
+	} else {
+		stream_state_with(rezzy::basespec::rules::Stable, target_ids, events, version, tx);
+	}
+}
+
+fn stream_state_with<R: rezzy::basespec::rules::Rules>(
+	rules: R,
+	target_ids: &[String],
+	events: &HashMap<String, rezzy::LeanEvent>,
+	version: rezzy::StateResVersion,
+	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
+) {
+	let target_refs: Vec<&String> = target_ids.iter().collect();
+	// Empty (`""`) state-key sentinel for the `(EventType, K)` lookups
+	let empty_key = String::new();
+	let result =
+		rezzy::StreamingInputs::with_rules(rules, &target_refs, events, version, &empty_key)
+			.try_compute_optimized(|id, update| {
+				let owned_update = match update {
+					| rezzy::StateUpdate::New { state, hash } =>
+						StateUpdateOwned::New { state, hash: Box::new(*hash) },
+					| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
+						StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
+				};
+				tx.blocking_send((id, owned_update))
+					.map_err(|_| "state output channel closed")
+			});
+	if result == Err(rezzy::StateComputationError::CycleDetected) {
+		warn!("streaming state computation detected cycle; results incomplete");
+	}
+}
+
 impl super::Service {
 	// ── Phase 3+4: Batch state computation via rezzy + inline DB writes ──
 	//
@@ -535,29 +580,9 @@ impl super::Service {
 
 		// Spawn synchronous rezzy pipeline on a blocking thread
 		let lean_events_moved = lean_events;
+		let room_version = ctx.room_version.clone();
 		drop(self.services.server.runtime().spawn_blocking(move || {
-			let target_refs: Vec<&String> = target_ids_owned.iter().collect();
-			// Empty (`""`) state-key sentinel for the `(EventType, K)` lookups
-			let empty_key = String::new();
-			let result = rezzy::StreamingInputs::new(
-				&target_refs,
-				&lean_events_moved,
-				version,
-				&empty_key,
-			)
-			.try_compute_optimized(|id, update| {
-				let owned_update = match update {
-					| rezzy::StateUpdate::New { state, hash } =>
-						StateUpdateOwned::New { state, hash: Box::new(*hash) },
-					| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
-						StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
-				};
-				tx.blocking_send((id, owned_update))
-					.map_err(|_| "state output channel closed")
-			});
-			if result == Err(rezzy::StateComputationError::CycleDetected) {
-				warn!("streaming state computation detected cycle; results incomplete");
-			}
+			stream_state(&room_version, &target_ids_owned, &lean_events_moved, version, &tx);
 		}));
 
 		// ── Consume stream and write a HAMT root for each event ──
@@ -978,14 +1003,22 @@ impl super::Service {
 			.iter()
 			.map(|(key, value)| (key.clone(), value.clone()))
 			.collect();
-		let resolved_lean = rezzy::resolve_iterative_sort(rezzy::IterativeInputs::new(
+		let inputs = rezzy::IterativeInputs::new(
 			&unconflicted_state,
 			&conflicted_events,
 			&auth_context,
 			version,
 			&mut pl_cache,
 			&empty_key,
-		));
+		);
+		let resolved_lean = if is_msc3389(&ctx.room_version) {
+			rezzy::resolve::iterative::resolve_iterative_sort_rules(
+				rezzy::unstable::msc3389::Msc3389,
+				inputs,
+			)
+		} else {
+			rezzy::resolve_iterative_sort(inputs)
+		};
 		eprintln!(
 			"[resolve_fork] rezzy::resolve_iterative_sort took {:?}",
 			rezzy_start.elapsed()
@@ -1142,5 +1175,95 @@ impl super::Service {
 			));
 		}
 		Ok((entries, lattice))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
+
+	const VERSIONS: [&str; 2] = ["10", "org.matrix.msc3389.10"];
+
+	#[test]
+	fn streaming_a_forked_msc3389_room_matches_v10() {
+		for id in VERSIONS {
+			let room_version = RoomVersionId::try_from(id).unwrap();
+			let version = to_state_res_version(&room_version);
+			let events = forked_room::events(id);
+			let targets = [forked_room::MERGE.to_owned()];
+			let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+			stream_state(&room_version, &targets, &events, version, &tx);
+
+			let (_, update) = rx.try_recv().unwrap();
+			let StateUpdateOwned::New { state, .. } = update else {
+				panic!("a merge resolves to a new state");
+			};
+			let topic = state.get(&("m.room.topic".into(), String::new()));
+			assert_eq!(topic.map(String::as_str), Some(forked_room::WINNER), "version {id}");
+			assert_eq!(state.len(), 4, "version {id}");
+		}
+	}
+
+	#[test]
+	fn resolving_a_forked_msc3389_room_matches_v10() {
+		for id in VERSIONS {
+			let mut events: Vec<_> = forked_room::events(id).into_values().collect();
+			events.sort_by_key(|event| event.depth);
+			let parse = |ids: &[String]| -> Vec<OwnedEventId> {
+				ids.iter()
+					.map(|id| OwnedEventId::parse(id.as_str()).unwrap())
+					.collect()
+			};
+			let events_meta: Vec<EventMeta> = events
+				.iter()
+				.map(|event| {
+					(
+						OwnedEventId::parse(event.event_id.as_str()).unwrap(),
+						parse(&event.prev_events),
+						parse(&event.auth_events),
+						event
+							.state_key
+							.clone()
+							.map(|key| (event.event_type.clone(), key)),
+						event.depth,
+					)
+				})
+				.collect();
+			let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+				super::super::Service::rebuild_auth_chains(&events_meta);
+			let room_version = RoomVersionId::try_from(id).unwrap();
+			let ctx = RebuildCtx {
+				state_res_version: to_state_res_version(&room_version),
+				room_version,
+				event_set: events_meta.iter().map(|(id, ..)| id.clone()).collect(),
+				events_meta,
+				eid_to_idx,
+				idx_to_eid,
+				auth_chain_bitmaps,
+				state_pdus: events.into_iter().map(Some).collect(),
+			};
+			let states: Vec<StateMap<OwnedEventId>> =
+				forked_room::states(&forked_room::events(id))
+					.iter()
+					.map(|state| {
+						state
+							.iter()
+							.map(|((kind, key), id)| {
+								(
+									(kind.to_string().into(), key.as_str().into()),
+									OwnedEventId::parse(id.as_str()).unwrap(),
+								)
+							})
+							.collect()
+					})
+					.collect();
+			let states: Vec<_> = states.iter().collect();
+
+			let resolved = super::super::Service::resolve_fork_with_states(&ctx, &states);
+			let topic = resolved.get(&(StateEventType::RoomTopic, StateKey::new()));
+			assert_eq!(topic.map(AsRef::as_ref), Some(forked_room::WINNER), "version {id}");
+			assert_eq!(resolved.len(), 4, "version {id}");
+		}
 	}
 }

@@ -183,9 +183,9 @@ pub async fn create_event(
 					state_key.as_deref(),
 					&content_val,
 					crate::rooms::auth_adapter::to_state_res_version(&room_version_id),
-					// The actual room version string; rezzy gates the
-					// restricted-join auth rule on it being v8+.
-					room_version_id.as_str(),
+					// The actual room version; rezzy gates the restricted-join
+					// auth rule on it being v8+.
+					crate::rooms::auth_adapter::auth_selection_version(&room_version_id),
 				);
 
 				let mut new_auth_events = HashMap::new();
@@ -358,11 +358,7 @@ pub async fn create_event(
 	let state_provider =
 		crate::rooms::auth_adapter::PduStateProvider::from_smallstr_map(&auth_events)
 			.with_create_event(create_event.as_ref());
-	if !crate::rooms::auth_adapter::rezzy_auth_check(
-		&pdu,
-		&state_provider,
-		crate::rooms::auth_adapter::to_state_res_version(&room_version_id),
-	) {
+	if !crate::rooms::auth_adapter::rezzy_auth_check(&pdu, &state_provider, &room_version_id) {
 		info!(
 			event_id = %pdu.event_id,
 			kind = %pdu.kind,

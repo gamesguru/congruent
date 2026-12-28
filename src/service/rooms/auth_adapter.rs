@@ -182,24 +182,48 @@ impl StateProvider<String> for PduStateProvider {
 	}
 }
 
-/// Run rezzy's auth check on a PduEvent, converting the result to a
-/// continuwuity-compatible `Result<bool>`.
-///
-/// Returns `Ok(true)` if the event passes auth, `Ok(false)` if it fails.
-/// This matches slipstream's `auth_check` return signature for drop-in
-/// compatibility.
+/// Run Rezzy's auth check on a PDU and log the reason for rejection.
 pub fn rezzy_auth_check<S: StateProvider<String>>(
 	pdu: &PduEvent,
 	state: &S,
-	version: StateResVersion,
+	room_version: &RoomVersionId,
 ) -> bool {
-	let lean = pdu_to_lean(pdu);
-	match rezzy::auth::check_auth(&lean, state, version, None) {
+	match check_auth(&pdu_to_lean(pdu), state, room_version) {
 		| Ok(()) => true,
 		| Err(e) => {
 			conduwuit::error!("rezzy auth check failed: {e}");
 			false
 		},
+	}
+}
+
+/// The room version whose auth-event selection applies to `room_version`.
+///
+/// Rezzy's `auth_types_for_event` only knows stable versions, and leaves the
+/// authorising user out of restricted joins for any other. MSC3389 selects auth
+/// events exactly as v10 does.
+#[must_use]
+pub fn auth_selection_version(room_version: &RoomVersionId) -> &str {
+	if conduwuit_core::info::room_version::is_msc3389(room_version) {
+		RoomVersionId::V10.as_str()
+	} else {
+		room_version.as_str()
+	}
+}
+
+fn check_auth(
+	event: &LeanEvent,
+	state: &impl StateProvider<String>,
+	room_version: &RoomVersionId,
+) -> Result<(), rezzy::auth::AuthError<String>> {
+	let version = to_state_res_version(room_version);
+	// V2 selects the resolver, but auth also checks the declared version in m.room.create.
+	if conduwuit_core::info::room_version::is_msc3389(room_version) {
+		rezzy::auth::check_auth_with_rules::<rezzy::unstable::msc3389::Msc3389, _>(
+			event, state, version, None,
+		)
+	} else {
+		rezzy::auth::check_auth(event, state, version, None)
 	}
 }
 
@@ -230,6 +254,76 @@ impl RoomStateProvider {
 	}
 }
 
+/// A room whose topic was set twice at once, for testing state resolution.
+#[cfg(test)]
+pub(crate) mod forked_room {
+	use std::collections::HashMap;
+
+	use rezzy::{LeanEvent, SharedState};
+
+	pub(crate) const MERGE: &str = "$merge:example.org";
+	pub(crate) const FORKS: [&str; 2] = ["$topic_a:example.org", "$topic_b:example.org"];
+	/// Both topics have the same power behind them, so the later one wins.
+	pub(crate) const WINNER: &str = FORKS[1];
+
+	pub(crate) fn events(room_version: &str) -> HashMap<String, LeanEvent> {
+		const ALICE: &str = "@alice:example.org";
+		let create = format!(r#"{{"creator":"{ALICE}","room_version":"{room_version}"}}"#);
+		let power = format!(r#"{{"users":{{"{ALICE}":100}}}}"#);
+		let topic = |name: &str| format!(r#"{{"topic":"{name}"}}"#);
+		let join = r#"{"membership":"join"}"#.to_owned();
+		let auth: &[&str] = &["create", "join", "power"];
+		[
+			("create", "m.room.create", Some(""), create, &[][..], &[][..]),
+			("join", "m.room.member", Some(ALICE), join, &["create"], &["create"]),
+			("power", "m.room.power_levels", Some(""), power, &["join"], &["create", "join"]),
+			("topic_a", "m.room.topic", Some(""), topic("a"), &["power"], auth),
+			("topic_b", "m.room.topic", Some(""), topic("b"), &["power"], auth),
+			("merge", "m.room.message", None, "{}".to_owned(), &["topic_a", "topic_b"], auth),
+		]
+		.into_iter()
+		.zip(1_u32..)
+		.map(|((name, kind, state_key, content, prev, auth), position)| {
+			let id = |name: &&str| format!("${name}:example.org");
+			let event = LeanEvent {
+				event_id: id(&name),
+				event_type: kind.to_owned(),
+				sender: ALICE.to_owned(),
+				state_key: state_key.map(str::to_owned),
+				content: rezzy::JsonValue::parse(&content).unwrap(),
+				prev_events: prev.iter().map(id).collect(),
+				auth_events: auth.iter().map(id).collect(),
+				power_level: 100,
+				origin_server_ts: position.into(),
+				depth: position.into(),
+				..Default::default()
+			};
+			(event.event_id.clone(), event)
+		})
+		.collect()
+	}
+
+	/// The room state on each side of the fork.
+	pub(crate) fn states(events: &HashMap<String, LeanEvent>) -> Vec<SharedState<String>> {
+		FORKS
+			.iter()
+			.map(|topic| {
+				let mut state = SharedState::new();
+				for id in
+					["$create:example.org", "$join:example.org", "$power:example.org", topic]
+				{
+					let event = &events[id];
+					state.insert(
+						(event.event_type.clone().into(), event.state_key.clone().unwrap()),
+						id.to_owned(),
+					);
+				}
+				state
+			})
+			.collect()
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::collections::HashMap;
@@ -252,6 +346,51 @@ mod tests {
 			depth: 1,
 			..Default::default()
 		}
+	}
+
+	#[test]
+	fn msc3389_restricted_join_cites_the_authorising_user() {
+		let content = rezzy::JsonValue::parse(
+			r#"{"membership":"join","join_authorised_via_users_server":"@admin:example.org"}"#,
+		)
+		.unwrap();
+		let cites_admin = |id: &str| {
+			let version = RoomVersionId::try_from(id).unwrap();
+			rezzy::auth::auth_types_for_event(
+				"m.room.member",
+				"@bob:example.org",
+				Some("@bob:example.org"),
+				&content,
+				to_state_res_version(&version),
+				auth_selection_version(&version),
+			)
+			.contains(&("m.room.member".to_owned(), "@admin:example.org".to_owned()))
+		};
+		assert!(cites_admin("org.matrix.msc3389.10"));
+		assert!(cites_admin("10"));
+		assert!(!cites_admin("7"), "restricted joins start at v8");
+	}
+
+	#[test]
+	fn msc3389_create_and_join_pass_auth() {
+		let sender = "@alice:example.org";
+		let mut create = make_lean("m.room.create", Some(""), sender);
+		create.content = rezzy::JsonValue::parse(
+			r#"{"creator":"@alice:example.org","room_version":"org.matrix.msc3389.10"}"#,
+		)
+		.unwrap();
+		let mut provider = PduStateProvider { events: HashMap::new() };
+		let version = RoomVersionId::try_from("org.matrix.msc3389.10").unwrap();
+		assert!(check_auth(&create, &provider, &RoomVersionId::V10).is_err());
+		check_auth(&create, &provider, &version).unwrap();
+		provider
+			.events
+			.insert(("m.room.create".into(), Some(String::new())), create.clone());
+		let mut join = make_lean("m.room.member", Some(sender), sender);
+		join.content = rezzy::JsonValue::parse(r#"{"membership":"join"}"#).unwrap();
+		join.prev_events.push(create.event_id.clone());
+		join.auth_events.push(create.event_id);
+		check_auth(&join, &provider, &version).unwrap();
 	}
 
 	// -----------------------------------------------------------------
