@@ -14,7 +14,7 @@ use conduwuit::{
 use futures::{StreamExt, TryStreamExt, future::ready};
 use slipstream::{CanonicalJsonValue, OwnedEventId, RoomId, ServerName, events::StateEventType};
 
-use super::{get_room_version_id, to_room_version};
+use super::{get_room_version_id, state_auth::ProvenState, to_room_version};
 use crate::rooms::{pdu_metadata::RejectionCode, timeline::RawPduId};
 
 /// Authenticates an outlier against state at the event and attempts to append
@@ -99,12 +99,12 @@ where
 			};
 
 			let state = if state.is_none() {
-				self.recover_promoted_state(
+				Box::pin(self.recover_promoted_state(
 					&incoming_pdu,
 					room_id,
 					&room_version_id,
 					create_event,
-				)
+				))
 				.await?
 			} else {
 				state
@@ -238,17 +238,20 @@ where
 	let (state_at_incoming_event, was_recovered) = state_at_incoming_event;
 	let state_at_incoming_event = state_at_incoming_event
 		.ok_or_else(|| err!("Could not resolve state at incoming event"))?;
-	let (state_at_incoming_event, locally_known) = self
-		.proven_state(
-			&incoming_pdu,
-			room_id,
-			&room_version_id,
-			create_event,
-			state_at_incoming_event,
-			was_recovered,
-			is_timeline_event,
-		)
-		.await?;
+	let ProvenState {
+		state: state_at_incoming_event,
+		is_certain: locally_known,
+		is_current,
+	} = Box::pin(self.proven_state(
+		&incoming_pdu,
+		room_id,
+		&room_version_id,
+		create_event,
+		state_at_incoming_event,
+		was_recovered,
+		is_timeline_event,
+	))
+	.await?;
 
 	// Diagnostic: record which state the auth check below will see. The sender's
 	// membership is looked up by its canonical short key; a state map that holds
@@ -488,6 +491,13 @@ where
 		false
 	};
 
+	// What is on record for the predecessor does not count if it was not used above.
+	let reusable_root = if is_current {
+		None
+	} else {
+		self.reusable_predecessor_root_handle(room_id, &incoming_pdu)
+			.await?
+	};
 	let (previous_root_handle, new_room_state, mut pending_nodes) =
 		if let Some(state_key) = incoming_pdu.state_key() {
 			debug!("Event is a state-event. Deriving new room state");
@@ -508,10 +518,7 @@ where
 			// root instead of rebuilding and re-persisting an identical HAMT.
 			// Fall back to a full rebuild for fork/state-resolution inputs and for
 			// predecessors whose stored root predates their own state change.
-			let (prev_root, mut prev_nodes) = match self
-				.reusable_predecessor_root_handle(room_id, &incoming_pdu)
-				.await?
-			{
+			let (prev_root, mut prev_nodes) = match reusable_root {
 				| Some(root) => (root, Vec::new()),
 				| None =>
 					self.state_map_to_root_handle(room_id, &state_at_incoming_event)
@@ -558,10 +565,7 @@ where
 		} else if is_timeline_event {
 			// Non-state timeline events reuse the predecessor root for historical
 			// queries, but never advance the live room state.
-			let (root, root_nodes) = match self
-				.reusable_predecessor_root_handle(room_id, &incoming_pdu)
-				.await?
-			{
+			let (root, root_nodes) = match reusable_root {
 				| Some(root) => (root, Vec::new()),
 				| None =>
 					self.state_map_to_root_handle(room_id, &state_at_incoming_event)

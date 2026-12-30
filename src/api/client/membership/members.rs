@@ -68,11 +68,17 @@ pub(crate) async fn get_member_events_route(
 			return Err!(Request(NotFound("Point in time not found in timeline.")));
 		};
 
-		let root_handle = services
+		let root_handle = match services
 			.rooms
 			.state_accessor
 			.pdu_roothandle_after_event(pdu.event_id())
-			.await?;
+			.await
+		{
+			// Events which came with joining the room have no state of their own.
+			| Err(e) if e.is_not_found() && is_joined =>
+				services.rooms.state.get_room_state_hamt(room_id).await?,
+			| result => result?,
+		};
 
 		// The token can point past the time when a departed user left.
 		if !is_joined
