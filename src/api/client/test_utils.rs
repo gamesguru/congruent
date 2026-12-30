@@ -18,6 +18,7 @@ use conduwuit_service::Services;
 use slipstream::{
 	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
 	events::{
+		TimelineEventType,
 		room::{
 			create::RoomCreateEventContent,
 			join_rules::{AllowRule, JoinRule, RestrictedRule, RoomJoinRulesEventContent},
@@ -25,6 +26,7 @@ use slipstream::{
 			power_levels::RoomPowerLevelsEventContent,
 		},
 	},
+	sswire::Raw,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +118,16 @@ impl TestServices {
 				allow: vec![AllowRule::room_membership(allowed)],
 			}),
 		)
+		.await
+	}
+
+	pub(crate) async fn message(&self, sender: &UserId, room_id: &RoomId) -> OwnedEventId {
+		self.append(sender, room_id, PduBuilder {
+			event_type: TimelineEventType::RoomMessage,
+			content: Raw::from_json_string(r#"{"msgtype":"m.text","body":"hi"}"#.to_owned())
+				.unwrap(),
+			..Default::default()
+		})
 		.await
 	}
 

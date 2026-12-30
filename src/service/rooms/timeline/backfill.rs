@@ -1089,7 +1089,13 @@ async fn get_remote_pdu_limited(
 	let _mutex = self.mutex_fetch.lock(event_id).await;
 
 	let local = self.get_pdu(event_id);
-	if local.is_ok() {
+	if let Ok(pdu) = &local {
+		// The lookup is not room-scoped. Bail before promotion, which would insert
+		// another room's outlier into this room's timeline.
+		if pdu.room_id_or_hash().as_deref() != Some(room_id) {
+			return Err!(Request(NotFound("Event {event_id} not found in {room_id}.")));
+		}
+
 		// `get_pdu` also finds outliers, e.g. one a resync stored first. Those have
 		// no timeline position yet, so give them the same treatment as a freshly
 		// fetched event; promotion itself leaves rejected outliers alone.
@@ -1249,6 +1255,12 @@ async fn materialize_remote_history_limited(
 	}
 
 	let pdu = self.get_pdu(event_id)?;
+	// `prev_events` may name an event of another room. Skip it without failing, so
+	// that it cannot hold back the event that cites it either.
+	if pdu.room_id_or_hash().as_deref() != Some(room_id) {
+		return Ok(());
+	}
+
 	for prev_id in pdu.prev_events() {
 		if self.get_pdu_id(prev_id).await.is_ok() {
 			continue;

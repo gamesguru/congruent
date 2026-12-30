@@ -2872,3 +2872,81 @@ async fn redaction_cannot_reach_into_another_room() {
 		.expect_err("a redaction must not apply to another room's event");
 	assert_eq!(services.rooms.timeline.get_pdu_json(&target).unwrap(), before);
 }
+
+#[conduwuit_macros::async_test]
+async fn remote_pdu_lookup_leaves_other_rooms_alone() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let requested_room = room_id!("!requested:test.conduwuit.local").to_owned();
+	let actual_room = room_id!("!actual:test.conduwuit.local").to_owned();
+	let outlier = event_id!("$outlier:test.conduwuit.local").to_owned();
+
+	for room_id in [&requested_room, &actual_room] {
+		services
+			.rooms
+			.short
+			.set_room_version(room_id, &slipstream::RoomVersionId::V1)
+			.expect("room version must be persisted");
+	}
+	// Promotion associates the event with the room's state, so there must be some.
+	let create = event_id!("$create:test.conduwuit.local").to_owned();
+	let state_lock = services.rooms.state.mutex.lock(&requested_room).await;
+	services
+		.rooms
+		.state
+		.set_event_state(
+			&requested_room,
+			&create_dummy_pdu(&requested_room, &create, "m.room.create", ""),
+			&state_lock,
+		)
+		.await
+		.expect("the room must have state");
+	drop(state_lock);
+
+	let pdu = create_dummy_pdu(&actual_room, &outlier, "m.room.topic", "");
+	services
+		.rooms
+		.timeline
+		.add_pdu_outlier(&outlier, &pdu.to_canonical_object(), Some(&actual_room))
+		.await;
+
+	services
+		.rooms
+		.timeline
+		.get_remote_pdu(&requested_room, &outlier)
+		.await
+		.expect_err("the event belongs to another room");
+	assert!(
+		services.rooms.timeline.get_pdu_id(&outlier).await.is_err(),
+		"the outlier must not be promoted into the requested room's timeline"
+	);
+
+	// Nor may it get there as the predecessor of an event that does belong.
+	let child = event_id!("$child:test.conduwuit.local").to_owned();
+	let mut child_json =
+		create_dummy_pdu(&requested_room, &child, "m.room.topic", "").to_canonical_object();
+	child_json.insert(
+		"prev_events".into(),
+		slipstream::CanonicalJsonValue::Array(vec![slipstream::CanonicalJsonValue::String(
+			outlier.as_str().to_owned(),
+		)]),
+	);
+	services
+		.rooms
+		.timeline
+		.add_pdu_outlier(&child, &child_json, Some(&requested_room))
+		.await;
+	services
+		.rooms
+		.timeline
+		.get_remote_pdu(&requested_room, &child)
+		.await
+		.expect("the child belongs to the requested room");
+	assert!(
+		services.rooms.timeline.get_pdu_id(&child).await.is_ok(),
+		"a foreign predecessor must not keep the child out of the timeline"
+	);
+	assert!(
+		services.rooms.timeline.get_pdu_id(&outlier).await.is_err(),
+		"a foreign predecessor must not be promoted"
+	);
+}
