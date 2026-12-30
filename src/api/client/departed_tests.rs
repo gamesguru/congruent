@@ -3,22 +3,29 @@
 use conduwuit::{Event, Result};
 use slipstream::{
 	EventId, OwnedEventId, RoomId, UserId,
-	api::client::{
-		membership::get_member_events,
-		state::{get_state_events, get_state_events_for_key},
+	api::{
+		Direction,
+		client::{
+			membership::get_member_events,
+			relations::get_relating_events,
+			room::get_room_event,
+			state::{get_state_events, get_state_events_for_key},
+		},
 	},
 	events::{
-		StateEventType,
+		AnyTimelineEvent, StateEventType,
 		room::{
 			history_visibility::HistoryVisibility, join_rules::JoinRule, member::MembershipState,
 		},
 	},
+	json::Value,
+	sswire::Raw,
 };
 
 use crate::{
 	client::{
-		get_member_events_route, get_state_events_for_key_route, get_state_events_route,
-		test_utils::TestServices,
+		get_member_events_route, get_relating_events_route, get_room_event_route,
+		get_state_events_for_key_route, get_state_events_route, test_utils::TestServices,
 	},
 	router::extract::State,
 };
@@ -378,4 +385,282 @@ async fn current_state_is_for_current_members() {
 			}
 		}
 	}
+}
+
+async fn get_event(
+	test: &TestServices,
+	user: &UserId,
+	room: &RoomId,
+	event: &EventId,
+) -> Raw<AnyTimelineEvent> {
+	let request = TestServices::request(
+		user,
+		get_room_event::v3::Request::new(room.to_owned(), event.to_owned()),
+	);
+	call!(test, get_room_event_route, request)
+		.expect("the event is visible")
+		.event
+}
+
+/// The summary of a thread, as served with its root.
+async fn thread_summary(
+	test: &TestServices,
+	user: &UserId,
+	room: &RoomId,
+	root: &EventId,
+) -> Option<Value> {
+	get_event(test, user, room, root)
+		.await
+		.get_field::<Value>("unsigned")
+		.unwrap()?
+		.get("m.relations")?
+		.get("m.thread")
+		.cloned()
+}
+
+fn reply_to(root: &EventId, body: &str) -> String {
+	format!(
+		r#"{{"msgtype":"m.text","body":"{body}","m.relates_to":{{"rel_type":"m.thread","event_id":"{root}"}}}}"#
+	)
+}
+
+#[conduwuit_macros::async_test]
+async fn thread_summaries_follow_the_reply() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	let root = test.message(&alice, &room).await;
+	let early = test
+		.message_with(&alice, &room, &reply_to(&root, "early words"))
+		.await;
+	let latest = |summary: &Value| {
+		let event = summary.get("latest_event").unwrap();
+		event
+			.get("event_id")
+			.and_then(|id| id.as_str())
+			.unwrap()
+			.to_owned()
+	};
+
+	let count = |summary: &Value| summary.get("count").and_then(Value::as_i64).unwrap();
+
+	for user in [&alice, &bob] {
+		let summary = thread_summary(&test, user, &room, &root).await.unwrap();
+		assert_eq!(latest(&summary), early.as_str());
+		assert!(slipstream::codec::to_string(&summary).contains("early words"));
+	}
+
+	// Bob is gone when the next reply is sent.
+	test.membership(&bob, &bob, &room, MembershipState::Leave)
+		.await;
+	let late = test
+		.message_with(&alice, &room, &reply_to(&root, "late words"))
+		.await;
+	assert_eq!(
+		latest(&thread_summary(&test, &alice, &room, &root).await.unwrap()),
+		late.as_str()
+	);
+	let summary = thread_summary(&test, &bob, &room, &root).await.unwrap();
+	assert_eq!(latest(&summary), early.as_str(), "bob was sent a reply from after he left");
+	assert_eq!(count(&summary), 1);
+
+	// A redacted reply is no longer part of the thread, but remains as an event.
+	test.redact(&alice, &room, &late).await;
+	for user in [&alice, &bob] {
+		let summary = thread_summary(&test, user, &room, &root).await.unwrap();
+		assert_eq!(latest(&summary), early.as_str());
+		assert_eq!(count(&summary), 1);
+	}
+	let skeleton = get_event(&test, &alice, &room, &late).await;
+	assert!(!skeleton.get().contains("late words"));
+	assert!(skeleton.get().contains("redacted_because"));
+
+	// Redacting the root does not take the replies with it.
+	test.redact(&alice, &room, &root).await;
+	let summary = thread_summary(&test, &alice, &room, &root).await.unwrap();
+	assert_eq!(latest(&summary), early.as_str());
+
+	test.redact(&alice, &room, &early).await;
+	assert!(thread_summary(&test, &alice, &room, &root).await.is_none());
+	let stored = test.services.rooms.timeline.get_pdu_json(&root).unwrap();
+	assert!(!slipstream::codec::to_string(&stored).contains("words"));
+}
+
+#[conduwuit_macros::async_test]
+async fn stale_thread_summaries_are_not_served() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let root = test.message(&alice, &room).await;
+	let kept = test
+		.message_with(&alice, &room, &reply_to(&root, "kept words"))
+		.await;
+	let redacted = test
+		.message_with(&alice, &room, &reply_to(&root, "redacted words"))
+		.await;
+
+	// A summary from before redactions were taken out of them.
+	let timeline = &test.services.rooms.timeline;
+	let stale = timeline.get_pdu_json(&root).unwrap();
+	assert!(slipstream::codec::to_string(&stale).contains("redacted words"));
+	test.redact(&alice, &room, &redacted).await;
+	let root_id = timeline.get_pdu_id(&root).await.unwrap();
+	timeline.replace_pdu(&root_id, &stale, &root).await.unwrap();
+
+	let summary = thread_summary(&test, &alice, &room, &root).await.unwrap();
+	assert!(!slipstream::codec::to_string(&summary).contains("redacted words"));
+	assert_eq!(summary.get("count").and_then(Value::as_i64), Some(1));
+	assert!(slipstream::codec::to_string(&summary).contains(kept.as_str()));
+
+	let threads = &test.services.rooms.threads;
+	assert_eq!(threads.remove_redacted_replies().await, 1);
+	let stored = timeline.get_pdu_json(&root).unwrap();
+	assert!(!slipstream::codec::to_string(&stored).contains("redacted words"));
+	assert!(slipstream::codec::to_string(&stored).contains("kept words"));
+	assert_eq!(threads.remove_redacted_replies().await, 0);
+
+	// Summaries are for clients, and other servers have their own.
+	let federated = test
+		.services
+		.sending
+		.convert_to_outgoing_federation_event(stale)
+		.await;
+	assert!(!federated.get().contains("words"));
+}
+
+#[conduwuit_macros::async_test]
+async fn state_does_not_include_threads() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let root = test
+		.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	test.membership(&bob, &bob, &room, MembershipState::Leave)
+		.await;
+	let visibility = test
+		.history_visibility(&alice, &room, HistoryVisibility::Joined)
+		.await;
+	for root in [&root, &visibility] {
+		test.message_with(&alice, &room, &reply_to(root, "secret words"))
+			.await;
+		let stored = test.services.rooms.timeline.get_pdu_json(root).unwrap();
+		assert!(slipstream::codec::to_string(&stored).contains("secret words"));
+	}
+
+	let request =
+		TestServices::request(&alice, get_state_events::v3::Request { room_id: room.clone() });
+	let state = call!(test, get_state_events_route, request)
+		.unwrap()
+		.room_state;
+	assert!(
+		state
+			.iter()
+			.any(|event| event.get().contains(visibility.as_str()))
+	);
+	assert!(
+		state
+			.iter()
+			.all(|event| !event.get().contains("secret words"))
+	);
+
+	let request = TestServices::request(&alice, get_state_events_for_key::v3::Request {
+		format: Some("event".to_owned()),
+		..get_state_events_for_key::v3::Request::new(
+			room.clone(),
+			StateEventType::RoomHistoryVisibility,
+			String::new(),
+		)
+	});
+	let event = call!(test, get_state_events_for_key_route, request)
+		.unwrap()
+		.event
+		.unwrap();
+	assert_eq!(event.get("event_id").and_then(|id| id.as_str()), Some(visibility.as_str()));
+	assert!(!slipstream::codec::to_string(&event).contains("secret words"));
+
+	let (services, _guard) = conduwuit_service::state::create(test.services.clone());
+	let pdu = test.services.rooms.timeline.get_pdu(&root).unwrap();
+	let event = crate::msc2836::to_raw_json_with_children(&services, &pdu).await;
+	assert!(!event.get().contains("secret words"));
+
+	// Bob may still see his own join, though not what was said about it later.
+	let event = get_event(&test, &bob, &room, &root).await;
+	assert!(!event.get().contains("secret words"));
+}
+
+#[conduwuit_macros::async_test]
+async fn redacted_events_are_not_related() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let root = test.message(&alice, &room).await;
+	let kept = test
+		.message_with(&alice, &room, &reply_to(&root, "kept words"))
+		.await;
+	let redacted = test
+		.message_with(&alice, &room, &reply_to(&root, "redacted words"))
+		.await;
+
+	let related = async || {
+		let request = TestServices::request(&alice, get_relating_events::v1::Request {
+			room_id: room.clone(),
+			event_id: root.clone(),
+			from: None,
+			to: None,
+			limit: None,
+			recurse: false,
+			dir: Direction::Backward,
+		});
+		call!(test, get_relating_events_route, request)
+			.unwrap()
+			.chunk
+			.iter()
+			.map(|event| {
+				event
+					.get_field::<OwnedEventId>("event_id")
+					.unwrap()
+					.unwrap()
+			})
+			.collect::<Vec<_>>()
+	};
+
+	assert_eq!(related().await, [redacted.clone(), kept.clone()]);
+	test.redact(&alice, &room, &redacted).await;
+	assert_eq!(related().await, [kept]);
+}
+
+#[conduwuit_macros::async_test]
+async fn threads_of_backfilled_events_survive_redactions() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let root = test.backfilled_message(&alice, &room).await;
+	let first = test
+		.message_with(&alice, &room, &reply_to(&root, "first words"))
+		.await;
+	let second = test
+		.message_with(&alice, &room, &reply_to(&root, "second words"))
+		.await;
+	let summary = async || thread_summary(&test, &alice, &room, &root).await;
+	let is_second = |summary: Option<Value>, count| {
+		let summary = summary.expect("the thread has replies left");
+		assert!(slipstream::codec::to_string(&summary).contains(second.as_str()));
+		assert_eq!(summary.get("count").and_then(Value::as_i64), Some(count));
+	};
+	is_second(summary().await, 2);
+
+	test.redact(&alice, &room, &first).await;
+	is_second(summary().await, 1);
+	test.redact(&alice, &room, &root).await;
+	is_second(summary().await, 1);
+
+	test.redact(&alice, &room, &second).await;
+	assert!(summary().await.is_none());
+	let stored = test.services.rooms.timeline.get_pdu_json(&root).unwrap();
+	assert!(!slipstream::codec::to_string(&stored).contains("words"));
 }

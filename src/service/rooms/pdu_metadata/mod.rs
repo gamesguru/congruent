@@ -25,6 +25,7 @@ struct Services {
 	timeline: Dep<rooms::timeline::Service>,
 	state_accessor: Dep<rooms::state_accessor::Service>,
 	server_keys: Dep<server_keys::Service>,
+	threads: Dep<rooms::threads::Service>,
 }
 
 /// Machine-checkable classification of why an event was rejected during
@@ -305,6 +306,7 @@ impl crate::Service for Service {
 				state_accessor: args
 					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
 				server_keys: args.depend::<server_keys::Service>("server_keys"),
+				threads: args.depend::<rooms::threads::Service>("rooms::threads"),
 			},
 			db: Data::new(&args),
 		}))

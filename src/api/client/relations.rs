@@ -139,6 +139,8 @@ async fn paginate_relations_with_filter(
 		.get_relations(sender_user, room_id, target, start, limit, depth, dir)
 		.await
 		.into_iter()
+		// Redacting an event takes away its relation, but not our record of it.
+		.filter(|(_, pdu)| pdu.get_content_as_value().get("m.relates_to").is_some())
 		.filter(|(_, pdu)| {
 			filter_event_type
 				.as_ref()

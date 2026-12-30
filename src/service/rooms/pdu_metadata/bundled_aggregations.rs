@@ -175,6 +175,9 @@ impl super::Service {
 		user_id: &UserId,
 		pdu: &mut PduEvent,
 	) -> Result<()> {
+		// Redacting the root of a thread does not take its replies with it.
+		self.services.threads.refresh_summary(user_id, pdu).await;
+
 		if pdu.is_redacted() {
 			return Ok(());
 		}

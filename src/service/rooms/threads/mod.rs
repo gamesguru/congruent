@@ -2,21 +2,24 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use conduwuit_core::{
 	Event, Result, Server, err,
-	matrix::pdu::{PduCount, PduEvent, PduId, RawPduId},
+	matrix::pdu::{PduCount, PduEvent, PduId, RawJson, RawPduId},
 	utils::{
-		ReadyExt,
+		IterStream, ReadyExt,
 		stream::{TryIgnore, WidebandExt},
 	},
+	warn,
 };
 use conduwuit_database::{Deserialized, Interfix, Json, Map};
 use futures::{Stream, StreamExt};
 use slipstream::{
-	CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
-	api::client::threads::get_threads::v1::IncludeThreads,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, OwnedUserId,
+	RoomId, UInt, UserId,
+	api::{Direction, client::threads::get_threads::v1::IncludeThreads},
 	codec::{DeError, Deserialize as CodecDeserialize, Serialize as CodecSerialize},
 	endpoint::body_field,
 	events::relation::{BundledThread, RelationType},
 	json::Value,
+	sswire::Raw,
 	uint,
 };
 
@@ -29,7 +32,9 @@ pub struct Service {
 
 struct Services {
 	globals: Dep<globals::Service>,
+	pdu_metadata: Dep<rooms::pdu_metadata::Service>,
 	short: Dep<rooms::short::Service>,
+	state_accessor: Dep<rooms::state_accessor::Service>,
 	timeline: Dep<rooms::timeline::Service>,
 	server: Arc<Server>,
 }
@@ -109,7 +114,10 @@ impl crate::Service for Service {
 			},
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
+				pdu_metadata: args.depend::<rooms::pdu_metadata::Service>("rooms::pdu_metadata"),
 				short: args.depend::<rooms::short::Service>("rooms::short"),
+				state_accessor: args
+					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 				server: args.server.clone(),
 			},
@@ -354,7 +362,7 @@ impl Service {
 			{
 				// Thread already existed
 				relations.count = relations.count.saturating_add(uint!(1));
-				relations.latest_event = event.to_format();
+				relations.latest_event = latest_event(event);
 
 				let content = relations.to_json();
 
@@ -364,7 +372,7 @@ impl Service {
 			} else {
 				// New thread
 				let relations = BundledThread {
-					latest_event: event.to_format(),
+					latest_event: latest_event(event),
 					count: uint!(1),
 					current_user_participated: true,
 				};
@@ -394,6 +402,189 @@ impl Service {
 		users.push(event.sender().to_owned());
 
 		self.update_participants(&root_id, &users)
+	}
+
+	/// Takes a redacted reply out of the stored summary of its thread.
+	pub(super) async fn reply_redacted(&self, root: &EventId, reply: &EventId) -> Result {
+		self.rebuild_summary(root, |root| {
+			stored_summary(root).and_then(|summary| without_reply(summary, reply))
+		})
+		.await
+	}
+
+	/// Restores the summary of a thread to its root, which lost it by being
+	/// redacted. That does not take the replies with it.
+	pub(super) async fn root_redacted(&self, root: &EventId, summary: BundledThread) -> Result {
+		self.rebuild_summary(root, |_| Some(summary)).await
+	}
+
+	/// Takes replies which had already been redacted out of the stored summaries of
+	/// all threads. Returns the number of summaries that were rebuilt.
+	pub async fn remove_redacted_replies(&self) -> usize {
+		let roots = self
+			.db
+			.threadid_userids
+			.raw_keys()
+			.ignore_err()
+			.map(RawPduId::from)
+			.collect::<Vec<_>>()
+			.await;
+
+		let mut rebuilt = 0_usize;
+		for root_id in roots {
+			let Ok(root) = self.services.timeline.get_pdu_from_id(&root_id).await else {
+				continue;
+			};
+			let Some(latest) = stored_summary(&root)
+				.and_then(|summary| latest_event_id(&summary))
+				.filter(|latest| {
+					self.services
+						.timeline
+						.get_pdu(latest)
+						.is_ok_and(|latest| latest.is_redacted())
+				})
+			else {
+				continue;
+			};
+
+			match self.reply_redacted(root.event_id(), &latest).await {
+				| Ok(()) => rebuilt = rebuilt.saturating_add(1),
+				| Err(e) => warn!("Failed to rebuild the thread of {}: {e}", root.event_id()),
+			}
+		}
+
+		rebuilt
+	}
+
+	/// Rebuilds the stored summary of a thread from its replies, or from `known`
+	/// if there is no record of what they are.
+	async fn rebuild_summary<F>(&self, root_event_id: &EventId, known: F) -> Result
+	where
+		F: FnOnce(&PduEvent) -> Option<BundledThread> + Send,
+	{
+		let root_id = self.services.timeline.get_pdu_id(root_event_id).await?;
+		let root = self.services.timeline.get_pdu_from_id(&root_id).await?;
+		let mut root_json = self
+			.services
+			.timeline
+			.get_pdu_json_from_id(&root_id)
+			.await?;
+
+		let summary = match self.services.timeline.get_pdu_count(root_event_id).await? {
+			| PduCount::Normal(_) => self.summarize(&root, None).await,
+			| PduCount::Backfilled(_) => known(&root),
+		};
+		if let CanonicalJsonValue::Object(unsigned) = root_json
+			.entry("unsigned".to_owned())
+			.or_insert_with(|| CanonicalJsonValue::Object(BTreeMap::default()))
+		{
+			set_summary(unsigned, summary.as_ref());
+		}
+
+		self.services
+			.timeline
+			.replace_pdu(&root_id, &root_json, root_event_id)
+			.await
+	}
+
+	/// Replaces the stored summary of a thread, if `root` has one, with what
+	/// `user_id` may see of the thread now.
+	///
+	/// What is stored is a copy of the latest reply as it was sent, whoever is
+	/// asking and whatever has happened to it since.
+	pub(super) async fn refresh_summary(&self, user_id: &UserId, root: &mut PduEvent) {
+		let mut unsigned = root.get_unsigned_as_value();
+		let Some(stored) = unsigned
+			.get("m.relations")
+			.and_then(|relations| relations.get("m.thread"))
+			.cloned()
+		else {
+			return;
+		};
+
+		let latest = stored
+			.get("latest_event")
+			.and_then(|event| event.get("event_id"))
+			.and_then(|event_id| event_id.as_str())
+			.and_then(|event_id| EventId::parse(event_id).ok())
+			.zip(root.room_id_or_hash())
+			.and_then(|(event_id, room_id)| {
+				self.services
+					.timeline
+					.get_pdu_in_room(&room_id, &event_id)
+					.ok()
+			});
+		let summary = match (latest, BundledThread::from_json(&stored)) {
+			| (Some(latest), Ok(stored))
+				if is_reply_in(&latest, root.event_id())
+					&& self.can_see(user_id, &latest).await =>
+				Some(BundledThread {
+					latest_event: latest_event(&latest),
+					..stored
+				}),
+			| _ => self.summarize(root, Some(user_id)).await,
+		};
+
+		if let Value::Object(unsigned) = &mut unsigned {
+			set_summary(unsigned, summary.as_ref());
+		}
+		root.unsigned = Some(RawJson::from_value(&unsigned));
+	}
+
+	/// Summarizes a thread from the replies which are still a part of it, or only
+	/// from those which `visible_to` can see. `None` if there are none.
+	///
+	/// This reads the whole thread. It finds nothing if the root was backfilled,
+	/// because relations to those are not recorded.
+	async fn summarize(
+		&self,
+		root: &PduEvent,
+		visible_to: Option<&UserId>,
+	) -> Option<BundledThread> {
+		let mut replies = self
+			.services
+			.pdu_metadata
+			.get_relations(
+				visible_to.unwrap_or(&root.sender),
+				&root.room_id_or_hash()?,
+				root.event_id(),
+				PduCount::max(),
+				usize::MAX,
+				0,
+				Direction::Backward,
+			)
+			.await
+			.into_iter()
+			.map(|(_, reply)| reply)
+			.filter(|reply| is_reply_in(reply, root.event_id()))
+			.collect::<Vec<_>>();
+
+		if let Some(user_id) = visible_to {
+			replies = replies
+				.stream()
+				.wide_filter_map(|reply| async move {
+					self.can_see(user_id, &reply).await.then_some(reply)
+				})
+				.collect()
+				.await;
+		}
+
+		Some(BundledThread {
+			latest_event: latest_event(replies.first()?),
+			count: replies.len().try_into().unwrap_or(UInt::MAX),
+			current_user_participated: true,
+		})
+	}
+
+	async fn can_see(&self, user_id: &UserId, event: &PduEvent) -> bool {
+		let Some(room_id) = event.room_id_or_hash() else {
+			return false;
+		};
+
+		self.services
+			.state_accessor
+			.user_can_see_event(user_id, &room_id, event.event_id())
+			.await
 	}
 
 	pub async fn threads_until<'a>(
@@ -481,5 +672,61 @@ impl Service {
 				OwnedUserId::parse(user).map_err(|_| invalid())
 			})
 			.collect()
+	}
+}
+
+/// The summary of the thread an event is the root of, as it was stored.
+pub(super) fn stored_summary(root: &PduEvent) -> Option<BundledThread> {
+	let unsigned = root.get_unsigned_as_value();
+
+	BundledThread::from_json(unsigned.get("m.relations")?.get("m.thread")?).ok()
+}
+
+fn latest_event_id(summary: &BundledThread) -> Option<OwnedEventId> {
+	summary.latest_event.get_field("event_id").ok()?
+}
+
+/// A summary after one of the replies has been redacted, as far as can be told
+/// without the others. `None` if it was the latest, as the one before that is
+/// not known.
+fn without_reply(summary: BundledThread, reply: &EventId) -> Option<BundledThread> {
+	(latest_event_id(&summary)? != *reply).then(|| BundledThread {
+		count: summary.count.saturating_sub(uint!(1)).max(uint!(1)),
+		..summary
+	})
+}
+
+/// Whether an event is a reply in the thread of `root`. Redacting a reply takes
+/// it out of the thread.
+fn is_reply_in(event: &PduEvent, root: &EventId) -> bool {
+	!event.is_redacted()
+		&& event.get_content::<ExtractThreadRelation>().is_ok_and(
+			|ExtractThreadRelation { relates_to }| {
+				relates_to.rel_type == RelationType::Thread && relates_to.event_id == *root
+			},
+		)
+}
+
+/// An event as the latest of a thread. Its `unsigned` is left out, as that is
+/// meant for whoever requests the event itself.
+fn latest_event<E: Event>(event: &E) -> Raw<Value> {
+	let mut event = event.clone().into_pdu();
+	event.unsigned = None;
+	event.into_format()
+}
+
+fn set_summary(unsigned: &mut CanonicalJsonObject, summary: Option<&BundledThread>) {
+	let mut relations = match unsigned.remove("m.relations") {
+		| Some(CanonicalJsonValue::Object(relations)) => relations,
+		| _ => CanonicalJsonObject::default(),
+	};
+
+	match summary {
+		| Some(summary) => relations.insert("m.thread".to_owned(), summary.to_json()),
+		| None => relations.remove("m.thread"),
+	};
+
+	if !relations.is_empty() {
+		unsigned.insert("m.relations".to_owned(), CanonicalJsonValue::Object(relations));
 	}
 }

@@ -610,6 +610,11 @@ pub(crate) async fn to_raw_json_with_children(
 		"to_raw_json_with_children"
 	);
 	let mut value = pdu.to_canonical_object();
+	// A copy of the latest reply in a thread, which the requester might not be
+	// allowed to see.
+	if let Some(slipstream::CanonicalJsonValue::Object(unsigned)) = value.get_mut("unsigned") {
+		unsigned.remove("m.relations");
+	}
 	if !counts.is_empty() {
 		let unsigned = value.entry("unsigned".to_owned()).or_insert_with(|| {
 			slipstream::CanonicalJsonValue::Object(slipstream::CanonicalJsonObject::new())

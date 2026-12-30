@@ -14,7 +14,7 @@ use slipstream::{
 	MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
 	api::client::state::{get_state_events, get_state_events_for_key, send_state_event},
 	events::{
-		AnyStateEventContent, StateEventType,
+		AnyStateEvent, AnyStateEventContent, StateEventType,
 		room::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			create::RoomCreateEventContent,
@@ -248,16 +248,9 @@ pub(crate) async fn get_state_events_for_key_route(
 				.expect("Failed to represent Event content as JsonValue")
 		}),
 		event: event_format.then(|| {
-			let mut object = slipstream::ObjectBuilder::new();
-			object.field("content", &event.content());
-			object.field("event_id", &event.event_id());
-			object.field("origin_server_ts", &event.origin_server_ts());
-			object.field("room_id", &event.room_id_or_hash());
-			object.field("sender", &event.sender());
-			object.field("state_key", &event.state_key());
-			object.field("type", &event.kind());
-			object.field("unsigned", &event.unsigned());
-			object.finish()
+			let event: Raw<AnyStateEvent> = event.to_format();
+			slipstream::codec::from_str(event.get())
+				.expect("Failed to represent Event as JsonValue")
 		}),
 	})
 }

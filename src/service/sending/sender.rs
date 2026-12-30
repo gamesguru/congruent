@@ -1817,6 +1817,8 @@ impl Service {
 			.and_then(|val| val.as_object_mut())
 		{
 			unsigned.remove("transaction_id");
+			// These hold a copy of another event, for clients.
+			unsigned.remove("m.relations");
 		}
 
 		// room v3 and above removed the "event_id" field from remote PDU format

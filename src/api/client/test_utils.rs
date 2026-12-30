@@ -12,11 +12,11 @@ use conduwuit::{
 	Server,
 	config::{Config, RawConfig},
 	log::{Log, LogLevelReloadHandles, capture::State as CaptureState},
-	matrix::pdu::PduBuilder,
+	matrix::pdu::{PduBuilder, PduCount},
 };
 use conduwuit_service::Services;
 use slipstream::{
-	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
+	EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
 	events::{
 		TimelineEventType,
 		room::{
@@ -127,13 +127,68 @@ impl TestServices {
 	}
 
 	pub(crate) async fn message(&self, sender: &UserId, room_id: &RoomId) -> OwnedEventId {
+		self.message_with(sender, room_id, r#"{"msgtype":"m.text","body":"hi"}"#)
+			.await
+	}
+
+	pub(crate) async fn message_with(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		content: &str,
+	) -> OwnedEventId {
 		self.append(sender, room_id, PduBuilder {
 			event_type: TimelineEventType::RoomMessage,
-			content: Raw::from_json_string(r#"{"msgtype":"m.text","body":"hi"}"#.to_owned())
-				.unwrap(),
+			content: Raw::from_json_string(content.to_owned()).unwrap(),
 			..Default::default()
 		})
 		.await
+	}
+
+	/// A message which was received as history, and not as it was sent.
+	pub(crate) async fn backfilled_message(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+	) -> OwnedEventId {
+		let timeline = &self.services.rooms.timeline;
+		let builder = PduBuilder {
+			event_type: TimelineEventType::RoomMessage,
+			content: Raw::from_json_string(r#"{"msgtype":"m.text","body":"old"}"#.to_owned())
+				.unwrap(),
+			..Default::default()
+		};
+		let (event, json) = {
+			let state_lock = self.services.rooms.state.mutex.lock(room_id).await;
+			timeline
+				.create_hash_and_sign_event(builder, sender, Some(room_id), &state_lock)
+				.await
+				.unwrap()
+		};
+		let json = self
+			.services
+			.sending
+			.convert_to_outgoing_federation_event(json)
+			.await;
+		timeline
+			.backfill_pdu(self.services.globals.server_name(), json, None)
+			.await
+			.unwrap();
+		assert!(matches!(
+			timeline.get_pdu_count(&event.event_id).await,
+			Ok(PduCount::Backfilled(_))
+		));
+		event.event_id
+	}
+
+	pub(crate) async fn redact(&self, sender: &UserId, room_id: &RoomId, event_id: &EventId) {
+		self.append(sender, room_id, PduBuilder {
+			event_type: TimelineEventType::RoomRedaction,
+			content: Raw::from_json_string(format!(r#"{{"redacts":"{event_id}"}}"#)).unwrap(),
+			redacts: Some(event_id.to_owned()),
+			..Default::default()
+		})
+		.await;
 	}
 
 	pub(crate) async fn is_joined(&self, user: &UserId, room_id: &RoomId) -> bool {

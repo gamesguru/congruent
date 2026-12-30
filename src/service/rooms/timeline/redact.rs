@@ -1,5 +1,8 @@
-use conduwuit_core::{Err, Result, err, implement, matrix::event::Event};
-use slipstream::EventId;
+use conduwuit_core::{Err, Error, Result, err, implement, matrix::event::Event, warn};
+use slipstream::{EventId, events::room::encrypted::Relation};
+
+use super::ExtractRelatesTo;
+use crate::rooms::threads;
 
 /// Replace a PDU with the redacted form.
 #[implement(super::Service)]
@@ -34,6 +37,12 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 
 	let room_version = self.services.state.get_room_version(&room_id).await?;
 
+	let own_thread = threads::stored_summary(&pdu);
+	let thread_root = match pdu.get_content::<ExtractRelatesTo>() {
+		| Ok(ExtractRelatesTo { relates_to: Relation::Thread(thread) }) => Some(thread.event_id),
+		| _ => None,
+	};
+
 	let reason_event_id = reason.event_id();
 	let reason = slipstream::codec::to_value(reason.as_pdu());
 	pdu.redact(&room_version, &reason)?;
@@ -43,5 +52,23 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 	self.replace_pdu(&pdu_id, &obj, event_id).await?;
 	self.db
 		.persist_redaction(&room_id, event_id, reason_event_id)?;
+
+	// The root of a thread holds a copy of the latest reply.
+	let rebuild_root = async {
+		if let Some(root) = &thread_root {
+			self.services.threads.reply_redacted(root, event_id).await?;
+		}
+		if let Some(summary) = own_thread {
+			self.services
+				.threads
+				.root_redacted(event_id, summary)
+				.await?;
+		}
+		Ok::<_, Error>(())
+	};
+	if let Err(e) = rebuild_root.await {
+		warn!("Failed to rebuild the thread of {event_id} after redacting it: {e}");
+	}
+
 	Ok(())
 }
