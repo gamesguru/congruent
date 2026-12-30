@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::atomic::Ordering};
 
-use conduwuit::{Event, Result};
+use conduwuit::{Event, Result, matrix::pdu::PduBuilder};
 use futures::TryStreamExt;
 use rezzy::hamt::RootHandle;
 use slipstream::{
@@ -574,11 +574,11 @@ async fn stale_thread_summaries_are_not_served() {
 	assert!(slipstream::codec::to_string(&summary).contains(kept.as_str()));
 
 	let threads = &test.services.rooms.threads;
-	assert_eq!(threads.remove_redacted_replies().await, 1);
+	assert_eq!(threads.recount_replies().await, 1);
 	let stored = timeline.get_pdu_json(&root).unwrap();
 	assert!(!slipstream::codec::to_string(&stored).contains("redacted words"));
 	assert!(slipstream::codec::to_string(&stored).contains("kept words"));
-	assert_eq!(threads.remove_redacted_replies().await, 0);
+	assert_eq!(threads.recount_replies().await, 0);
 
 	// Summaries are for clients, and other servers have their own.
 	let federated = test
@@ -998,4 +998,65 @@ async fn missing_memberships_may_still_arrive() {
 		.await
 		.expect("it is known what bob left");
 	assert_eq!((departure.joined.event_id, departure.departed.event_id), (joined, left));
+}
+
+#[conduwuit_macros::async_test]
+async fn replies_are_recounted() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let rooms = &test.services.rooms;
+	let stored = async |root: &EventId, summary: Option<&str>| {
+		let mut json = rooms.timeline.get_pdu_json(root).unwrap();
+		if let Some(summary) = summary {
+			json.insert("unsigned".to_owned(), slipstream::codec::from_str(summary).unwrap());
+			let root_id = rooms.timeline.get_pdu_id(root).await.unwrap();
+			rooms
+				.timeline
+				.replace_pdu(&root_id, &json, root)
+				.await
+				.unwrap();
+		}
+		slipstream::codec::to_string(&json["unsigned"])
+	};
+
+	// The first reply was redacted while that did not change the count.
+	let root = test.message(&alice, &room).await;
+	let mut replies = Vec::new();
+	for body in ["first", "second", "third"] {
+		replies.push(
+			test.message_with(&alice, &room, &reply_to(&root, body))
+				.await,
+		);
+	}
+	let stale = stored(&root, None).await;
+	assert!(stale.contains(r#""count":3"#));
+	test.redact(&alice, &room, &replies[0]).await;
+	stored(&root, Some(&stale)).await;
+
+	// It is not recorded that the latest reply to this one is a reply to it, so there
+	// may be others.
+	let unrecorded = test.message(&alice, &room).await;
+	test.message_with(&alice, &room, &reply_to(&unrecorded, "recorded"))
+		.await;
+	let reply = test
+		.outlier(&alice, &room, PduBuilder {
+			content: Raw::from_json_string(reply_to(&unrecorded, "reply")).unwrap(),
+			..TestServices::text("")
+		})
+		.await;
+	let unrecorded_summary =
+		stored(&unrecorded, Some(&stale.replace(replies[2].as_str(), reply.as_str()))).await;
+
+	let backfilled = test.backfilled_message(&alice, &room).await;
+	test.message_with(&alice, &room, &reply_to(&backfilled, "reply"))
+		.await;
+	let backfilled_summary = stored(&backfilled, None).await;
+
+	assert_eq!(rooms.threads.recount_replies().await, 1);
+	let corrected = stored(&root, None).await;
+	assert!(corrected.contains(r#""count":2"#) && corrected.contains(replies[2].as_str()));
+	assert_eq!(stored(&unrecorded, None).await, unrecorded_summary);
+	assert_eq!(stored(&backfilled, None).await, backfilled_summary);
+	assert_eq!(rooms.threads.recount_replies().await, 0);
 }

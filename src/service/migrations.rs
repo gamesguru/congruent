@@ -172,7 +172,7 @@ async fn fresh(services: &Services) -> Result<()> {
 	db["global"].insert(POPULATE_TOPOLOGICAL_INDEX_MARKER, []);
 	db["global"].insert(POPULATE_SHORTPREVEVENTS_MARKER, []);
 	db["global"].insert(UNIFY_RAW_PDU_ID_MARKER, []);
-	db["global"].insert(REMOVE_REDACTED_REPLIES_MARKER, []);
+	db["global"].insert(RECOUNT_THREADS_MARKER, []);
 
 	// Create the admin room and server user on first run
 	info!("Creating admin room and server user");
@@ -544,14 +544,14 @@ async fn migrate(services: &Services) -> Result<()> {
 	services.globals.db.set_schema_fingerprint(&expected);
 
 	if db["global"]
-		.get(REMOVE_REDACTED_REPLIES_MARKER)
+		.get(RECOUNT_THREADS_MARKER)
 		.await
 		.is_not_found()
 	{
-		info!("Removing redacted replies from the summaries of threads");
-		let rebuilt = services.rooms.threads.remove_redacted_replies().await;
-		info!(?rebuilt, "Removed redacted replies from the summaries of threads");
-		db["global"].insert(REMOVE_REDACTED_REPLIES_MARKER, []);
+		info!("Recounting the replies in threads");
+		let corrected = services.rooms.threads.recount_replies().await;
+		info!(?corrected, "Recounted the replies in threads");
+		db["global"].insert(RECOUNT_THREADS_MARKER, []);
 	}
 
 	{
@@ -607,7 +607,7 @@ async fn migrate(services: &Services) -> Result<()> {
 	Ok(())
 }
 
-const REMOVE_REDACTED_REPLIES_MARKER: &[u8] = b"remove_redacted_replies_from_threads";
+const RECOUNT_THREADS_MARKER: &[u8] = b"recount_thread_replies";
 const MIGRATE_READ_RECEIPTS_TO_SSOT_MARKER: &[u8] = b"migrate_read_receipts_to_ssot";
 async fn migrate_read_receipts(services: &Services) -> Result<()> {
 	use slipstream::events::receipt::ReceiptEvent;
