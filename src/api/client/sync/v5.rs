@@ -17,7 +17,7 @@ use conduwuit::{
 };
 use conduwuit_service::{
 	Services,
-	rooms::read_receipt::pack_receipts,
+	rooms::{read_receipt::pack_receipts, state_accessor::Departure},
 	sync::{CompatListFilters, CompatRequiredStateExcludes, into_snake_key},
 };
 use futures::{
@@ -38,7 +38,10 @@ use slipstream::{
 		AnyRawAccountDataEvent, AnySyncEphemeralRoomEvent, AnySyncStateEvent,
 		GlobalAccountDataEventType, RoomAccountDataEventType, StateEventType, TimelineEventType,
 		direct::DirectEvent,
-		room::member::{MembershipState, RoomMemberEventContent},
+		room::{
+			member::{MembershipState, RoomMemberEventContent},
+			name::RoomNameEventContent,
+		},
 		space::child::SpaceChildEventContent,
 		tag::TagEvent,
 		typing::TypingEventContent,
@@ -1277,6 +1280,9 @@ where
 
 		let mut timestamp: Option<_> = None;
 		let mut invite_state = None;
+		// Set for rooms the user is not in. The inner value is the state as of when they
+		// left, if they ever were.
+		let mut departed_state = None;
 		let (timeline_pdus, limited, prev_batch);
 		let new_room_id: &RoomId = (*room_id).as_ref();
 		if all_invited_rooms.clone().any(is_equal_to!(new_room_id)) {
@@ -1323,6 +1329,24 @@ where
 				.ok();
 
 			(timeline_pdus, limited, prev_batch) = (VecDeque::new(), true, None);
+		} else if !services
+			.rooms
+			.state_cache
+			.is_joined(sender_user, room_id)
+			.await
+		{
+			let departed = load_departed_room(
+				services,
+				sender_user,
+				room_id,
+				*roomsince,
+				next_batch,
+				timeline_limit,
+				is_expanded_timeline,
+			)
+			.await;
+			departed_state = Some(departed.root_handle);
+			TimelinePdus { pdus: timeline_pdus, limited, prev_batch } = departed.timeline;
 		} else {
 			TimelinePdus { pdus: timeline_pdus, limited, prev_batch } = match load_timeline(
 				services,
@@ -1376,6 +1400,7 @@ where
 			.rooms
 			.read_receipt
 			.readreceipts_since(room_id, Some(*roomsince))
+			.ready_filter(|_| departed_state.is_none())
 			.filter_map(|(read_user, _ts, v)| async move {
 				services
 					.users
@@ -1451,13 +1476,17 @@ where
 		// `collect_required_state` so its accessors share a single root lookup
 		// instead of re-resolving the room root per accessor. Rooms without
 		// joined state (e.g. pending invites) yield `None` and collect nothing.
-		let current_root_handle = services.rooms.state.get_room_state_hamt(room_id).await.ok();
+		let is_departed = departed_state.is_some();
+		let current_root_handle = match departed_state {
+			| Some(root_handle) => root_handle,
+			| None => services.rooms.state.get_room_state_hamt(room_id).await.ok(),
+		};
 
 		let required_state = collect_required_state(
 			services,
 			sender_user,
 			room_id,
-			current_root_handle,
+			current_root_handle.clone(),
 			required_state_request,
 			&timeline_pdus,
 		)
@@ -1506,7 +1535,7 @@ where
 			.rooms
 			.state_cache
 			.room_members(room_id)
-			.ready_filter(|member| *member != sender_user)
+			.ready_filter(|member| !is_departed && *member != sender_user)
 			.filter_map(|user_id| async move {
 				services
 					.rooms
@@ -1555,14 +1584,35 @@ where
 			.await
 			.saturating_add(thread_total_highlights);
 
+		let room_name = match &current_root_handle {
+			| Some(root_handle) if is_departed => services
+				.rooms
+				.state_accessor
+				.state_get_content_hamt(room_id, root_handle, &StateEventType::RoomName, "")
+				.await
+				.map(|content: RoomNameEventContent| content.name)
+				.ok()
+				.filter(|name| !name.is_empty()),
+			| None if is_departed => None,
+			| _ => services.rooms.state_accessor.get_name(room_id).await.ok(),
+		};
+
+		// How many members a room has is part of its state as well.
+		let (joined_count, invited_count) = if is_departed {
+			(None, None)
+		} else {
+			let state_cache = &services.rooms.state_cache;
+			(
+				Some(state_cache.room_joined_count(room_id).await.unwrap_or(0)),
+				Some(state_cache.room_invited_count(room_id).await.unwrap_or(0)),
+			)
+		};
+
 		rooms.insert(room_id.clone(), sync_events::v5::response::Room {
-			name: if include_stable_room_fields {
-				services.rooms.state_accessor.get_name(room_id).await.ok()
-			} else {
-				None
-			},
+			name: if include_stable_room_fields { room_name } else { None },
 			avatar: match heroes_avatar {
 				| Some(heroes_avatar) => slipstream::JsOption::Some(heroes_avatar),
+				| _ if is_departed => slipstream::JsOption::Undefined,
 				| _ => match services.rooms.state_accessor.get_avatar(room_id).await {
 					| slipstream::JsOption::Some(avatar) =>
 						slipstream::JsOption::from_option(avatar.url),
@@ -1581,22 +1631,8 @@ where
 			required_state,
 			prev_batch,
 			limited,
-			joined_count: Some(
-				services
-					.rooms
-					.state_cache
-					.room_joined_count(room_id)
-					.await
-					.unwrap_or(0),
-			),
-			invited_count: Some(
-				services
-					.rooms
-					.state_cache
-					.room_invited_count(room_id)
-					.await
-					.unwrap_or(0),
-			),
+			joined_count,
+			invited_count,
 			num_live,
 			bump_stamp: timestamp,
 			heroes: Some(heroes),
@@ -1731,6 +1767,97 @@ fn membership_state_to_str(membership: &MembershipState) -> &str {
 		| MembershipState::Knock => "knock",
 		| MembershipState::Leave => "leave",
 	}
+}
+
+/// A room which the user is no longer in, as of when they left.
+struct DepartedRoom {
+	timeline: TimelinePdus,
+	root_handle: Option<rezzy::hamt::RootHandle>,
+}
+
+/// Loads what a user may still see of a room they are not in: what happened
+/// before they left, and the membership which tells them that they are out.
+async fn load_departed_room(
+	services: &Services,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	roomsince: u64,
+	next_batch: u64,
+	timeline_limit: usize,
+	is_expanded_timeline: bool,
+) -> DepartedRoom {
+	let mut room = DepartedRoom {
+		timeline: TimelinePdus::default(),
+		root_handle: None,
+	};
+
+	if let Some(Departure { departed, .. }) = services
+		.rooms
+		.state_accessor
+		.last_departure(sender_user, room_id)
+		.await
+	{
+		if let Ok(departed_count) = services
+			.rooms
+			.timeline
+			.get_pdu_count(departed.event_id())
+			.await
+		{
+			match load_timeline(
+				services,
+				sender_user,
+				room_id,
+				Some(PduCount::Normal(roomsince)),
+				Some(departed_count.min(PduCount::from(next_batch))),
+				timeline_limit,
+				is_expanded_timeline,
+				roomsince == 0,
+			)
+			.await
+			{
+				| Ok(timeline) => room.timeline = timeline,
+				| Err(e) => warn!("Failed to load timeline of departed room {room_id}: {e}"),
+			}
+		}
+
+		room.root_handle = services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(departed.event_id())
+			.await
+			.ok();
+	}
+
+	let latest_membership = services
+		.rooms
+		.state_cache
+		.left_state(sender_user, room_id)
+		.await
+		.ok()
+		.flatten();
+	let left_count = services
+		.rooms
+		.state_cache
+		.get_left_count(room_id, sender_user)
+		.await
+		.unwrap_or(0);
+	if let Some(latest_membership) = latest_membership {
+		if timeline_limit > 0
+			&& left_count > roomsince
+			&& left_count <= next_batch
+			&& !room
+				.timeline
+				.pdus
+				.iter()
+				.any(|(_, pdu)| pdu.event_id == latest_membership.event_id)
+		{
+			room.timeline
+				.pdus
+				.push_back((PduCount::Normal(left_count), latest_membership));
+		}
+	}
+
+	room
 }
 
 async fn user_membership_for_sync(
@@ -1997,7 +2124,13 @@ async fn collect_typing_events(
 
 	let mut typing_response = sync_events::v5::response::Typing::default();
 	for (room_id, (_, _, roomsince)) in todo_rooms {
-		if services.rooms.typing.last_typing_update(room_id).await? <= *roomsince {
+		if services.rooms.typing.last_typing_update(room_id).await? <= *roomsince
+			|| !services
+				.rooms
+				.state_cache
+				.is_joined(sender_user, room_id)
+				.await
+		{
 			continue;
 		}
 
@@ -2569,7 +2702,116 @@ async fn direct_rooms_for_user(
 
 #[cfg(test)]
 mod tests {
+	use slipstream::events::room::{history_visibility::HistoryVisibility, join_rules::JoinRule};
+
 	use super::*;
+	use crate::client::test_utils::TestServices;
+
+	/// The event IDs in the timeline and the required state of a room.
+	async fn sync_room(
+		test: &TestServices,
+		user: &UserId,
+		room: &RoomId,
+		since: u64,
+	) -> Option<(Vec<OwnedEventId>, Vec<OwnedEventId>)> {
+		let body = slipstream::codec::from_str(
+			r#"{"lists":{"all":{"ranges":[[0,9]],"timeline_limit":20,"required_state":[["*","*"]]}}}"#,
+		)
+		.unwrap();
+		let request = CompatSyncRequest::from_parts(&[], &[], Some(&body))
+			.unwrap()
+			.request;
+		let known_rooms: KnownRooms = if since == 0 {
+			BTreeMap::new()
+		} else {
+			[("all".to_owned(), [(room.to_owned(), since)].into())].into()
+		};
+		let (response, ..) = build_sync_events_v5(&test.services, &BuildContext {
+			sender_user: user,
+			sender_device: &slipstream::OwnedDeviceId::parse("DEVICE").unwrap(),
+			globalsince: since,
+			body: &request,
+			list_filters: None,
+			required_state_excludes: None,
+			known_rooms: &known_rooms,
+			timeline_limits: &BTreeMap::new(),
+			endpoint: SyncEndpoint::StableV5,
+			persist_cache: false,
+		})
+		.await
+		.unwrap();
+
+		let room = response.rooms.get(room)?;
+		Some((
+			room.timeline
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect(),
+			room.required_state
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect(),
+		))
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn nothing_from_after_the_user_left_is_synced() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let bob = test.user("bob").await;
+		let count = || test.services.globals.current_count().unwrap();
+
+		for later in [None, Some(MembershipState::Ban)] {
+			let room = test.room(&alice, JoinRule::Public).await;
+			test.membership(&bob, &bob, &room, MembershipState::Join)
+				.await;
+			let joined = count();
+			let during = test.message(&alice, &room).await;
+			let kick = test
+				.membership(&alice, &bob, &room, MembershipState::Leave)
+				.await;
+			let kicked = count();
+			let after = test.message(&alice, &room).await;
+			let state_after = test
+				.history_visibility(&alice, &room, HistoryVisibility::Shared)
+				.await;
+			let latest = match later.clone() {
+				| Some(later) => {
+					let latest = test.membership(&alice, &bob, &room, later).await;
+					test.message(&alice, &room).await;
+					latest
+				},
+				| None => kick.clone(),
+			};
+			let latest_count = test
+				.services
+				.rooms
+				.state_cache
+				.get_left_count(&room, &bob)
+				.await
+				.unwrap();
+
+			for since in [0, joined, kicked] {
+				let (timeline, state) = sync_room(&test, &bob, &room, since)
+					.await
+					.unwrap_or_default();
+				assert!(
+					!timeline.contains(&after),
+					"{later:?} since {since}: sent a message from after the kick"
+				);
+				assert!(
+					!state.contains(&state_after),
+					"{later:?} since {since}: sent state from after the kick"
+				);
+				assert_eq!(timeline.contains(&during), since < kicked);
+				assert_eq!(timeline.contains(&kick), since < kicked);
+				assert_eq!(timeline.contains(&latest), since < latest_count);
+			}
+
+			let (timeline, state) = sync_room(&test, &alice, &room, kicked).await.unwrap();
+			assert!(timeline.contains(&after) && state.contains(&state_after));
+		}
+	}
 
 	#[derive(Debug)]
 	struct RequiredStateFixture {
