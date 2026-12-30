@@ -968,13 +968,13 @@ mod tests {
 			.await;
 
 		let hidden = "$hidden:remote.conduwuit.local";
-		let mut number = 0;
+		let mut number = 0_usize;
 		let mut after = |prev_events: &[&str],
 		                 sender: &str,
 		                 kind: (&str, Option<&str>),
 		                 content: &str,
 		                 auth_events: &[&PduEvent]| {
-			number += 1;
+			number = number.saturating_add(1);
 			let event =
 				event(&format!("claim{number}"), sender, kind, content, auth_events, None);
 			let mut json = event.to_canonical_object();
