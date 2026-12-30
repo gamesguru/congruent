@@ -17,7 +17,7 @@ use conduwuit::{
 use conduwuit_service::Services;
 use slipstream::{
 	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
-	UserId,
+	UserId, codec,
 	events::{
 		TimelineEventType,
 		room::{
@@ -250,6 +250,32 @@ impl TestServices {
 			.unwrap()
 			.expect("the event is in the timeline");
 		event_id
+	}
+
+	/// Takes a room to the greatest depth there is, which all later events share.
+	pub(crate) async fn reach_greatest_depth(&self, sender: &UserId, room_id: &RoomId) {
+		let (_, mut json) = self.unsent(sender, room_id, Self::text("deep")).await;
+		for key in ["event_id", "hashes", "signatures", "unsigned"] {
+			json.remove(key);
+		}
+		json.insert("depth".to_owned(), codec::from_str("9007199254740991").unwrap());
+		let room_version = self
+			.services
+			.rooms
+			.state
+			.get_room_version(room_id)
+			.await
+			.unwrap();
+		self.services
+			.server_keys
+			.hash_and_sign_event(&mut json, &room_version)
+			.unwrap();
+		let json = self
+			.services
+			.sending
+			.convert_to_outgoing_federation_event(json)
+			.await;
+		self.receive(&json).await;
 	}
 
 	async fn unsent(

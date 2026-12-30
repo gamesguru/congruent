@@ -13,12 +13,15 @@ use conduwuit_core::{
 use futures::StreamExt;
 use slipstream::{
 	CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId,
-	UserId,
+	UInt, UserId,
 	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
 	uint,
 };
 
 use super::RoomMutexGuard;
+
+/// The greatest integer that canonical JSON can contain, 2^53 - 1.
+const MAX_DEPTH: UInt = 9_007_199_254_740_991;
 
 pub fn pdu_fits(owned_obj: &mut CanonicalJsonObject) -> bool {
 	// room IDs, event IDs, senders, types, and state keys should ideally be <= 255
@@ -210,7 +213,9 @@ pub async fn create_event(
 			}
 		}
 	}
-	// Our depth is the maximum depth of prev_events + 1
+	// Our depth is the maximum depth of prev_events + 1, up to the greatest integer
+	// that events may contain. Beyond that, the event could not be signed, so that a
+	// single event of that depth would keep everyone here from sending any more.
 	//
 	// A missing or cross-room prev_event is an error, never silently skipped.
 	let depth = match room_id {
@@ -220,7 +225,7 @@ pub async fn create_event(
 				let prev_pdu = self.get_pdu_in_room(room_id, prev_event_id)?;
 				max_depth = cmp::max(max_depth, prev_pdu.depth);
 			}
-			max_depth.saturating_add(uint!(1))
+			max_depth.saturating_add(uint!(1)).min(MAX_DEPTH)
 		},
 		| None => uint!(1),
 	};

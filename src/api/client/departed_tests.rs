@@ -898,6 +898,21 @@ async fn replace_state(
 	root
 }
 
+/// One event of the greatest depth must not be the last one of the room.
+#[conduwuit_macros::async_test]
+async fn rooms_go_on_at_the_greatest_depth() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	test.reach_greatest_depth(&alice, &room).await;
+
+	for _ in 0..2 {
+		let message = test.message(&alice, &room).await;
+		let message = test.services.rooms.timeline.get_pdu(&message).unwrap();
+		assert_eq!(message.depth, 9_007_199_254_740_991);
+	}
+}
+
 /// Joining a room elsewhere starts with its state, which is mostly older than
 /// its history visibility.
 #[conduwuit_macros::async_test]
