@@ -1,0 +1,752 @@
+//! Whether an event is allowed by the state of the room before it.
+//!
+//! What an event refers to as its auth events is up to whoever sends it. They can
+//! leave out that they were banned, or that there are power levels at all. It is
+//! the state before the event which tells, and that has to be asked of events of
+//! the past just as of new ones.
+
+use std::collections::HashMap;
+
+use conduwuit::{
+	Err, Result, err, implement,
+	matrix::{Event, PduCount, PduEvent, StateKey},
+	utils::stream::ReadyExt,
+};
+use futures::StreamExt;
+use slipstream::{
+	EventId, OwnedEventId, OwnedServerName, RoomId, RoomVersionId, ServerName, UserId,
+	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
+};
+
+use crate::rooms::{
+	auth_adapter::{
+		PduStateProvider, auth_selection_version, rezzy_auth_check, to_state_res_version,
+	},
+	pdu_metadata::RejectionCode,
+};
+
+/// The events of a state which decide whether an event is allowed.
+#[implement(super::Service)]
+async fn auth_events_of_state(
+	&self,
+	pdu: &PduEvent,
+	room_id: &RoomId,
+	room_version_id: &RoomVersionId,
+	state: &HashMap<u64, OwnedEventId>,
+) -> Result<HashMap<(StateEventType, StateKey), PduEvent>> {
+	// Members are missing from the state of a room which is only partially joined.
+	// Until that is resolved, the event itself has to tell about them.
+	let partial_room = self
+		.services
+		.state_partial
+		.partial_server(room_id)
+		.await
+		.is_ok_and(|server| server.is_some());
+	let get = |event_id: &EventId| {
+		self.services
+			.timeline
+			.get_pdu_in_room(room_id, event_id)
+			.ok()
+	};
+	let claimed = |kind: &StateEventType, state_key: &str| {
+		pdu.auth_events()
+			.filter(|_| partial_room && *kind == StateEventType::RoomMember)
+			.filter(|event_id| {
+				self.services
+					.pdu_metadata
+					.is_event_rejected(event_id)
+					.is_ok_and(|rejected| !rejected)
+			})
+			.filter_map(get)
+			.find(|event| {
+				event.kind == TimelineEventType::RoomMember
+					&& event.state_key.as_deref() == Some(state_key)
+			})
+	};
+
+	let content = rezzy::JsonValue::parse(pdu.content.get())
+		.map_err(|e| err!(Request(InvalidParam("Event has invalid content: {e:?}"))))?;
+	let mut auth_events = HashMap::new();
+	for (kind, state_key) in rezzy::auth::auth_types_for_event(
+		pdu.kind.as_ref(),
+		pdu.sender().as_str(),
+		pdu.state_key(),
+		&content,
+		to_state_res_version(room_version_id),
+		auth_selection_version(room_version_id),
+	) {
+		let kind = StateEventType::from(kind.as_str());
+		let event = self
+			.state_event(state, &kind, &state_key)
+			.await
+			.and_then(get)
+			.or_else(|| claimed(&kind, &state_key));
+		if let Some(event) = event {
+			auth_events.insert((kind, state_key.as_str().into()), event);
+		}
+	}
+
+	Ok(auth_events)
+}
+
+/// The state before an event of the past, once that is known to allow the event.
+///
+/// Events which are not new do not have to be allowed by the state of today. So
+/// this is all that keeps made up ones out of the history of a room.
+///
+/// # Errors
+/// Fails if the state is not known, or if it does not allow the event. The latter
+/// is remembered only if this server knows the state by itself. Otherwise another
+/// server could have any event rejected, by leaving something out of its state.
+#[implement(super::Service)]
+pub(crate) async fn verified_state_before<Pdu>(
+	&self,
+	origin: &ServerName,
+	create_event: &Pdu,
+	room_id: &RoomId,
+	room_version_id: &RoomVersionId,
+	pdu: &PduEvent,
+) -> Result<HashMap<u64, OwnedEventId>>
+where
+	Pdu: Event + Send + Sync,
+{
+	// There is nothing before the room itself.
+	if pdu.event_id() == create_event.event_id() {
+		return Ok(HashMap::new());
+	}
+
+	let is_allowed = |auth_events: &HashMap<_, _>| {
+		let state =
+			PduStateProvider::from_ruma_map(auth_events).with_create_event(Some(create_event));
+		rezzy_auth_check(pdu, &state, room_version_id)
+	};
+
+	let state = if pdu.prev_events().count() == 1 {
+		self.state_at_incoming_degree_one(pdu, room_id).await?
+	} else {
+		self.state_at_incoming_resolved(pdu, room_id, room_version_id)
+			.await?
+	};
+	if let Some(state) = state {
+		let auth_events = self
+			.auth_events_of_state(pdu, room_id, room_version_id, &state)
+			.await?;
+
+		if self.knows_state_before(pdu, &auth_events).await {
+			if is_allowed(&auth_events) {
+				return Ok(state);
+			}
+			self.services
+				.pdu_metadata
+				.mark_event_rejected(pdu.event_id(), RejectionCode::AuthCheckFailed.tag())?;
+			return Err!(Request(Forbidden(
+				"Event has failed auth check with state at the event."
+			)));
+		}
+
+		if self.is_state_of_then(pdu, room_id, &auth_events)
+			&& self
+				.rules_are_inherited(pdu, room_id, create_event, &state)
+				.await && is_allowed(&auth_events)
+		{
+			return Ok(state);
+		}
+	}
+
+	let witness = self.witness(origin, room_id, pdu).await;
+	let state = self
+		.fetch_state(&witness, create_event, room_id, pdu.event_id(), false)
+		.await?
+		.ok_or_else(|| err!("Could not resolve state at backfilled event"))?;
+	let auth_events = self
+		.auth_events_of_state(pdu, room_id, room_version_id, &state)
+		.await?;
+	if !self
+		.rules_are_inherited(pdu, room_id, create_event, &state)
+		.await || !is_allowed(&auth_events)
+	{
+		return Err!(Request(Forbidden(
+			"Event is not allowed by the state which was given for it."
+		)));
+	}
+
+	Ok(state)
+}
+
+/// The server to ask first for the state before an event. If there is any other,
+/// that is not the one which sent the event.
+#[implement(super::Service)]
+async fn witness(
+	&self,
+	origin: &ServerName,
+	room_id: &RoomId,
+	pdu: &PduEvent,
+) -> OwnedServerName {
+	let author = pdu.sender().server_name();
+	if *origin != *author {
+		return origin.to_owned();
+	}
+
+	let other = self
+		.services
+		.state_cache
+		.room_servers(room_id)
+		.ready_filter(|server| *server != author && !self.services.globals.server_is_ours(server))
+		.boxed()
+		.next()
+		.await;
+	other.unwrap_or_else(|| origin.to_owned())
+}
+
+/// Whether the state before an event is what this server has worked out from the
+/// events before it, all of which it received as they were sent. Others may be
+/// stored with the state of another moment.
+#[implement(super::Service)]
+async fn knows_state_before(
+	&self,
+	pdu: &PduEvent,
+	auth_events: &HashMap<(StateEventType, StateKey), PduEvent>,
+) -> bool {
+	for prev_event in pdu.prev_events() {
+		if !matches!(
+			self.services.timeline.get_pdu_count(prev_event).await,
+			Ok(PduCount::Normal(_))
+		) {
+			return false;
+		}
+	}
+
+	// Members are missing from the state of rooms which were joined only partially.
+	auth_events.contains_key(&(StateEventType::RoomMember, pdu.sender().as_str().into()))
+}
+
+/// Whether what a state says about an event is no newer than the events before it.
+///
+/// The state events which come with joining a room are stored with the state of
+/// that moment, which has nothing to do with what follows on them.
+#[implement(super::Service)]
+fn is_state_of_then(
+	&self,
+	pdu: &PduEvent,
+	room_id: &RoomId,
+	auth_events: &HashMap<(StateEventType, StateKey), PduEvent>,
+) -> bool {
+	let then = pdu
+		.prev_events()
+		.filter_map(|event_id| {
+			self.services
+				.timeline
+				.get_pdu_in_room(room_id, event_id)
+				.ok()
+		})
+		.map(|event| event.depth)
+		.max();
+
+	// Whatever is before another event has a lower depth.
+	auth_events.values().all(|event| {
+		Some(event.depth) < then
+			|| pdu
+				.prev_events()
+				.any(|prev_event| *prev_event == event.event_id)
+	})
+}
+
+/// Whether the rules in a state go back to the beginning of the room.
+///
+/// The state may be what another server claims it to be, on a branch that nobody
+/// else has seen. An event which does not mention any power levels looks as if it
+/// was sent before there were any, when everyone was free to set the rules. But
+/// what an event refers to cannot be changed afterwards. So no matter what is
+/// claimed, all power has to go back to the first power levels of the room.
+///
+/// This comes on top of the auth rules and does not replace them. Which power
+/// levels follow on the first ones, or win over others, is not decided here.
+#[implement(super::Service)]
+async fn rules_are_inherited<Pdu>(
+	&self,
+	pdu: &PduEvent,
+	room_id: &RoomId,
+	create_event: &Pdu,
+	state: &HashMap<u64, OwnedEventId>,
+) -> bool
+where
+	Pdu: Event + Send + Sync,
+{
+	// Without any power levels, there is nothing to go back to.
+	let Ok(current) = self
+		.services
+		.state_accessor
+		.room_state_get_id(room_id, &StateEventType::RoomPowerLevels, "")
+		.await
+	else {
+		return true;
+	};
+	let first = self.first_power_levels(room_id, &current);
+
+	let is_first = |event: &PduEvent| {
+		first
+			.as_ref()
+			.is_some_and(|first| first.event_id == event.event_id)
+			|| self.came_with_room(event, room_id, create_event)
+	};
+	let is_inherited = |event_id: &EventId| {
+		self.first_power_levels(room_id, event_id)
+			.is_some_and(|first| is_first(&first))
+	};
+
+	let levels = self
+		.state_event(state, &StateEventType::RoomPowerLevels, "")
+		.await;
+	if levels.is_some_and(|event_id| !is_inherited(event_id)) {
+		return false;
+	}
+	// These would be the first ones.
+	if levels.is_none() && pdu.kind == TimelineEventType::RoomPowerLevels {
+		return is_first(pdu);
+	}
+
+	// In a room which got its power levels only later on, others may have been there
+	// before, and did not need any power.
+	if first
+		.as_ref()
+		.is_some_and(|first| !self.came_with_room(first, room_id, create_event))
+	{
+		return true;
+	}
+
+	let creators = create_event
+		.get_content::<RoomCreateEventContent>()
+		.ok()
+		.and_then(|content| content.additional_creators)
+		.unwrap_or_default();
+	let is_creator =
+		|user: &UserId| user == create_event.sender() || creators.iter().any(|id| id == user);
+
+	// Otherwise there was nobody else yet.
+	if levels.is_none() && !is_creator(pdu.sender()) {
+		return false;
+	}
+	for kind in [StateEventType::RoomJoinRules, StateEventType::RoomHistoryVisibility] {
+		let Some(event_id) = self.state_event(state, &kind, "").await else {
+			continue;
+		};
+		let by_creator = || {
+			self.services
+				.timeline
+				.get_pdu_in_room(room_id, event_id)
+				.is_ok_and(|event| is_creator(event.sender()))
+		};
+		if !is_inherited(event_id) && !by_creator() {
+			return false;
+		}
+	}
+
+	true
+}
+
+/// Whether power levels were set along with creating the room, before anyone else
+/// could join it. Only its creator is able to make such an event.
+#[implement(super::Service)]
+fn came_with_room<Pdu>(&self, levels: &PduEvent, room_id: &RoomId, create_event: &Pdu) -> bool
+where
+	Pdu: Event + Send + Sync,
+{
+	let creator = create_event.sender();
+	let is_create = |event_id: &EventId| event_id == create_event.event_id();
+	let is_first_join = |event_id: &EventId| {
+		self.services
+			.timeline
+			.get_pdu_in_room(room_id, event_id)
+			.is_ok_and(|event| {
+				event.kind == TimelineEventType::RoomMember
+					&& event.sender() == creator
+					&& event.state_key() == Some(creator.as_str())
+					&& event.prev_events().next().is_some()
+					&& event.prev_events().all(is_create)
+			})
+	};
+
+	levels.kind == TimelineEventType::RoomPowerLevels
+		&& levels.sender() == creator
+		&& levels.prev_events().next().is_some()
+		&& levels
+			.prev_events()
+			.all(|event_id| is_create(event_id) || is_first_join(event_id))
+}
+
+#[implement(super::Service)]
+async fn state_event<'a>(
+	&self,
+	state: &'a HashMap<u64, OwnedEventId>,
+	kind: &StateEventType,
+	state_key: &str,
+) -> Option<&'a OwnedEventId> {
+	let key = self
+		.services
+		.short
+		.get_shortstatekey(kind, state_key)
+		.await
+		.ok()?;
+
+	state.get(&key)
+}
+
+/// The first of the power levels which gave an event its power, or the event
+/// itself if it refers to none. `None` if this server is missing one in between.
+#[implement(super::Service)]
+fn first_power_levels(&self, room_id: &RoomId, event_id: &EventId) -> Option<PduEvent> {
+	let get = |event_id: &EventId| {
+		self.services
+			.timeline
+			.get_pdu_in_room(room_id, event_id)
+			.ok()
+	};
+
+	let mut passed = Vec::new();
+	let mut first = get(event_id)?;
+	loop {
+		if let Some(known) = self.first_power_levels_cache.get(&first.event_id) {
+			first = get(&known)?;
+			break;
+		}
+		passed.push(first.event_id.clone());
+
+		let auth_events: Vec<_> = first.auth_events().map(get).collect();
+		let missing = auth_events.iter().any(Option::is_none);
+		let levels = auth_events
+			.into_iter()
+			.flatten()
+			.find(|event| event.kind == TimelineEventType::RoomPowerLevels);
+		match levels {
+			| Some(levels) => first = levels,
+			| None if missing => return None,
+			| None => break,
+		}
+	}
+
+	for event_id in passed {
+		self.first_power_levels_cache
+			.insert(event_id, first.event_id.clone());
+	}
+	Some(first)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Instant;
+
+	use conduwuit::{PduEvent, matrix::Event};
+	use slipstream::{CanonicalJsonObject, EventId, RoomVersionId, codec, room_id};
+
+	use crate::{Services, rooms::state::tests::setup_test_services_with};
+
+	const ALICE: &str = "@alice:test.conduwuit.local";
+	const BOB: &str = "@bob:remote.conduwuit.local";
+
+	const PUBLIC: &str = r#"{"join_rule":"public"}"#;
+	const JOIN: &str = r#"{"membership":"join"}"#;
+	const LEVELS: (&str, Option<&str>) = ("m.room.power_levels", Some(""));
+	const RULES: (&str, Option<&str>) = ("m.room.join_rules", Some(""));
+	const VISIBILITY: (&str, Option<&str>) = ("m.room.history_visibility", Some(""));
+	const MESSAGE: (&str, Option<&str>) = ("m.room.message", None);
+
+	/// An event which follows on `prev_event`, or on a hidden one.
+	fn event(
+		name: &str,
+		sender: &str,
+		(kind, state_key): (&str, Option<&str>),
+		content: &str,
+		auth_events: &[&PduEvent],
+		prev_event: Option<&PduEvent>,
+	) -> PduEvent {
+		let room_id = room_id!("!room:test.conduwuit.local");
+		let event_id = EventId::parse(format!("${name}:test.conduwuit.local")).unwrap();
+		let auth_events: Vec<_> = auth_events
+			.iter()
+			.map(|event| format!(r#""{}""#, event.event_id))
+			.collect();
+		let prev_event = match prev_event {
+			| Some(event) => format!(r#""{}""#, event.event_id),
+			| None if kind == "m.room.create" => String::new(),
+			| None => r#""$hidden:remote.conduwuit.local""#.to_owned(),
+		};
+		let state_key = state_key
+			.map(|key| format!(r#""state_key":"{key}","#))
+			.unwrap_or_default();
+		let json: CanonicalJsonObject = codec::from_str(&format!(
+			r#"{{"room_id":"{room_id}","sender":"{sender}","type":"{kind}",{state_key}
+			"content":{content},"origin_server_ts":1,"depth":2,"prev_events":[{prev_event}],
+			"auth_events":[{}],"hashes":{{"sha256":""}},"signatures":{{}}}}"#,
+			auth_events.join(",")
+		))
+		.unwrap();
+		PduEvent::from_id_val(&event_id, json, Some(&room_id)).unwrap()
+	}
+
+	fn power(user: &str, more: &str) -> String {
+		format!(r#"{{"users":{{"{user}":100}}{more}}}"#)
+	}
+
+	/// Stores events of a room, with `levels` as its power levels.
+	async fn store(services: &Services, events: &[&PduEvent], levels: Option<&PduEvent>) {
+		let room = room_id!("!room:test.conduwuit.local");
+		services
+			.rooms
+			.short
+			.set_room_version(&room, &RoomVersionId::V6)
+			.unwrap();
+		for event in events {
+			services
+				.rooms
+				.timeline
+				.force_insert_pdu(
+					&room,
+					&event.event_id,
+					event,
+					&event.to_canonical_object(),
+					false,
+				)
+				.await
+				.unwrap();
+		}
+
+		let Some(levels) = levels else { return };
+		let key = services
+			.rooms
+			.short
+			.get_or_create_shortstatekey(&LEVELS.0.into(), "")
+			.await;
+		let state = std::iter::once((key, levels.event_id.clone())).collect();
+		let (root, nodes) = services
+			.rooms
+			.event_handler
+			.state_map_to_root_handle(&room, &state)
+			.await
+			.unwrap();
+		services
+			.rooms
+			.state
+			.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+			.await
+			.unwrap();
+	}
+
+	/// Whether an event becomes part of the history of a room if its server says
+	/// that this was the state before it.
+	async fn believes(services: &Services, event: &PduEvent, claimed: &[&PduEvent]) -> bool {
+		let room_id = &room_id!("!room:test.conduwuit.local");
+		let create = claimed[0];
+		let mut state = std::collections::HashMap::new();
+		for event in claimed {
+			let key = services
+				.rooms
+				.short
+				.get_or_create_shortstatekey(
+					&event.kind.to_string().into(),
+					event.state_key.as_deref().unwrap(),
+				)
+				.await;
+			state.insert(key, event.event_id.clone());
+		}
+		let handler = &services.rooms.event_handler;
+		handler
+			.fetch_state_cache
+			.insert((room_id.clone(), event.event_id.clone()), (Instant::now(), state));
+
+		let believed = handler
+			.verified_state_before(
+				&event.sender.server_name(),
+				create,
+				room_id,
+				&RoomVersionId::V6,
+				event,
+			)
+			.await
+			.is_ok();
+		// The state is only hearsay, so it does not prove the event to be invalid.
+		assert!(
+			!services
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&event.event_id)
+				.unwrap()
+		);
+		believed
+	}
+
+	fn create() -> PduEvent {
+		let content = format!(r#"{{"creator":"{ALICE}","room_version":"6"}}"#);
+		event("create", ALICE, ("m.room.create", Some("")), &content, &[], None)
+	}
+
+	/// The events before a hidden branch are unknown, so whoever hid it gets to tell
+	/// what the state was.
+	#[conduwuit_macros::async_test]
+	async fn power_has_to_come_from_somewhere() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let member = "m.room.member";
+		let shared = r#"{"history_visibility":"shared"}"#;
+
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], None);
+		// Two changes which were made at the same time
+		let second = &event(
+			"second",
+			ALICE,
+			LEVELS,
+			&power(ALICE, r#","ban":60"#),
+			&[c, alice, first],
+			None,
+		);
+		let other = &event(
+			"other",
+			ALICE,
+			LEVELS,
+			&power(ALICE, r#","ban":70"#),
+			&[c, alice, first],
+			None,
+		);
+		let opened_by_alice =
+			&event("allowed", ALICE, VISIBILITY, shared, &[c, alice, first], None);
+		let coup = &event("coup", BOB, LEVELS, &power(BOB, ""), &[c, bob], None);
+		let after_coup =
+			&event("aftercoup", BOB, LEVELS, &power(BOB, r#","ban":1"#), &[c, bob, coup], None);
+		let opened = &event("opened", BOB, VISIBILITY, shared, &[c, bob], None);
+		// The creator starts over, which is no change to what there was.
+		let reset = &event("reset", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], None);
+		let token = &event(
+			"token",
+			ALICE,
+			("m.room.third_party_invite", Some("token")),
+			r#"{"display_name":"carol","key_validity_url":"","public_key":""}"#,
+			&[c, alice, first],
+			None,
+		);
+		store(
+			&services,
+			&[
+				c,
+				alice,
+				first,
+				rules,
+				bob,
+				second,
+				other,
+				opened_by_alice,
+				coup,
+				after_coup,
+				opened,
+				reset,
+				token,
+			],
+			Some(second),
+		)
+		.await;
+
+		let says = |name| event(name, BOB, MESSAGE, r#"{"body":""}"#, &[c, bob, first], None);
+		let ban = event(
+			"ban",
+			BOB,
+			(member, Some(ALICE)),
+			r#"{"membership":"ban"}"#,
+			&[c, bob, alice, coup],
+			None,
+		);
+		let believes = async |event: &PduEvent, claimed: &[&PduEvent]| {
+			believes(&services, event, claimed).await
+		};
+
+		// What did happen, both before and after the power levels were changed
+		assert!(believes(c, &[c]).await);
+		assert!(believes(alice, &[c]).await);
+		assert!(believes(first, &[c, alice]).await);
+		assert!(believes(second, &[c, alice, first]).await);
+		assert!(believes(&says("one"), &[c, alice, first, rules, bob]).await);
+		assert!(believes(&says("two"), &[c, alice, second, rules, bob, opened_by_alice]).await);
+		// Those which did not win were still in effect on their branch.
+		assert!(believes(&says("three"), &[c, alice, other, rules, bob]).await);
+		// Someone was invited by their email address.
+		let carol = "@carol:remote.conduwuit.local";
+		let invite = event(
+			"invite",
+			ALICE,
+			(member, Some(carol)),
+			&format!(
+				r#"{{"membership":"invite","third_party_invite":{{"display_name":"carol",
+				"signed":{{"mxid":"{carol}","token":"token","signatures":{{"id":{{"ed25519:0":"0"}}}}}}}}}}"#
+			),
+			&[c, alice, first, token],
+			None,
+		);
+		assert!(believes(&invite, &[c, alice, first, rules, token]).await);
+		assert!(!believes(&invite, &[c, alice, first, rules]).await);
+
+		// Nobody gets to be an admin by saying that they were, or by building on it.
+		assert!(!believes(&ban, &[c, alice, coup, rules, bob]).await);
+		assert!(!believes(&says("four"), &[c, alice, coup, rules, bob]).await);
+		assert!(!believes(&says("five"), &[c, alice, after_coup, rules, bob]).await);
+		assert!(!believes(&says("six"), &[c, alice, reset, rules, bob]).await);
+		// Nor does it help to say that there were no power levels.
+		assert!(!believes(coup, &[c, alice, rules, bob]).await);
+		assert!(!believes(reset, &[c, alice, rules, bob]).await);
+		assert!(!believes(&says("seven"), &[c, alice, rules, bob]).await);
+		// Those without power do not get to decide who can see what.
+		assert!(!believes(&says("eight"), &[c, alice, first, rules, bob, opened]).await);
+		// They have to be in the room.
+		assert!(!believes(&says("nine"), &[c, alice, first, rules]).await);
+	}
+
+	/// Rooms do not need to have power levels, in which case anyone can set them. That
+	/// is no reason to dismiss what others did before.
+	#[conduwuit_macros::async_test]
+	async fn power_levels_may_come_late() {
+		let member = "m.room.member";
+		let shared = r#"{"history_visibility":"shared"}"#;
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice], Some(alice));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, rules], Some(rules));
+		let opened = &event("opened", BOB, VISIBILITY, shared, &[c, bob], Some(bob));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(opened));
+		let coup = &event("coup", BOB, LEVELS, &power(BOB, ""), &[c, bob], None);
+		let before = &event("before", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob], None);
+		let after = &event("after", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob, first], None);
+
+		for current in [None, Some(first)] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			store(&services, &[c, alice, rules, bob, opened, first, coup], current).await;
+
+			assert!(believes(&services, before, &[c, alice, rules, bob, opened]).await);
+			assert!(believes(&services, first, &[c, alice, rules, bob, opened]).await);
+			assert!(believes(&services, after, &[c, alice, rules, bob, opened, first]).await);
+			// Once there are any, all of them have to go back to these.
+			for (event, claimed) in
+				[(coup, &[c, alice, rules, bob][..]), (after, &[c, alice, rules, bob, coup][..])]
+			{
+				let believed = believes(&services, event, claimed).await;
+				assert_eq!(believed, current.is_none(), "{}", event.event_id);
+			}
+		}
+	}
+
+	/// Not every server mentions the power levels which it replaces. As long as that is
+	/// allowed, it does not make those before them invalid.
+	#[conduwuit_macros::async_test]
+	async fn current_power_levels_do_not_invalidate_the_first() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], None);
+		let unrelated = &event("unrelated", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], None);
+		store(&services, &[c, alice, first, rules, bob, unrelated], Some(unrelated)).await;
+
+		let says = event("one", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob, first], None);
+		assert!(believes(&services, &says, &[c, alice, first, rules, bob]).await);
+	}
+}

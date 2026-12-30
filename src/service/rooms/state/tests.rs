@@ -2940,10 +2940,18 @@ async fn remote_pdu_lookup_leaves_other_rooms_alone() {
 		.timeline
 		.get_remote_pdu(&requested_room, &child)
 		.await
-		.expect("the child belongs to the requested room");
+		.expect_err("nothing tells what the state before the child was");
 	assert!(
-		services.rooms.timeline.get_pdu_id(&child).await.is_ok(),
-		"a foreign predecessor must not keep the child out of the timeline"
+		services.rooms.timeline.get_pdu_id(&child).await.is_err(),
+		"the child must not be part of the history without that"
+	);
+	assert!(
+		!services
+			.rooms
+			.pdu_metadata
+			.is_event_rejected(&child)
+			.unwrap(),
+		"another server may still know the state before the child"
 	);
 	assert!(
 		services.rooms.timeline.get_pdu_id(&outlier).await.is_err(),

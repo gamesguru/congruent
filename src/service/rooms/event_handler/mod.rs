@@ -12,6 +12,7 @@ mod policy_server;
 pub(crate) mod resolve_state;
 pub mod server_pool;
 mod state_at_incoming;
+mod state_auth;
 pub mod upgrade_outlier_pdu;
 
 use std::{
@@ -68,6 +69,8 @@ pub struct Service {
 	fetch_state_mutex: MutexMap<OwnedEventId, ()>,
 	/// Recently fetched immutable state snapshots, keyed by room and anchor.
 	fetch_state_cache: dashmap::DashMap<StateCacheKey, StateSnapshot>,
+	/// The first of the power levels which gave an event its power.
+	first_power_levels_cache: moka::sync::Cache<OwnedEventId, OwnedEventId>,
 	/// Recently fetched remote state IDs and event bodies, shared before the
 	/// recursive auth checks that may themselves recover state.
 	fetch_state_ids_cache: dashmap::DashMap<StateCacheKey, StateIdsResponse>,
@@ -161,6 +164,7 @@ impl crate::Service for Service {
 			mutex_federation: RoomMutexMap::new(),
 			fetch_state_mutex: MutexMap::new(),
 			fetch_state_cache: dashmap::DashMap::new(),
+			first_power_levels_cache: moka::sync::Cache::builder().max_capacity(8192).build(),
 			fetch_state_ids_cache: dashmap::DashMap::new(),
 			federation_handletime: HandleTimeMap::new().into(),
 			bad_room_ratelimiter: HashMap::new().into(),

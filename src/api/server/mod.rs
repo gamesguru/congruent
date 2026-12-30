@@ -59,4 +59,6 @@ mod utils;
 use utils::AccessCheck;
 
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod test_server;

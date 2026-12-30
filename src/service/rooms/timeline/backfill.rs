@@ -1101,10 +1101,16 @@ async fn get_remote_pdu_limited(
 		// fetched event; promotion itself leaves rejected outliers alone.
 		if self.get_pdu_id(event_id).await.is_err() {
 			if let Err(e) = self
-				.materialize_remote_history_limited(room_id, event_id, budget)
+				.materialize_remote_history_limited(
+					&pdu.sender().server_name(),
+					room_id,
+					event_id,
+					budget,
+				)
 				.await
 			{
 				warn!("Failed to promote outlier {event_id} in {room_id}: {e}");
+				return Err(e);
 			}
 		}
 		// We already have this PDU, no need to fetch it
@@ -1207,12 +1213,13 @@ async fn get_remote_pdu_limited(
 				.await
 			{
 				| Ok(_) => {
-					self.materialize_remote_history_limited(room_id, event_id, budget)
-						.await?;
-
-					if self.get_pdu_id(event_id).await.is_err() {
-						self.promote_outlier(room_id, event_id).await?;
-					}
+					self.materialize_remote_history_limited(
+						backfill_server,
+						room_id,
+						event_id,
+						budget,
+					)
+					.await?;
 					debug!("Successfully backfilled {event_id} from {backfill_server}");
 					Some(self.get_pdu(event_id))
 				},
@@ -1246,6 +1253,7 @@ async fn get_remote_pdu_limited(
 #[implement(super::Service)]
 async fn materialize_remote_history_limited(
 	&self,
+	origin: &ServerName,
 	room_id: &RoomId,
 	event_id: &EventId,
 	budget: &Arc<RemoteHistoryBudget>,
@@ -1273,12 +1281,19 @@ async fn materialize_remote_history_limited(
 		if self.get_pdu(prev_id).is_err() {
 			let _ = Box::pin(self.get_remote_pdu_limited(room_id, prev_id, budget)).await;
 		} else {
-			Box::pin(self.materialize_remote_history_limited(room_id, prev_id, budget)).await?;
+			// The event may well be allowed even if one before it is not.
+			if let Err(e) = Box::pin(
+				self.materialize_remote_history_limited(origin, room_id, prev_id, budget),
+			)
+			.await
+			{
+				debug!("Not adding {prev_id} to the history of {room_id}: {e}");
+			}
 		}
 	}
 
 	if self.get_pdu_id(event_id).await.is_err() {
-		self.promote_outlier(room_id, event_id).await?;
+		self.promote_fetched(origin, room_id, event_id).await?;
 	}
 
 	Ok(())
@@ -1319,6 +1334,10 @@ pub async fn backfill_pdu(
 		info!(target: "backfill_debug", %event_id, "backfill_pdu: already in timeline (pre-lock check), skipping");
 		return Ok(());
 	}
+
+	// An event which was not allowed anymore when it arrived does not become part of
+	// the history by arriving again. See also `promote_outlier_batch`.
+	self.refuse_soft_failed(&event_id)?;
 
 	// Backfill events come from a trusted /backfill response. We still need
 	// auth validation, but backfill can recover missing auth context via the
@@ -1418,6 +1437,8 @@ pub async fn backfill_pdu(
 		);
 		return Ok(());
 	}
+	// It may just have been sent, as the federation lock is not held anymore.
+	self.refuse_soft_failed(&event_id)?;
 	// An administrator may remove the validated outlier while state
 	// association is running. Do not resurrect it from this in-flight backfill.
 	match self.get_event_metadata(&event_id).await {
@@ -1483,9 +1504,38 @@ pub async fn backfill_pdu(
 	Ok(())
 }
 
+#[implement(super::Service)]
+fn refuse_soft_failed(&self, event_id: &EventId) -> Result {
+	if self.services.pdu_metadata.is_event_soft_failed(event_id)? {
+		return Err!(Request(InvalidParam("Event has been soft failed")));
+	}
+
+	Ok(())
+}
+
+/// Places an outlier which was fetched by itself in the history of its room, given
+/// that the state before it allows it.
+#[implement(super::Service)]
+async fn promote_fetched(
+	&self,
+	origin: &ServerName,
+	room_id: &RoomId,
+	event_id: &EventId,
+) -> Result<PromoteOutlierOutcome> {
+	let metadata = &self.services.pdu_metadata;
+	if metadata.is_event_rejected(event_id)? || metadata.is_event_soft_failed(event_id)? {
+		return Ok(PromoteOutlierOutcome::Skipped);
+	}
+
+	let pdu = self.get_pdu_in_room(room_id, event_id)?;
+	self.associate_resolved_state(room_id, &pdu, origin).await?;
+	self.promote_outlier(room_id, event_id).await
+}
+
 /// Promote an outlier event into the visible timeline as a Normal PDU.
 /// This skips all auth checks — the caller is responsible for ensuring
-/// the event is valid (e.g. it came from a send_join response).
+/// the event is valid (e.g. it came from a send_join response). See
+/// [`Self::promote_fetched`] for events of which that is not known.
 #[implement(super::Service)]
 pub async fn promote_outlier(
 	&self,
@@ -1659,7 +1709,17 @@ pub async fn promote_outlier_batch<'a>(
 		return Ok(PromoteOutlierOutcome::Skipped);
 	}
 
-	self.associate_current_state(room_id, event_id).await?;
+	// The state of today is not that of the event, and nothing may rely on it. It
+	// only serves to show the state which came with joining a room.
+	if self
+		.services
+		.state_accessor
+		.pdu_roothandle_after_event(event_id)
+		.await
+		.is_err()
+	{
+		self.associate_current_state(room_id, event_id).await?;
+	}
 	self.db
 		.append_pdu_batch(batch, &pdu_id, &pdu, &value, pdu_id.pdu_count())
 		.await?;
@@ -1756,30 +1816,14 @@ async fn associate_resolved_state(
 
 	// Resolve the state-at-event purely from the event's own `prev_events`
 	// (never folding in the room's current live tip -- this is historical
-	// data). Must run before acquiring any state.mutex guard for this room:
-	// resolution can perform federation I/O and thousands of short-ID
-	// lookups.
-	let state_at_event = if pdu.prev_events().count() == 1 {
-		self.services
-			.event_handler
-			.state_at_incoming_degree_one(pdu, room_id)
-			.await?
-	} else {
-		self.services
-			.event_handler
-			.state_at_incoming_resolved(pdu, room_id, &room_version_id)
-			.await?
-	};
-
-	let state_at_event = match state_at_event {
-		| Some(state) => state,
-		| None => self
-			.services
-			.event_handler
-			.fetch_state(origin, &create_event, room_id, pdu.event_id(), false)
-			.await?
-			.ok_or_else(|| err!("Could not resolve state at backfilled event"))?,
-	};
+	// data), and check that it allows the event. Must run before acquiring any
+	// state.mutex guard for this room: resolution can perform federation I/O and
+	// thousands of short-ID lookups.
+	let state_at_event = self
+		.services
+		.event_handler
+		.verified_state_before(origin, &create_event, room_id, &room_version_id, pdu)
+		.await?;
 
 	// The stored per-event root is the state *after* the event (see
 	// `pdu_roothandle_after_event`), so a state event must include its own

@@ -6,18 +6,24 @@ use std::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
+	time::{Duration, SystemTime},
 };
 
 use conduwuit::{
 	Server,
 	config::{Config, RawConfig},
 	log::{Log, LogLevelReloadHandles, capture::State as CaptureState},
-	matrix::pdu::{PduBuilder, PduCount},
+	matrix::{
+		event::gen_event_id,
+		pdu::{PduBuilder, PduCount},
+	},
 };
-use conduwuit_service::Services;
+use conduwuit_service::{Services, server_keys::FetchSource};
 use slipstream::{
-	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
-	UserId, codec,
+	CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId,
+	OwnedServerName, OwnedUserId, RoomId, RoomVersionId, UserId,
+	api::federation::discovery::{ServerSigningKeys, VerifyKey},
+	codec,
 	events::{
 		TimelineEventType,
 		room::{
@@ -28,12 +34,24 @@ use slipstream::{
 			power_levels::RoomPowerLevelsEventContent,
 		},
 	},
-	sswire::{Raw, RawJsonValue},
+	signatures::{Ed25519KeyPair, hash_and_sign_event, sign_json},
+	sswire::{Base64, Raw, RawJsonValue},
 };
 
 use crate::Ruma;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct RemoteServer {
+	pub(crate) name: OwnedServerName,
+	keypair: Ed25519KeyPair,
+}
+
+impl RemoteServer {
+	pub(crate) fn user(&self, localpart: &str) -> OwnedUserId {
+		OwnedUserId::parse(format!("@{localpart}:{}", self.name)).unwrap()
+	}
+}
 
 pub(crate) struct TestServices {
 	pub(crate) services: Arc<Services>,
@@ -184,9 +202,8 @@ impl TestServices {
 		event_id
 	}
 
-	/// Places an outlier in the timeline, as happens to events which are fetched
-	/// one by one or which come with joining a room. This gives them the state
-	/// that the room has now.
+	/// Places an outlier in the timeline, as happens to events which come with
+	/// joining a room. This gives them the state that the room has now.
 	pub(crate) async fn promote(&self, room_id: &RoomId, event_id: &EventId) {
 		let timeline = &self.services.rooms.timeline;
 		timeline.promote_outlier(room_id, event_id).await.unwrap();
@@ -293,6 +310,95 @@ impl TestServices {
 			.await
 			.unwrap();
 		(event.event_id, json)
+	}
+
+	/// Another server, whose signing key is known already.
+	pub(crate) async fn remote_server(&self, name: &str) -> RemoteServer {
+		let name = OwnedServerName::parse(name).unwrap();
+		let keypair =
+			Ed25519KeyPair::from_der(&Ed25519KeyPair::generate().unwrap(), "remote".to_owned())
+				.unwrap();
+		let mut keys = ServerSigningKeys::new(
+			name.clone(),
+			MilliSecondsSinceUnixEpoch::from_system_time(
+				SystemTime::now()
+					.checked_add(Duration::from_hours(24))
+					.unwrap(),
+			)
+			.unwrap(),
+		);
+		keys.verify_keys.insert(
+			"ed25519:remote".try_into().unwrap(),
+			VerifyKey::new(Base64::new(keypair.public_key().to_vec())),
+		);
+		let mut keys = codec::from_value(&codec::to_value(&keys)).unwrap();
+		sign_json(name.as_str(), &keypair, &mut keys).unwrap();
+		self.services
+			.server_keys
+			.add_signing_keys(&Raw::from_value(&keys), FetchSource::Direct)
+			.await
+			.unwrap();
+
+		RemoteServer { name, keypair }
+	}
+
+	/// Receives an event which a user of another server sends to the room as it is
+	/// now.
+	pub(crate) async fn receive_from(
+		&self,
+		server: &RemoteServer,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> OwnedEventId {
+		let json = self.draft(sender, room_id, builder).await;
+		let (_, json) = self.sign_as(server, room_id, json).await;
+		self.receive(&json).await
+	}
+
+	/// An event which follows on the room as it is now, for another server to sign
+	/// once it is as they want it to be. See [`Self::sign_as`].
+	pub(crate) async fn draft(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> CanonicalJsonObject {
+		let rooms = &self.services.rooms;
+		let state_lock = rooms.state.mutex.lock(room_id).await;
+		let (_, mut json) = rooms
+			.timeline
+			.create_event(builder, sender, Some(room_id), &state_lock)
+			.await
+			.unwrap();
+		for key in ["event_id", "hashes", "signatures", "unsigned"] {
+			json.remove(key);
+		}
+		json
+	}
+
+	pub(crate) async fn sign_as(
+		&self,
+		server: &RemoteServer,
+		room_id: &RoomId,
+		mut json: CanonicalJsonObject,
+	) -> (OwnedEventId, RawJsonValue) {
+		let room_version = self
+			.services
+			.rooms
+			.state
+			.get_room_version(room_id)
+			.await
+			.unwrap();
+		hash_and_sign_event(server.name.as_str(), &server.keypair, &mut json, &room_version)
+			.unwrap();
+		let event_id = gen_event_id(&json, &room_version).unwrap();
+		let json = self
+			.services
+			.sending
+			.convert_to_outgoing_federation_event(json)
+			.await;
+		(event_id, json)
 	}
 
 	pub(crate) async fn redact(&self, sender: &UserId, room_id: &RoomId, event_id: &EventId) {
