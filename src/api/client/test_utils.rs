@@ -28,7 +28,7 @@ use slipstream::{
 			power_levels::RoomPowerLevelsEventContent,
 		},
 	},
-	sswire::Raw,
+	sswire::{Raw, RawJsonValue},
 };
 
 use crate::Ruma;
@@ -200,6 +200,56 @@ impl TestServices {
 				.unwrap(),
 			..Default::default()
 		}
+	}
+
+	pub(crate) fn topic(topic: &str) -> PduBuilder {
+		PduBuilder {
+			event_type: TimelineEventType::RoomTopic,
+			content: Raw::from_json_string(format!(r#"{{"topic":"{topic}"}}"#)).unwrap(),
+			state_key: Some(String::new().into()),
+			..Default::default()
+		}
+	}
+
+	/// An event which follows on the room as it is now, to be received later. See
+	/// [`Self::receive`].
+	pub(crate) async fn delayed(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> RawJsonValue {
+		let (_, json) = self.unsent(sender, room_id, builder).await;
+		self.services
+			.sending
+			.convert_to_outgoing_federation_event(json)
+			.await
+	}
+
+	/// Receives an event from another server.
+	pub(crate) async fn receive(&self, event: &RawJsonValue) -> OwnedEventId {
+		let event_handler = &self.services.rooms.event_handler;
+		let (room_id, event_id, json) = event_handler.parse_incoming_pdu(event).await.unwrap();
+		let room_version = self
+			.services
+			.rooms
+			.state
+			.get_room_version(&room_id)
+			.await
+			.unwrap();
+		event_handler
+			.handle_incoming_pdu(
+				self.services.globals.server_name(),
+				&room_id,
+				&event_id,
+				json,
+				true,
+				&room_version,
+			)
+			.await
+			.unwrap()
+			.expect("the event is in the timeline");
+		event_id
 	}
 
 	async fn unsent(

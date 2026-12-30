@@ -1222,7 +1222,153 @@ pub(super) fn calculate_joined_since_last_sync(
 
 #[cfg(test)]
 mod tests {
+	use std::time::{Duration, SystemTime};
+
+	use conduwuit::matrix::pdu::PduBuilder;
+	use slipstream::{
+		MilliSecondsSinceUnixEpoch, OwnedDeviceId,
+		events::room::{history_visibility::HistoryVisibility, join_rules::JoinRule},
+		filter::FilterDefinition,
+	};
+
 	use super::*;
+	use crate::client::test_utils::TestServices;
+
+	struct Synced {
+		/// The event IDs in the timeline and the state of a room.
+		timeline: Vec<OwnedEventId>,
+		state: Vec<OwnedEventId>,
+		limited: bool,
+		prev_batch: Option<String>,
+	}
+
+	impl Synced {
+		fn contains(&self, event: &OwnedEventId) -> bool {
+			self.timeline.contains(event) || self.state.contains(event)
+		}
+	}
+
+	async fn sync_room(
+		test: &TestServices,
+		user: &UserId,
+		room: &RoomId,
+		since: u64,
+	) -> Option<Synced> {
+		let (room, ..) = load_joined_room(
+			&test.services,
+			SyncContext {
+				syncing_user: user,
+				syncing_device: &OwnedDeviceId::parse("DEVICE").unwrap(),
+				last_sync_end_count: (since != 0).then_some(since),
+				current_count: test.services.globals.current_count().unwrap(),
+				full_state: false,
+				filter: &FilterDefinition::default(),
+				use_state_after: false,
+				redelivered_since: None,
+			},
+			room.to_owned(),
+		)
+		.await
+		.unwrap();
+
+		Some(Synced {
+			timeline: room
+				.timeline
+				.events
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect(),
+			state: room
+				.state
+				.events
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect(),
+			limited: room.timeline.limited,
+			prev_batch: room.timeline.prev_batch,
+		})
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn nothing_from_before_the_user_joined_is_synced() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let bob = test.user("bob").await;
+		let room = test.room(&alice, JoinRule::Public).await;
+		let count = || test.services.globals.current_count().unwrap();
+		let topic = async |topic| test.append(&alice, &room, TestServices::topic(topic)).await;
+
+		test.history_visibility(&alice, &room, HistoryVisibility::Joined)
+			.await;
+		let before = [test.message(&alice, &room).await, topic("first").await];
+		// More than fit in the timeline.
+		let mut late = Vec::new();
+		for _ in 0..21 {
+			late.push(
+				test.delayed(&alice, &room, TestServices::text("late"))
+					.await,
+			);
+		}
+		// The later of two topics applies, whenever it arrives.
+		let late_topic = test
+			.delayed(&alice, &room, PduBuilder {
+				timestamp: MilliSecondsSinceUnixEpoch::from_system_time(
+					SystemTime::now()
+						.checked_add(Duration::from_secs(60))
+						.unwrap(),
+				),
+				..TestServices::topic("late")
+			})
+			.await;
+		let second = topic("second").await;
+		let invite = test
+			.membership(&alice, &bob, &room, MembershipState::Invite)
+			.await;
+		test.membership(&bob, &bob, &room, MembershipState::Join)
+			.await;
+		let seen = test.message(&alice, &room).await;
+
+		let synced = sync_room(&test, &bob, &room, 0).await.unwrap();
+		assert!(synced.timeline.contains(&seen) && synced.timeline.contains(&invite));
+		assert!(before.iter().all(|event| !synced.contains(event)));
+		assert!(synced.contains(&second), "the topic still applies");
+
+		// The same goes for what happened while he was gone.
+		let since = count();
+		test.membership(&bob, &bob, &room, MembershipState::Leave)
+			.await;
+		let gone = test.message(&alice, &room).await;
+		let third = topic("third").await;
+		test.membership(&bob, &bob, &room, MembershipState::Join)
+			.await;
+		let seen = test.message(&alice, &room).await;
+		let synced = sync_room(&test, &bob, &room, since).await.unwrap();
+		assert!(synced.timeline.contains(&seen) && !synced.contains(&gone));
+		assert!(synced.contains(&third), "the topic still applies");
+
+		// And for what was sent before he joined, but only arrives now.
+		let since = count();
+		let mut hidden = Vec::new();
+		for event in &late {
+			hidden.push(test.receive(event).await);
+		}
+		let synced = sync_room(&test, &bob, &room, since).await.unwrap();
+		assert!(hidden.iter().all(|event| !synced.contains(event)));
+		assert!(synced.limited && synced.prev_batch.is_some());
+
+		let since = count();
+		let late_topic = test.receive(&late_topic).await;
+		let current = test
+			.services
+			.rooms
+			.state_accessor
+			.room_state_get_id(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current, late_topic, "the late topic is the one that applies");
+		let synced = sync_room(&test, &bob, &room, since).await.unwrap();
+		assert!(synced.contains(&late_topic));
+	}
 
 	#[test]
 	fn test_joined_since_last_sync_idle_room_joined_before() {
