@@ -145,7 +145,7 @@ pub async fn user_can_see_event(
 	}
 
 	let (visibility, membership) =
-		match Box::pin(self.pdu_roothandle_before_event(event_id)).await {
+		match Box::pin(self.recorded_state_before(room_id, &event)).await {
 			| Ok(root_handle) => (
 				Box::pin(self.history_visibility_before(room_id, &event, &root_handle)).await,
 				Box::pin(self.membership_before(room_id, &event, &root_handle, user_id)).await,
@@ -194,6 +194,31 @@ pub async fn user_can_see_event(
 			seen
 		},
 	}
+}
+
+/// What is on record about the state before an event, for telling who could see it.
+///
+/// The state events which come with joining a room have no state of their own. The
+/// state of today takes its place, of which only that counts which is older than the
+/// event, see [`Self::state_event_before`]. This is never used to allow an event.
+#[implement(super::Service)]
+pub(super) async fn recorded_state_before(
+	&self,
+	room_id: &RoomId,
+	event: &Pdu,
+) -> Result<rezzy::hamt::RootHandle> {
+	let missing = match self.pdu_roothandle_before_event(&event.event_id).await {
+		| Err(e) if e.is_not_found() => e,
+		| result => return result,
+	};
+	if !matches!(
+		self.services.timeline.get_pdu_count(&event.event_id).await,
+		Ok(PduCount::Backfilled(_))
+	) {
+		return Err(missing);
+	}
+
+	self.services.state.get_room_state_hamt(room_id).await
 }
 
 /// The history visibility in the state before an event, which is `shared` unless
@@ -301,7 +326,7 @@ async fn state_event_before(
 /// Whether an event was received as it was sent, so that the state before it is
 /// what this server worked out at the time. Others came to it as history.
 #[implement(super::Service)]
-pub(super) async fn received_live(&self, event_id: &EventId) -> bool {
+pub(crate) async fn received_live(&self, event_id: &EventId) -> bool {
 	matches!(self.services.timeline.get_pdu_count(event_id).await, Ok(PduCount::Normal(_)))
 }
 

@@ -52,7 +52,7 @@ pub async fn server_can_see_event(
 		return true;
 	}
 
-	let root_handle = Box::pin(self.pdu_roothandle_before_event(&event_id))
+	let root_handle = Box::pin(self.recorded_state_before(&room_id, &event))
 		.await
 		.ok();
 	let visibility = match &root_handle {

@@ -1532,7 +1532,7 @@ async fn promote_fetched(
 	self.promote_outlier(room_id, event_id).await
 }
 
-/// Promote an outlier event into the visible timeline as a Normal PDU.
+/// Promote a validated outlier into the backfilled timeline.
 /// This skips all auth checks — the caller is responsible for ensuring
 /// the event is valid (e.g. it came from a send_join response). See
 /// [`Self::promote_fetched`] for events of which that is not known.
@@ -1709,17 +1709,8 @@ pub async fn promote_outlier_batch<'a>(
 		return Ok(PromoteOutlierOutcome::Skipped);
 	}
 
-	// The state of today is not that of the event, and nothing may rely on it. It
-	// only serves to show the state which came with joining a room.
-	if self
-		.services
-		.state_accessor
-		.pdu_roothandle_after_event(event_id)
-		.await
-		.is_err()
-	{
-		self.associate_current_state(room_id, event_id).await?;
-	}
+	// A join can supply an event without its historical state. Leave its root
+	// absent so descendants must recover that state from its own predecessors.
 	self.db
 		.append_pdu_batch(batch, &pdu_id, &pdu, &value, pdu_id.pdu_count())
 		.await?;
@@ -1848,16 +1839,6 @@ async fn associate_resolved_state(
 	self.services
 		.state
 		.set_event_roothandle_with_nodes(room_id, pdu.event_id(), &root_handle, &pending_nodes)
-		.await?;
-	Ok(())
-}
-
-#[implement(super::Service)]
-async fn associate_current_state(&self, room_id: &RoomId, event_id: &EventId) -> Result<()> {
-	let root_handle = self.services.state.get_room_state_hamt(room_id).await?;
-	self.services
-		.state
-		.set_event_roothandle(room_id, event_id, &root_handle)
 		.await?;
 	Ok(())
 }

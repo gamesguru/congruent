@@ -196,11 +196,23 @@ pub(super) async fn load_left_room(
 
 				// `pdu_roothandle_after_event` resolves the state *after* a PDU, so the
 				// leave event's own root includes `leave_membership_event`.
-				let leave_root_handle = services
+				let leave_root_handle = match services
 					.rooms
 					.state_accessor
 					.pdu_roothandle_after_event(&leave_membership_event.event_id)
-					.await?;
+					.await
+				{
+					| Ok(root_handle) => root_handle,
+					// It came with someone else joining the room later on.
+					| Err(e) if e.is_not_found() => {
+						return Ok((
+							TimelinePdus::default(),
+							vec![leave_membership_event.clone()],
+							None,
+						));
+					},
+					| Err(e) => return Err(e),
+				};
 
 				// If their latest membership is not what ended their stay, they were already
 				// out of the room or never got in: this is a ban after a leave, or a declined

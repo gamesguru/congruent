@@ -98,6 +98,18 @@ where
 					.await?
 			};
 
+			let state = if state.is_none() {
+				self.recover_promoted_state(
+					&incoming_pdu,
+					room_id,
+					&room_version_id,
+					create_event,
+				)
+				.await?
+			} else {
+				state
+			};
+
 			// A snapshot reused from a predecessor can predate the room's full
 			// state: a predecessor promoted from a partial-state join keeps a
 			// snapshot without any members. Judging this event against it would
@@ -224,8 +236,19 @@ where
 		.await?;
 
 	let (state_at_incoming_event, was_recovered) = state_at_incoming_event;
-	let state_at_incoming_event =
-		state_at_incoming_event.expect("we always set this to some above");
+	let state_at_incoming_event = state_at_incoming_event
+		.ok_or_else(|| err!("Could not resolve state at incoming event"))?;
+	let (state_at_incoming_event, locally_known) = self
+		.proven_state(
+			&incoming_pdu,
+			room_id,
+			&room_version_id,
+			create_event,
+			state_at_incoming_event,
+			was_recovered,
+			is_timeline_event,
+		)
+		.await?;
 
 	// Diagnostic: record which state the auth check below will see. The sender's
 	// membership is looked up by its canonical short key; a state map that holds
@@ -283,7 +306,7 @@ where
 	let partial_auth_events: Vec<PduEvent> = if partial_room {
 		let mut v = Vec::new();
 		for id in incoming_pdu.auth_events() {
-			if let Ok(pdu) = self.services.timeline.get_pdu(id) {
+			if let Ok(pdu) = self.services.timeline.get_pdu_in_room(room_id, id) {
 				// A rejected (including pre-persisted/pending) event has no
 				// validated auth verdict and must not be trusted as auth context.
 				if self.services.pdu_metadata.is_event_rejected(id)? {
@@ -318,7 +341,10 @@ where
 		let from_state = async {
 			let shortstatekey = self.services.short.get_shortstatekey(&k, &s).await.ok()?;
 			let event_id = state_fetch_state.get(&shortstatekey)?;
-			self.services.timeline.get_pdu(event_id).ok()
+			self.services
+				.timeline
+				.get_pdu_in_room(room_id, event_id)
+				.ok()
 		}
 		.await;
 		from_state.or_else(|| {
@@ -349,9 +375,12 @@ where
 	if !auth_check {
 		// Later events that name this one as a predecessor take the state from
 		// before it; that only works if it is known to be rejected.
-		self.services
-			.pdu_metadata
-			.mark_event_rejected(incoming_pdu.event_id(), RejectionCode::AuthCheckFailed.tag())?;
+		if locally_known {
+			self.services.pdu_metadata.mark_event_rejected(
+				incoming_pdu.event_id(),
+				RejectionCode::AuthCheckFailed.tag(),
+			)?;
+		}
 		return Err!(Request(Forbidden("Event has failed auth check with state at the event.")));
 	}
 

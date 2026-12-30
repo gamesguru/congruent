@@ -203,7 +203,7 @@ impl TestServices {
 	}
 
 	/// Places an outlier in the timeline, as happens to events which come with
-	/// joining a room. This gives them the state that the room has now.
+	/// joining a room. No historical state is supplied with the event.
 	pub(crate) async fn promote(&self, room_id: &RoomId, event_id: &EventId) {
 		let timeline = &self.services.rooms.timeline;
 		timeline.promote_outlier(room_id, event_id).await.unwrap();
