@@ -1,0 +1,144 @@
+//! Throwaway services and rooms for client route tests.
+
+use std::{
+	path::PathBuf,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+};
+
+use conduwuit::{
+	Server,
+	config::{Config, RawConfig},
+	log::{Log, LogLevelReloadHandles, capture::State as CaptureState},
+	matrix::pdu::PduBuilder,
+};
+use conduwuit_service::Services;
+use slipstream::{
+	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
+	events::{
+		room::{
+			create::RoomCreateEventContent,
+			join_rules::{AllowRule, JoinRule, RestrictedRule, RoomJoinRulesEventContent},
+			member::{MembershipState, RoomMemberEventContent},
+			power_levels::RoomPowerLevelsEventContent,
+		},
+	},
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct TestServices {
+	pub(crate) services: Arc<Services>,
+	path: PathBuf,
+}
+
+impl Drop for TestServices {
+	fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); }
+}
+
+impl TestServices {
+	pub(crate) fn new() -> Self {
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let path = std::env::temp_dir().join(format!(
+			"conduwuit-client-test-{}-{}",
+			std::process::id(),
+			COUNTER.fetch_add(1, Ordering::Relaxed)
+		));
+		let raw = RawConfig::from_toml(&format!(
+			"server_name = \"test.conduwuit.local\"\ndatabase_path = \"{}\"",
+			path.to_string_lossy().replace('\\', "/")
+		))
+		.expect("test config parses");
+		let config = Config::new(&raw).expect("test config is valid");
+		let server = Arc::new(Server::new(config, None::<&()>, Log {
+			reload: LogLevelReloadHandles,
+			capture: Arc::new(CaptureState::new()),
+		}));
+		let services = Services::build(server).expect("services build");
+
+		Self { services, path }
+	}
+
+	pub(crate) async fn user(&self, localpart: &str) -> OwnedUserId {
+		let user = OwnedUserId::parse(format!("@{localpart}:test.conduwuit.local")).unwrap();
+		// Accounts without a password are treated as guests, who may not join rooms.
+		self.services
+			.users
+			.create(&user, Some("password"), None)
+			.await
+			.unwrap();
+		user
+	}
+
+	/// Creates a room which `creator` has joined.
+	pub(crate) async fn room(&self, creator: &UserId, join_rule: JoinRule) -> OwnedRoomId {
+		let room_id = OwnedRoomId::new_v1(self.services.globals.server_name());
+		self.services
+			.rooms
+			.short
+			.get_or_create_shortroomid(&room_id)
+			.await;
+
+		let mut power_levels = RoomPowerLevelsEventContent::new();
+		power_levels
+			.users
+			.insert(creator.to_owned(), slipstream::int!(100));
+
+		for builder in [
+			PduBuilder::state(String::new(), &RoomCreateEventContent {
+				federate: true,
+				predecessor: None,
+				room_version: RoomVersionId::V11,
+				..RoomCreateEventContent::new_v11()
+			}),
+			PduBuilder::state(
+				creator.to_string(),
+				&RoomMemberEventContent::new(MembershipState::Join),
+			),
+			PduBuilder::state(String::new(), &power_levels),
+			PduBuilder::state(String::new(), &RoomJoinRulesEventContent::new(join_rule)),
+		] {
+			self.append(creator, &room_id, builder).await;
+		}
+
+		room_id
+	}
+
+	/// Creates a room that only members of another, otherwise empty room may
+	/// join.
+	pub(crate) async fn restricted_room(&self, creator: &UserId) -> OwnedRoomId {
+		let allowed = self.room(creator, JoinRule::Invite).await;
+		self.room(
+			creator,
+			JoinRule::Restricted(RestrictedRule {
+				allow: vec![AllowRule::room_membership(allowed)],
+			}),
+		)
+		.await
+	}
+
+	pub(crate) async fn is_joined(&self, user: &UserId, room_id: &RoomId) -> bool {
+		self.services
+			.rooms
+			.state_cache
+			.is_joined(user, room_id)
+			.await
+	}
+
+	async fn append(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> OwnedEventId {
+		let state_lock = self.services.rooms.state.mutex.lock(room_id).await;
+		self.services
+			.rooms
+			.timeline
+			.build_and_append_pdu(builder, sender, Some(room_id), &state_lock)
+			.await
+			.expect("event is appended")
+	}
+}

@@ -17,7 +17,6 @@ use slipstream::{
 			create::RoomCreateEventContent,
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{JoinRule, RoomJoinRulesEventContent},
-			member::{MembershipState, RoomMemberEventContent},
 			server_acl::RoomServerAclEventContent,
 		},
 	},
@@ -509,110 +508,12 @@ async fn allowed_to_send_state_event(
 				},
 			}
 		},
-		| StateEventType::RoomMember => {
-			// Try strict deserialization first; if it fails due to an invalid
-			// join_authorised_via_users_server value (e.g. "unused"), strip
-			// the field and retry — the spec says servers should ignore this
-			// field on join->join transitions.
-			let membership_result = json.deserialize_as::<RoomMemberEventContent>();
-			let mut membership_content = match membership_result {
-				| Ok(content) => content,
-				| Err(e) => {
-					let is_join_to_join = match UserId::parse(state_key) {
-						| Ok(uid) => services.rooms.state_cache.is_joined(&uid, room_id).await,
-						| Err(_) => false,
-					};
-
-					info!(
-						%room_id,
-						state_key,
-						is_join_to_join,
-						"membership PUT: strict parse failed ({e})"
-					);
-					if !is_join_to_join {
-						return Err!(Request(BadJson(
-							"Membership content must have a valid JSON body with at least a \
-							 valid membership state: {e}"
-						)));
-					}
-
-					// Attempt lenient parse: strip the offending field and retry
-					let mut raw_value: slipstream::json::Value =
-						slipstream::codec::from_str(json.get()).map_err(|err| {
-							err!(Request(BadJson(
-								"Membership content must have a valid JSON body with at least a \
-								 valid membership state: {err}"
-							)))
-						})?;
-
-					if let Some(obj) = raw_value.as_object_mut() {
-						obj.remove("join_authorised_via_users_server");
-					}
-
-					let content =
-						slipstream::codec::from_value::<RoomMemberEventContent>(&raw_value)
-							.map_err(|err| {
-								err!(Request(BadJson(
-									"Membership content must have a valid JSON body with at \
-									 least a valid membership state: {err}"
-								)))
-							})?;
-
-					*json = Raw::<AnyStateEventContent>::from_value(&raw_value);
-					content
-				},
-			};
-
-			{
-				let Ok(state_key) = UserId::parse(state_key) else {
-					return Err!(Request(BadJson(
-						"Membership event has invalid or non-existent state key"
-					)));
-				};
-
-				if let Some(authorising_user) =
-					membership_content.join_authorized_via_users_server
-				{
-					// join_authorized_via_users_server must be thrown away, if user is already a
-					// member of the room.
-					if services
-						.rooms
-						.state_cache
-						.is_joined(&state_key, room_id)
-						.await
-					{
-						membership_content.join_authorized_via_users_server = None;
-						*json = Raw::<AnyStateEventContent>::from_value(&membership_content);
-						return Ok(());
-					}
-
-					if membership_content.membership != MembershipState::Join {
-						return Err!(Request(BadJson(
-							"join_authorised_via_users_server is only for member joins"
-						)));
-					}
-
-					if !services.globals.user_is_local(&authorising_user) {
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} does not belong to this \
-							 homeserver"
-						)));
-					}
-
-					if !services
-						.rooms
-						.state_cache
-						.is_joined(&authorising_user, room_id)
-						.await
-					{
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} is not in the room, they \
-							 cannot authorise the join."
-						)));
-					}
-				}
-			}
-		},
+		| StateEventType::RoomMember =>
+			services
+				.rooms
+				.timeline
+				.check_client_member_content(room_id, state_key, json)
+				.await?,
 		| StateEventType::RoomPowerLevels => {
 			// In v12 rooms, creators must not appear in the power levels users map
 			let room_create = services

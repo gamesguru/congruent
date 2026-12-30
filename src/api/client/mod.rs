@@ -33,6 +33,8 @@ pub(super) mod state;
 pub(super) mod synapse_admin;
 pub(super) mod sync;
 pub(super) mod tag;
+#[cfg(test)]
+mod test_utils;
 pub(super) mod thirdparty;
 pub(super) mod threads;
 pub(super) mod to_device;
