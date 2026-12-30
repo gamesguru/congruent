@@ -913,6 +913,33 @@ async fn rooms_go_on_at_the_greatest_depth() {
 	}
 }
 
+/// Depths stop growing at some point, and then no longer tell what came first.
+#[conduwuit_macros::async_test]
+async fn the_greatest_depth_proves_nothing() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	test.history_visibility(&alice, &room, HistoryVisibility::Joined)
+		.await;
+	test.reach_greatest_depth(&alice, &room).await;
+	let before = test
+		.outlier(&alice, &room, TestServices::text("before"))
+		.await;
+	let join = test
+		.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	let after = test.message(&alice, &room).await;
+	test.promote(&room, &before).await;
+
+	for event in [&before, &join, &after] {
+		let event = test.services.rooms.timeline.get_pdu(event).unwrap();
+		assert_eq!(event.depth, 9_007_199_254_740_991);
+	}
+	assert!(!sees(&test, &bob, &room, &before).await);
+	assert!(sees(&test, &bob, &room, &after).await);
+}
+
 /// Joining a room elsewhere starts with its state, which is mostly older than
 /// its history visibility.
 #[conduwuit_macros::async_test]

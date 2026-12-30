@@ -191,8 +191,9 @@ async fn load_timeline(
 	}
 
 	// 5b. Leave out what the user may not see, such as events from before they
-	// joined. This comes after everything which depends on where the window begins,
-	// as the client can skip over these in the same way when it paginates.
+	// joined. The window has been decided by now, as the client can skip over these in
+	// the same way when it paginates. They must not count as a gap in what is left,
+	// so this comes before looking for one.
 	pdus = pdus
 		.into_iter()
 		.stream()

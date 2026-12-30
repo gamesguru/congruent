@@ -273,12 +273,12 @@ async fn state_event_before(
 		.timeline
 		.get_pdu_in_room(room_id, state_event_id)?;
 
-	// The state before a merge event includes the event itself, and depths no longer
-	// grow once they reach the maximum. Events which were received as they were sent
-	// always have their own state, so that a wrong depth does not hide them.
+	// The state before a merge event includes the event itself. Events which were
+	// received as they were sent always have their own state, so that a wrong depth
+	// does not hide them. Of others with the same depth, the order is not known, such
+	// as when a room has reached the greatest depth.
 	if state_event.depth < event.depth
 		|| state_event.event_id == event.event_id
-		|| event.depth == UInt::MAX
 		|| matches!(
 			self.services.timeline.get_pdu_count(&event.event_id).await,
 			Ok(PduCount::Normal(_))
