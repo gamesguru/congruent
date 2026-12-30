@@ -8,6 +8,8 @@ pub(super) mod capabilities;
 pub(super) mod context;
 pub(super) mod dehydrated_device;
 pub(super) mod delayed_events;
+#[cfg(test)]
+mod departed_tests;
 pub(super) mod device;
 pub(super) mod directory;
 pub(super) mod filter;

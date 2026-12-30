@@ -21,6 +21,7 @@ use slipstream::{
 		TimelineEventType,
 		room::{
 			create::RoomCreateEventContent,
+			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{AllowRule, JoinRule, RestrictedRule, RoomJoinRulesEventContent},
 			member::{MembershipState, RoomMemberEventContent},
 			power_levels::RoomPowerLevelsEventContent,
@@ -28,6 +29,8 @@ use slipstream::{
 	},
 	sswire::Raw,
 };
+
+use crate::Ruma;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +44,9 @@ impl Drop for TestServices {
 }
 
 impl TestServices {
-	pub(crate) fn new() -> Self {
+	pub(crate) fn new() -> Self { Self::with_config("") }
+
+	pub(crate) fn with_config(extra: &str) -> Self {
 		let _ = rustls::crypto::ring::default_provider().install_default();
 		let path = std::env::temp_dir().join(format!(
 			"conduwuit-client-test-{}-{}",
@@ -49,7 +54,7 @@ impl TestServices {
 			COUNTER.fetch_add(1, Ordering::Relaxed)
 		));
 		let raw = RawConfig::from_toml(&format!(
-			"server_name = \"test.conduwuit.local\"\ndatabase_path = \"{}\"",
+			"server_name = \"test.conduwuit.local\"\ndatabase_path = \"{}\"\n{extra}",
 			path.to_string_lossy().replace('\\', "/")
 		))
 		.expect("test config parses");
@@ -139,7 +144,50 @@ impl TestServices {
 			.await
 	}
 
-	async fn append(
+	/// Changes the membership of `target`, which `sender` may be themselves.
+	pub(crate) async fn membership(
+		&self,
+		sender: &UserId,
+		target: &UserId,
+		room_id: &RoomId,
+		membership: MembershipState,
+	) -> OwnedEventId {
+		self.append(
+			sender,
+			room_id,
+			PduBuilder::state(target.to_string(), &RoomMemberEventContent::new(membership)),
+		)
+		.await
+	}
+
+	pub(crate) async fn history_visibility(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		visibility: HistoryVisibility,
+	) -> OwnedEventId {
+		self.append(
+			sender,
+			room_id,
+			PduBuilder::state(String::new(), &RoomHistoryVisibilityEventContent::new(visibility)),
+		)
+		.await
+	}
+
+	/// An authenticated request to a route.
+	pub(crate) fn request<T>(sender: &UserId, body: T) -> Ruma<T> {
+		Ruma {
+			body,
+			origin: None,
+			sender_user: Some(sender.to_owned()),
+			sender_device: None,
+			appservice_info: None,
+			json_body: None,
+			delay: None,
+		}
+	}
+
+	pub(crate) async fn append(
 		&self,
 		sender: &UserId,
 		room_id: &RoomId,

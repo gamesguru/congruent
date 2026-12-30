@@ -7,7 +7,6 @@ mod room_state;
 mod server_can;
 mod state;
 mod user_can;
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,6 +30,7 @@ use slipstream::{
 	},
 	room::RoomType,
 };
+pub use user_can::Departure;
 
 use crate::{Dep, rooms};
 

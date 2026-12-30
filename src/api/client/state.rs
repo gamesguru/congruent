@@ -1,11 +1,14 @@
 #[cfg(test)]
 mod tests;
 use conduwuit::{
-	Err, Result, RoomVersion, err, info,
+	Err, Pdu, Result, RoomVersion, err, info,
 	matrix::{Event, pdu::PduBuilder},
 	utils::BoolExt,
 };
-use conduwuit_service::{Services, rooms::state::root_handle_fingerprint};
+use conduwuit_service::{
+	Services,
+	rooms::{state::root_handle_fingerprint, state_accessor::Departure},
+};
 use futures::{FutureExt, TryStreamExt};
 use slipstream::{
 	MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
@@ -137,16 +140,12 @@ pub(crate) async fn get_state_events_route(
 	}
 
 	// For departed users, serve state frozen at the point they left
-	let leave_root = if !is_joined {
-		let root = leave_roothandle(&services, sender_user, room_id).await;
-		info!(
-			target: "membership_debug",
-			"/state: departed user {sender_user} in {room_id}, leave_root={:?}",
-			root.as_ref().map(root_handle_fingerprint)
-		);
-		root
-	} else {
+	let leave_root = if is_joined {
 		None
+	} else {
+		departed_state(&services, sender_user, room_id)
+			.await?
+			.map(|(root, _)| root)
 	};
 
 	let room_state: Vec<_> = if let Some(root) = leave_root {
@@ -203,26 +202,25 @@ pub(crate) async fn get_state_events_for_key_route(
 	}
 
 	// For departed users, look up state from the snapshot at departure
-	let event = if !is_joined {
-		if let Some(root) = leave_roothandle(&services, sender_user, room_id).await {
-			info!(
-				target: "membership_debug",
-				"/state/{}: departed user {sender_user} in {room_id}, using leave_root={:?}",
-				body.event_type,
-				Some(root_handle_fingerprint(&root))
-			);
-			services
-				.rooms
-				.state_accessor
-				.state_get_in_room_hamt(room_id, &root, &body.event_type, &body.state_key)
-				.await
-		} else {
-			services
-				.rooms
-				.state_accessor
-				.room_state_get(room_id, &body.event_type, &body.state_key)
-				.await
-		}
+	let leave_root = if is_joined {
+		None
+	} else {
+		departed_state(&services, sender_user, room_id)
+			.await
+			.map_err(|_| {
+				err!(Request(NotFound(debug_warn!(
+					"You don't have permission to view the room state."
+				))))
+			})?
+			.map(|(root, _)| root)
+	};
+
+	let event = if let Some(root) = leave_root {
+		services
+			.rooms
+			.state_accessor
+			.state_get_in_room_hamt(room_id, &root, &body.event_type, &body.state_key)
+			.await
 	} else {
 		services
 			.rooms
@@ -282,28 +280,42 @@ pub(crate) async fn get_state_events_for_empty_key_route(
 		.map_err(Into::into)
 }
 
-/// Get the shortstatehash for the state snapshot at the point when a user
-/// departed (left/banned) from a room. Returns None if the leave event
-/// can't be found or has no associated state snapshot.
-async fn leave_roothandle(
+/// The state of a room which a user who is not joined to it may read.
+///
+/// This is the state from just before they last left, along with the event which
+/// ended their membership. `None` stands for the current state, for users who
+/// have no such point in time but are allowed to see it regardless.
+pub(crate) async fn departed_state(
 	services: &Services,
 	user_id: &UserId,
 	room_id: &RoomId,
-) -> Option<rezzy::hamt::RootHandle> {
-	let leave_pdu = services
-		.rooms
-		.state_cache
-		.left_state(user_id, room_id)
-		.await
-		.ok()
-		.flatten()?;
+) -> Result<Option<(rezzy::hamt::RootHandle, Pdu)>> {
+	let state_accessor = &services.rooms.state_accessor;
 
-	services
-		.rooms
-		.state_accessor
-		.pdu_roothandle_before_event(leave_pdu.event_id())
+	if let Some(Departure { departed, .. }) =
+		state_accessor.last_departure(user_id, room_id).await
+	{
+		if let Ok(root) = state_accessor
+			.pdu_roothandle_before_event(departed.event_id())
+			.await
+		{
+			info!(
+				target: "membership_debug",
+				"departed user {user_id} in {room_id}, leave_root={:?}",
+				root_handle_fingerprint(&root)
+			);
+			return Ok(Some((root, departed)));
+		}
+	}
+
+	if state_accessor
+		.user_can_see_state_events(user_id, room_id)
 		.await
-		.ok()
+	{
+		return Ok(None);
+	}
+
+	Err!(Request(Forbidden("You don't have permission to view the room state.")))
 }
 
 async fn send_state_event_for_key_helper(
