@@ -25,6 +25,16 @@ pub async fn user_can_redact(
 ) -> Result<bool> {
 	let redacting_event = self.services.timeline.get_pdu(redacts);
 
+	// Power in this room says nothing about events in another. This is a refusal
+	// rather than an error so that callers soft-fail or skip the redaction instead
+	// of aborting the event they are processing.
+	if redacting_event
+		.as_ref()
+		.is_ok_and(|pdu| pdu.room_id_or_hash().as_deref() != Some(room_id))
+	{
+		return Ok(false);
+	}
+
 	if redacting_event
 		.as_ref()
 		.is_ok_and(|pdu| *pdu.kind() == TimelineEventType::RoomCreate)

@@ -1,4 +1,4 @@
-use conduwuit_core::{Result, err, implement, matrix::event::Event};
+use conduwuit_core::{Err, Result, err, implement, matrix::event::Event};
 use slipstream::EventId;
 
 /// Replace a PDU with the redacted form.
@@ -25,6 +25,12 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 	let room_id = pdu
 		.room_id_or_hash()
 		.ok_or_else(|| err!(Request(Forbidden("Event has no room_id"))))?;
+
+	if reason.room_id_or_hash().as_ref() != Some(&room_id) {
+		return Err!(Request(Forbidden(
+			"Cannot redact an event that belongs to a different room."
+		)));
+	}
 
 	let room_version = self.services.state.get_room_version(&room_id).await?;
 

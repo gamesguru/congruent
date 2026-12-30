@@ -2803,3 +2803,72 @@ async fn a_failed_rebuild_does_not_advance_the_database_version() {
 		.expect_err("a failed rebuild must fail the migration");
 	assert_eq!(services.globals.db.database_version().await, 22);
 }
+
+#[conduwuit_macros::async_test]
+async fn redaction_cannot_reach_into_another_room() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let attacker_room = room_id!("!attacker:test.conduwuit.local").to_owned();
+	let victim_room = room_id!("!victim:test.conduwuit.local").to_owned();
+	let target = event_id!("$target:test.conduwuit.local").to_owned();
+	let same_room = event_id!("$same:test.conduwuit.local").to_owned();
+	let alice = user_id!("@alice:test.conduwuit.local");
+
+	for room_id in [&attacker_room, &victim_room] {
+		services
+			.rooms
+			.short
+			.set_room_version(room_id, &slipstream::RoomVersionId::V1)
+			.expect("room version must be persisted");
+	}
+
+	// Alice created the attacker room, which lets her redact anything in it.
+	let create = event_id!("$create:test.conduwuit.local").to_owned();
+	let create_pdu = create_dummy_pdu(&attacker_room, &create, "m.room.create", "");
+	let state_lock = services.rooms.state.mutex.lock(&attacker_room).await;
+	services
+		.rooms
+		.state
+		.set_event_state(&attacker_room, &create_pdu, &state_lock)
+		.await
+		.expect("create event must be in the room state");
+	drop(state_lock);
+	persist_dummy_pdu(&services, &attacker_room, &create_pdu).await;
+
+	let topic = |room_id: &RoomId, event_id: &EventId| {
+		let mut json =
+			create_dummy_pdu(room_id, event_id, "m.room.topic", "").to_canonical_object();
+		let mut content = CanonicalJsonObject::new();
+		content.insert(
+			"topic".into(),
+			slipstream::CanonicalJsonValue::String("still here".to_owned()),
+		);
+		json.insert("content".into(), slipstream::CanonicalJsonValue::Object(content));
+		PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap()
+	};
+	persist_dummy_pdu(&services, &victim_room, &topic(&victim_room, &target)).await;
+	persist_dummy_pdu(&services, &attacker_room, &topic(&attacker_room, &same_room)).await;
+
+	for federation in [false, true] {
+		let can_redact = async |event_id: &EventId| {
+			services
+				.rooms
+				.state_accessor
+				.user_can_redact(event_id, &alice, &attacker_room, federation)
+				.await
+				.expect("a refusal must not abort the redaction event")
+		};
+		assert!(can_redact(&same_room).await, "power applies within the room");
+		assert!(!can_redact(&target).await, "power does not apply to another room");
+	}
+
+	let redaction = event_id!("$redaction:test.conduwuit.local").to_owned();
+	let reason = create_dummy_pdu(&attacker_room, &redaction, "m.room.redaction", "");
+	let before = services.rooms.timeline.get_pdu_json(&target).unwrap();
+	services
+		.rooms
+		.timeline
+		.redact_pdu(&target, &reason)
+		.await
+		.expect_err("a redaction must not apply to another room's event");
+	assert_eq!(services.rooms.timeline.get_pdu_json(&target).unwrap(), before);
+}
