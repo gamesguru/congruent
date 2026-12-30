@@ -20,7 +20,7 @@ use crate::Services;
 
 static TEST_DB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct TempDbGuard {
+pub(crate) struct TempDbGuard {
 	path: PathBuf,
 	// Declared after `path` so the lock is released only once the database
 	// directory has been removed.
@@ -32,6 +32,13 @@ impl Drop for TempDbGuard {
 }
 
 async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
+	setup_test_services_with("").await
+}
+
+/// Builds services with extra TOML appended to the test config.
+pub(crate) async fn setup_test_services_with(
+	extra_config: &str,
+) -> (TempDbGuard, Arc<Server>, Arc<Services>) {
 	// The test server drives HTTP via reqwest, which requires a TLS crypto
 	// provider. `rustls` is a dev-dependency built with the `ring` feature (see
 	// Cargo.toml), so this is unconditional and independent of which provider
@@ -48,6 +55,7 @@ async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
 		r#"
         server_name = "test.conduwuit.local"
         database_path = "{}"
+        {extra_config}
         "#,
 		db_path.to_string_lossy().replace('\\', "/")
 	))

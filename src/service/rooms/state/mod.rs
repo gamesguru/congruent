@@ -1639,4 +1639,4 @@ mod export;
 pub use export::{EXPORT_FORMAT, ExportCounts};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
