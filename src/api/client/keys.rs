@@ -13,7 +13,7 @@ use conduwuit_service::{Services, users::parse_master_key};
 use futures::{StreamExt, stream::FuturesUnordered};
 use service::uiaa::Identity;
 use slipstream::{
-	OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, UserId,
+	OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, ServerName, UserId,
 	api::{
 		client::{
 			error::ErrorKind,
@@ -671,7 +671,8 @@ where
 
 	for (server, requested_users, response) in futures {
 		match response {
-			| Ok(response) => {
+			| Ok(mut response) => {
+				retain_requested_keys(&server, &requested_users, &mut response);
 				debug!(
 					target: "keys_cache_debug",
 					%server,
@@ -683,22 +684,13 @@ where
 					generation_now = services.users.remote_keys_generation(),
 					"remote_keys_cache: federation response"
 				);
-				let mut filtered_device_keys = BTreeMap::new();
-				for (user_id, devices) in response.device_keys {
-					if user_id.server_name().as_str() != server.as_str()
-						|| !requested_users.contains(user_id.as_str())
-					{
-						continue;
-					}
-
-					for (device_id, device_keys) in &devices {
+				for (user_id, devices) in &response.device_keys {
+					for (device_id, device_keys) in devices {
 						services
 							.users
-							.cache_remote_device_keys(&user_id, device_id, device_keys)
+							.cache_remote_device_keys(user_id, device_id, device_keys)
 							.await;
 					}
-
-					filtered_device_keys.insert(user_id, devices);
 				}
 
 				for (user, master_key) in response.master_keys {
@@ -765,7 +757,7 @@ where
 				self_signing_keys.extend(response.self_signing_keys);
 
 				// Remember complete answers so the next query can skip federation.
-				for (user_id, devices) in &filtered_device_keys {
+				for (user_id, devices) in &response.device_keys {
 					// Only a tracked user's answer is kept: an untracked one (a pre-existing
 					// member of a partial room) would go stale unnoticed.
 					let tracked = remote_user_tracked(services, user_id).await;
@@ -788,7 +780,7 @@ where
 						);
 					}
 				}
-				device_keys.extend(filtered_device_keys);
+				device_keys.extend(response.device_keys);
 			},
 			| Err(e) => {
 				conduwuit::info!(%server, "keys/query over federation failed: {e}");
@@ -804,6 +796,25 @@ where
 		self_signing_keys,
 		user_signing_keys,
 	})
+}
+
+/// Drops every key the server was not asked for or whose user it does not host.
+/// The rest of the response is stored and served to clients as authoritative.
+fn retain_requested_keys(
+	server: &ServerName,
+	requested_users: &HashSet<String>,
+	response: &mut federation::keys::get_keys::v1::Response,
+) {
+	let is_wanted = |user_id: &UserId| {
+		user_id.server_name().as_str() == server.as_str()
+			&& requested_users.contains(user_id.as_str())
+	};
+
+	response.device_keys.retain(|user_id, _| is_wanted(user_id));
+	response.master_keys.retain(|user_id, _| is_wanted(user_id));
+	response
+		.self_signing_keys
+		.retain(|user_id, _| is_wanted(user_id));
 }
 
 fn add_unsigned_device_display_name(
@@ -910,4 +921,42 @@ pub(crate) async fn claim_keys_helper(
 	}
 
 	Ok(claim_keys::v3::Response { failures, one_time_keys })
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn unrequested_federation_keys_are_dropped() {
+		let requested = "@bob:remote.example";
+		// One user of ours, one of a third server, and one the server does host but
+		// was not asked about.
+		let unrequested = ["@alice:local.example", "@carol:third.example", "@dan:remote.example"];
+
+		let key = || Raw::<CrossSigningKey>::from_json_string("{}".to_owned()).unwrap();
+		let users = || {
+			unrequested
+				.iter()
+				.copied()
+				.chain([requested])
+				.map(|user| OwnedUserId::parse(user).unwrap())
+		};
+		let mut response = federation::keys::get_keys::v1::Response {
+			device_keys: users().map(|user| (user, BTreeMap::new())).collect(),
+			master_keys: users().map(|user| (user, key())).collect(),
+			self_signing_keys: users().map(|user| (user, key())).collect(),
+			failures: BTreeMap::new(),
+		};
+
+		// Asking for a user the server does not host must not make it an authority.
+		let requested_users = HashSet::from([requested.to_owned(), unrequested[1].to_owned()]);
+		let server = OwnedUserId::parse(requested).unwrap().server_name();
+		retain_requested_keys(&server, &requested_users, &mut response);
+
+		let expected = [OwnedUserId::parse(requested).unwrap()];
+		assert!(response.device_keys.keys().eq(&expected));
+		assert!(response.master_keys.keys().eq(&expected));
+		assert!(response.self_signing_keys.keys().eq(&expected));
+	}
 }
