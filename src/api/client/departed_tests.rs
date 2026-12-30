@@ -1,6 +1,10 @@
 //! What users can still read of a room after they are no longer in it.
 
+use std::{collections::HashMap, sync::atomic::Ordering};
+
 use conduwuit::{Event, Result};
+use futures::TryStreamExt;
+use rezzy::hamt::RootHandle;
 use slipstream::{
 	EventId, OwnedEventId, RoomId, UserId,
 	api::{
@@ -717,4 +721,281 @@ async fn threads_of_backfilled_events_survive_redactions() {
 	assert!(summary().await.is_none());
 	let stored = test.services.rooms.timeline.get_pdu_json(&root).unwrap();
 	assert!(!slipstream::codec::to_string(&stored).contains("words"));
+}
+
+#[conduwuit_macros::async_test]
+async fn members_do_not_see_unknown_history_from_before_they_joined() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let carol = test.user("carol").await;
+
+	for (then, now, seen_by_bob) in [
+		(HistoryVisibility::Joined, HistoryVisibility::Joined, false),
+		(HistoryVisibility::Joined, HistoryVisibility::Shared, false),
+		(HistoryVisibility::Joined, HistoryVisibility::WorldReadable, false),
+		(HistoryVisibility::Invited, HistoryVisibility::Shared, false),
+		(HistoryVisibility::Shared, HistoryVisibility::Shared, true),
+	] {
+		let room = test.room(&alice, JoinRule::Public).await;
+		test.history_visibility(&alice, &room, then.clone()).await;
+		test.membership(&carol, &carol, &room, MembershipState::Join)
+			.await;
+		let [promoted, outlier] = [
+			test.outlier(&alice, &room, TestServices::text("promoted"))
+				.await,
+			test.outlier(&alice, &room, TestServices::text("outlier"))
+				.await,
+		];
+		if now != then {
+			test.history_visibility(&alice, &room, now.clone()).await;
+		}
+		// Carol was in the room all along, though this is not the join she came with.
+		for user in [&carol, &bob] {
+			test.membership(user, user, &room, MembershipState::Join)
+				.await;
+		}
+		test.promote(&room, &promoted).await;
+
+		let case = format!("{then:?}, now {now:?}");
+		assert_eq!(sees(&test, &bob, &room, &promoted).await, seen_by_bob, "{case}");
+		assert!(sees(&test, &carol, &room, &promoted).await, "{case}");
+		assert!(!sees(&test, &bob, &room, &outlier).await, "no state at all: {case}");
+		assert!(sees(&test, &carol, &room, &outlier).await, "{case}");
+	}
+}
+
+#[conduwuit_macros::async_test]
+async fn members_do_not_see_unknown_history_from_while_they_were_gone() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	test.history_visibility(&alice, &room, HistoryVisibility::Joined)
+		.await;
+
+	let mut events = Vec::new();
+	for _ in 0..2 {
+		events.push((
+			test.outlier(&alice, &room, TestServices::text("gone"))
+				.await,
+			false,
+		));
+		test.membership(&bob, &bob, &room, MembershipState::Join)
+			.await;
+		events.push((
+			test.outlier(&alice, &room, TestServices::text("there"))
+				.await,
+			true,
+		));
+		test.message(&alice, &room).await;
+		// There is no telling whether he left before or after an event on the same level.
+		events.push((
+			test.outlier(&alice, &room, TestServices::text("there"))
+				.await,
+			false,
+		));
+		test.membership(&bob, &bob, &room, MembershipState::Leave)
+			.await;
+	}
+	events.push((
+		test.outlier(&alice, &room, TestServices::text("gone"))
+			.await,
+		false,
+	));
+	test.history_visibility(&alice, &room, HistoryVisibility::Shared)
+		.await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+
+	let denied = || {
+		test.services
+			.server
+			.metrics
+			.history_visibility_unknown
+			.load(Ordering::Relaxed)
+	};
+	for promoted in [false, true] {
+		for (i, (event, expected)) in events.iter().enumerate() {
+			if promoted {
+				test.promote(&room, event).await;
+			}
+			let before = denied();
+			assert_eq!(sees(&test, &bob, &room, event).await, *expected, "event {i} {promoted}");
+			assert_eq!(
+				denied().saturating_sub(before),
+				u64::from(!expected),
+				"event {i} {promoted}"
+			);
+		}
+	}
+
+	// Being denied for a known reason is not a gap in what the server knows.
+	let before = denied();
+	let known = test.room(&alice, JoinRule::Public).await;
+	test.history_visibility(&alice, &known, HistoryVisibility::Joined)
+		.await;
+	let message = test.message(&alice, &known).await;
+	test.membership(&bob, &bob, &known, MembershipState::Join)
+		.await;
+	assert!(!sees(&test, &bob, &known, &message).await);
+	assert_eq!(denied(), before);
+}
+
+#[conduwuit_macros::async_test]
+async fn incomplete_state_does_not_mean_shared_history() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let message = test.message(&alice, &room).await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	assert!(sees(&test, &bob, &room, &message).await);
+
+	let rooms = &test.services.rooms;
+	let (root, nodes) = rooms
+		.event_handler
+		.state_map_to_root_handle(&room, &HashMap::new())
+		.await
+		.unwrap();
+	rooms
+		.state
+		.set_event_roothandle_with_nodes(&room, &message, &root, &nodes)
+		.await
+		.unwrap();
+	assert!(!sees(&test, &bob, &room, &message).await);
+}
+
+/// Makes one event take the place of another in the current state of a room.
+async fn replace_state(
+	test: &TestServices,
+	room: &RoomId,
+	replaced: &EventId,
+	event_id: &OwnedEventId,
+) -> RootHandle {
+	let rooms = &test.services.rooms;
+	let root = rooms.state.get_room_state_hamt(room).await.unwrap();
+	let mut state: HashMap<_, _> = rooms
+		.state_accessor
+		.state_full_ids_hamt(room, &root)
+		.try_collect()
+		.await
+		.unwrap();
+	for event in state.values_mut().filter(|event| **event == *replaced) {
+		*event = event_id.clone();
+	}
+	let (root, nodes) = rooms
+		.event_handler
+		.state_map_to_root_handle(room, &state)
+		.await
+		.unwrap();
+	rooms
+		.state
+		.set_room_state_hamt_with_nodes(room, &root, &nodes)
+		.await
+		.unwrap();
+	root
+}
+
+/// Joining a room elsewhere starts with its state, which is mostly older than
+/// its history visibility.
+#[conduwuit_macros::async_test]
+async fn members_see_the_state_a_room_began_with() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let rooms = &test.services.rooms;
+
+	// These follow on an event which the server does not have.
+	let join_rules = rooms
+		.state_accessor
+		.room_state_get(&room, &StateEventType::RoomJoinRules, "")
+		.await
+		.unwrap();
+	let mut json = join_rules.to_canonical_object();
+	json.insert(
+		"prev_events".to_owned(),
+		Value::Array(vec![Value::String("$missing".to_owned())]),
+	);
+	let [current, replaced] =
+		[slipstream::event_id!("$current"), slipstream::event_id!("$replaced")];
+	for event in [&current, &replaced] {
+		rooms
+			.timeline
+			.add_pdu_outlier(event, &json, Some(&room))
+			.await;
+	}
+
+	test.history_visibility(&alice, &room, HistoryVisibility::Shared)
+		.await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	let root = replace_state(&test, &room, &join_rules.event_id, &current).await;
+
+	for event in [&current, &replaced] {
+		rooms
+			.state
+			.set_event_roothandle(&room, event, &root)
+			.await
+			.unwrap();
+		assert_eq!(sees(&test, &bob, &room, event).await, *event == current, "{event}");
+	}
+}
+
+#[conduwuit_macros::async_test]
+async fn missing_memberships_may_still_arrive() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let rooms = &test.services.rooms;
+	let invite = test
+		.membership(&alice, &bob, &room, MembershipState::Invite)
+		.await;
+
+	let [joined, left] = [slipstream::event_id!("$joined"), slipstream::event_id!("$left")];
+	let mut json = rooms
+		.timeline
+		.get_pdu(&invite)
+		.unwrap()
+		.to_canonical_object();
+	let mut membership = |membership: &str, after: &str| {
+		json.insert(
+			"content".to_owned(),
+			slipstream::codec::from_str(&format!(r#"{{"membership":"{membership}"}}"#)).unwrap(),
+		);
+		json.insert(
+			"auth_events".to_owned(),
+			Value::Array(vec![Value::String(after.to_owned())]),
+		);
+		json.clone()
+	};
+	let leave = membership("leave", joined.as_str());
+	let join = membership("join", invite.as_str());
+
+	rooms
+		.timeline
+		.add_pdu_outlier(&left, &leave, Some(&room))
+		.await;
+	replace_state(&test, &room, &invite, &left).await;
+	assert!(
+		rooms
+			.state_accessor
+			.last_departure(&bob, &room)
+			.await
+			.is_none()
+	);
+
+	rooms
+		.timeline
+		.add_pdu_outlier(&joined, &join, Some(&room))
+		.await;
+	let departure = rooms
+		.state_accessor
+		.last_departure(&bob, &room)
+		.await
+		.expect("it is known what bob left");
+	assert_eq!((departure.joined.event_id, departure.departed.event_id), (joined, left));
 }

@@ -16,7 +16,8 @@ use conduwuit::{
 };
 use conduwuit_service::Services;
 use slipstream::{
-	EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
+	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
+	UserId,
 	events::{
 		TimelineEventType,
 		room::{
@@ -152,19 +153,7 @@ impl TestServices {
 		room_id: &RoomId,
 	) -> OwnedEventId {
 		let timeline = &self.services.rooms.timeline;
-		let builder = PduBuilder {
-			event_type: TimelineEventType::RoomMessage,
-			content: Raw::from_json_string(r#"{"msgtype":"m.text","body":"old"}"#.to_owned())
-				.unwrap(),
-			..Default::default()
-		};
-		let (event, json) = {
-			let state_lock = self.services.rooms.state.mutex.lock(room_id).await;
-			timeline
-				.create_hash_and_sign_event(builder, sender, Some(room_id), &state_lock)
-				.await
-				.unwrap()
-		};
+		let (event_id, json) = self.unsent(sender, room_id, Self::text("old")).await;
 		let json = self
 			.services
 			.sending
@@ -174,11 +163,60 @@ impl TestServices {
 			.backfill_pdu(self.services.globals.server_name(), json, None)
 			.await
 			.unwrap();
-		assert!(matches!(
-			timeline.get_pdu_count(&event.event_id).await,
-			Ok(PduCount::Backfilled(_))
-		));
-		event.event_id
+		assert!(matches!(timeline.get_pdu_count(&event_id).await, Ok(PduCount::Backfilled(_))));
+		event_id
+	}
+
+	/// An event which follows on the room as it is now, but which the server has
+	/// not placed in the timeline. See [`Self::promote`].
+	pub(crate) async fn outlier(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> OwnedEventId {
+		let (event_id, json) = self.unsent(sender, room_id, builder).await;
+		self.services
+			.rooms
+			.timeline
+			.add_pdu_outlier(&event_id, &json, Some(room_id))
+			.await;
+		event_id
+	}
+
+	/// Places an outlier in the timeline, as happens to events which are fetched
+	/// one by one or which come with joining a room. This gives them the state
+	/// that the room has now.
+	pub(crate) async fn promote(&self, room_id: &RoomId, event_id: &EventId) {
+		let timeline = &self.services.rooms.timeline;
+		timeline.promote_outlier(room_id, event_id).await.unwrap();
+		assert!(matches!(timeline.get_pdu_count(event_id).await, Ok(PduCount::Backfilled(_))));
+	}
+
+	pub(crate) fn text(body: &str) -> PduBuilder {
+		PduBuilder {
+			event_type: TimelineEventType::RoomMessage,
+			content: Raw::from_json_string(format!(r#"{{"msgtype":"m.text","body":"{body}"}}"#))
+				.unwrap(),
+			..Default::default()
+		}
+	}
+
+	async fn unsent(
+		&self,
+		sender: &UserId,
+		room_id: &RoomId,
+		builder: PduBuilder,
+	) -> (OwnedEventId, CanonicalJsonObject) {
+		let state_lock = self.services.rooms.state.mutex.lock(room_id).await;
+		let (event, json) = self
+			.services
+			.rooms
+			.timeline
+			.create_hash_and_sign_event(builder, sender, Some(room_id), &state_lock)
+			.await
+			.unwrap();
+		(event.event_id, json)
 	}
 
 	pub(crate) async fn redact(&self, sender: &UserId, room_id: &RoomId, event_id: &EventId) {

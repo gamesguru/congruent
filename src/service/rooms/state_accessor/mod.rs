@@ -12,7 +12,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use conduwuit::{Result, Server, err};
 use slipstream::{
-	EventEncryptionAlgorithm, JsOption, OwnedRoomAliasId, RoomId, UserId,
+	EventEncryptionAlgorithm, JsOption, OwnedEventId, OwnedRoomAliasId, RoomId, UserId,
 	events::{
 		StateEventType,
 		room::{
@@ -39,6 +39,9 @@ pub struct Service {
 	msc4500_memo: Arc<conduwuit::SyncMutex<msc4500::CausalMemo>>,
 	pub encrypted_rooms_cache:
 		conduwuit::SyncRwLock<std::collections::HashSet<slipstream::OwnedRoomId>>,
+	/// What came before a membership event, which takes a while to find out if
+	/// the user has come and gone a lot.
+	membership_histories: moka::sync::Cache<OwnedEventId, Arc<[user_can::Membership]>>,
 }
 
 struct Services {
@@ -66,6 +69,7 @@ impl crate::Service for Service {
 			},
 			msc4500_memo: Arc::new(conduwuit::SyncMutex::default()),
 			encrypted_rooms_cache: conduwuit::SyncRwLock::new(std::collections::HashSet::new()),
+			membership_histories: moka::sync::Cache::builder().max_capacity(1024).build(),
 		}))
 	}
 

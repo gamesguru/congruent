@@ -755,5 +755,15 @@ pub(super) async fn diagnostics(&self) -> Result {
 			.load(std::sync::atomic::Ordering::Relaxed)
 	)?;
 
+	writeln!(info, "\n## Room History")?;
+	writeln!(
+		info,
+		"**Withheld for lack of state:** {} (times that an event was not shown to a user \
+		 because its history visibility is unknown)",
+		metrics
+			.history_visibility_unknown
+			.load(std::sync::atomic::Ordering::Relaxed)
+	)?;
+
 	self.write_str(&info).await
 }

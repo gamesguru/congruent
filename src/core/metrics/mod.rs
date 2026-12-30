@@ -41,6 +41,10 @@ pub struct Metrics {
 	pub auth_chain_fetches_active: AtomicU32,
 	pub space_hierarchy_workers_active: AtomicU32,
 
+	/// Events that were withheld from a user because the server does not know
+	/// enough about the room at the time, and not because they may not see them.
+	pub history_visibility_unknown: AtomicU64,
+
 	// Outbound federation sends
 	pub outbound: OutboundMetrics,
 }
@@ -76,6 +80,7 @@ impl Metrics {
 			state_res_active: AtomicU32::new(0),
 			auth_chain_fetches_active: AtomicU32::new(0),
 			space_hierarchy_workers_active: AtomicU32::new(0),
+			history_visibility_unknown: AtomicU64::new(0),
 			outbound: OutboundMetrics::default(),
 		}
 	}

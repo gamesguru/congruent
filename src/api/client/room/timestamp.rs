@@ -94,8 +94,7 @@ pub(crate) async fn get_room_event_by_timestamp_route(
 					federation_query(&services, origin_server, room_id, ts, dir).await;
 
 				// Fetch the federation result locally before checking visibility.
-				// Without the state at the event, `user_can_see_event` goes by what the room
-				// allows members to see today.
+				// It is not visible if there is no telling who could see it when it was sent.
 				let fed_result = if let Some(fed) = fed_result {
 					if !federation_can_win(ts, dir, local_result.as_ref(), &fed) {
 						debug!(

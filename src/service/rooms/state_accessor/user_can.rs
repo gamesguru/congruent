@@ -1,6 +1,10 @@
-use conduwuit::{Err, Pdu, Result, RoomVersion, debug_info, err, implement, matrix::Event};
+use std::sync::{Arc, atomic::Ordering};
+
+use conduwuit::{
+	Err, Pdu, PduCount, Result, RoomVersion, debug, debug_info, err, implement, matrix::Event,
+};
 use slipstream::{
-	EventId, RoomId, UserId,
+	EventId, OwnedEventId, RoomId, UInt, UserId,
 	events::{
 		StateEventType, TimelineEventType,
 		room::{
@@ -106,8 +110,12 @@ pub async fn user_can_redact(
 	}
 }
 
-/// Whether a user is allowed to see an event, based on
-/// the room's history_visibility at that event's state.
+/// Whether a user is allowed to see an event, based on the room's
+/// history_visibility and their membership when it was sent.
+///
+/// If that is not known, the user has to have been joined at the time, which is
+/// enough whatever the visibility was. What the room allows today says nothing
+/// about its past.
 #[implement(super::Service)]
 pub async fn user_can_see_event(
 	&self,
@@ -115,13 +123,13 @@ pub async fn user_can_see_event(
 	room_id: &RoomId,
 	event_id: &EventId,
 ) -> bool {
-	if let Ok(pdu) = self.services.timeline.get_pdu(event_id) {
-		if pdu.sender == user_id {
-			debug_info!("visibility {event_id}: sender match -> true");
-			return true;
-		}
-	} else {
-		debug_info!("visibility {event_id}: get_pdu failed");
+	let Ok(event) = self.services.timeline.get_pdu_in_room(room_id, event_id) else {
+		debug_info!("visibility {event_id}: not an event of {room_id}");
+		return false;
+	};
+
+	if event.sender == user_id {
+		return true;
 	}
 
 	let currently_member = self.services.state_cache.is_joined(user_id, room_id).await;
@@ -136,71 +144,192 @@ pub async fn user_can_see_event(
 		return true;
 	}
 
-	let state_at_event = async {
-		let root_handle = self.pdu_roothandle_before_event(event_id).await?;
-		let history_visibility = self.history_visibility_hamt(room_id, &root_handle).await?;
-		Ok::<_, conduwuit::Error>((root_handle, history_visibility))
-	};
+	let (visibility, membership) =
+		match Box::pin(self.pdu_roothandle_before_event(event_id)).await {
+			| Ok(root_handle) => (
+				Box::pin(self.history_visibility_before(room_id, &event, &root_handle)).await,
+				Box::pin(self.membership_before(room_id, &event, &root_handle, user_id)).await,
+			),
+			| Err(e) => (Err(e), Err(err!("There is no state for {event_id}"))),
+		};
 
-	let Ok((root_handle, history_visibility)) = state_at_event.await else {
-		// Without the state at the event there is no telling who could see it when it
-		// was sent. Members get the benefit of the doubt, as they would otherwise lose
-		// backfilled history; nobody else does, whatever the room allows today.
-		debug_info!("visibility {event_id}: no state, member={currently_member}");
-		return currently_member
-			&& matches!(
-				self.current_history_visibility(room_id).await,
-				HistoryVisibility::WorldReadable | HistoryVisibility::Shared
-			);
+	debug_info!(
+		"visibility {event_id}: hv={visibility:?} member={currently_member} known={}",
+		membership.is_ok()
+	);
+	let was_joined_since = |membership| {
+		Box::pin(self.departed_user_was_joined_since(user_id, room_id, &event, membership))
 	};
+	match (visibility, membership) {
+		| (Ok(HistoryVisibility::WorldReadable), _) => true,
+		| (Ok(HistoryVisibility::Shared | HistoryVisibility::Custom(_)), membership) =>
+			currently_member || was_joined_since(membership).await,
+		| (Ok(HistoryVisibility::Joined), Ok(membership)) =>
+			membership.is_some_and(|membership| is_join(&membership)),
+		| (Ok(HistoryVisibility::Invited), Ok(membership)) =>
+			membership.is_some_and(|membership| is_join(&membership) || is_invite(&membership)),
+		| (Err(_), Ok(Some(membership))) if is_join(&membership) =>
+			currently_member || was_joined_since(Ok(Some(membership))).await,
+		| (visibility, membership) => {
+			let seen = currently_member
+				&& (membership.is_err()
+					&& Box::pin(self.was_joined_by_depth(user_id, room_id, &event)).await
+					|| Box::pin(self.is_current_state(room_id, &event)).await);
+			if !seen {
+				self.services
+					.server
+					.metrics
+					.history_visibility_unknown
+					.fetch_add(1, Ordering::Relaxed);
+				debug!(
+					%user_id,
+					%room_id,
+					%event_id,
+					visibility = ?visibility.err(),
+					membership = ?membership.err(),
+					"Withholding an event without knowing who could see it when it was sent"
+				);
+			}
 
-	debug_info!("visibility {event_id}: hv={history_visibility:?} member={currently_member}");
-	match history_visibility {
-		| HistoryVisibility::Invited => {
-			// Allow if any member on requesting server was AT LEAST invited, else deny
-			self.user_was_invited_hamt(room_id, &root_handle, user_id)
-				.await
+			seen
 		},
-		| HistoryVisibility::Joined => {
-			// Allow if any member on requested server was joined, else deny
-			self.user_was_joined_hamt(room_id, &root_handle, user_id)
-				.await
-		},
-		| HistoryVisibility::WorldReadable => true,
-		| HistoryVisibility::Shared | HistoryVisibility::Custom(_) =>
-			currently_member
-				|| self
-					.departed_user_was_joined_since(user_id, room_id, event_id, &root_handle)
-					.await,
 	}
 }
 
-/// The history visibility in a room's state at a HAMT root, which is `shared`
-/// unless the state says otherwise.
+/// The history visibility in the state before an event, which is `shared` unless
+/// the state says otherwise.
 ///
-/// Fails if the state cannot be read, rather than mistaking that for a room
-/// which has not set its visibility.
+/// Fails if that is not known, rather than mistaking it for a room which has not
+/// set its visibility.
 #[implement(super::Service)]
-async fn history_visibility_hamt(
+async fn history_visibility_before(
 	&self,
 	room_id: &RoomId,
+	event: &Pdu,
 	root_handle: &rezzy::hamt::RootHandle,
 ) -> Result<HistoryVisibility> {
 	match self
 		.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomHistoryVisibility, "")
 		.await
 	{
-		| Err(e) if e.is_not_found() => Ok(HistoryVisibility::Shared),
-		| Err(e) => Err(e),
 		| Ok(event_id) => Ok(self
-			.services
-			.timeline
-			.get_pdu_in_room(room_id, &event_id)?
+			.state_event_before(room_id, event, &event_id)
+			.await?
 			.get_content()
 			.map_or(HistoryVisibility::Shared, |c: RoomHistoryVisibilityEventContent| {
 				c.history_visibility
 			})),
+		| Err(e) if e.is_not_found() => {
+			// Something is missing from a state which does not even have this.
+			if event.kind != TimelineEventType::RoomCreate {
+				self.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomCreate, "")
+					.await?;
+			}
+
+			Ok(HistoryVisibility::Shared)
+		},
+		| Err(e) => Err(e),
 	}
+}
+
+/// The membership of a user in the state before an event, if they had one. Fails
+/// if that is not known.
+#[implement(super::Service)]
+async fn membership_before(
+	&self,
+	room_id: &RoomId,
+	event: &Pdu,
+	root_handle: &rezzy::hamt::RootHandle,
+	user_id: &UserId,
+) -> Result<Option<Pdu>> {
+	match self
+		.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomMember, user_id.as_str())
+		.await
+	{
+		| Ok(event_id) => self
+			.state_event_before(room_id, event, &event_id)
+			.await
+			.map(Some),
+		| Err(e) if e.is_not_found() => Ok(None),
+		| Err(e) => Err(e),
+	}
+}
+
+/// An event from what is recorded as the state before another one. Fails if it is
+/// not from before that.
+///
+/// Events which were fetched one by one, or which came with joining a room, are
+/// recorded with the state that the room had at that moment. That is as good as
+/// the state they were sent in only as far as it has not changed since.
+#[implement(super::Service)]
+async fn state_event_before(
+	&self,
+	room_id: &RoomId,
+	event: &Pdu,
+	state_event_id: &EventId,
+) -> Result<Pdu> {
+	let state_event = self
+		.services
+		.timeline
+		.get_pdu_in_room(room_id, state_event_id)?;
+
+	// The state before a merge event includes the event itself, and depths no longer
+	// grow once they reach the maximum. Events which were received as they were sent
+	// always have their own state, so that a wrong depth does not hide them.
+	if state_event.depth < event.depth
+		|| state_event.event_id == event.event_id
+		|| event.depth == UInt::MAX
+		|| matches!(
+			self.services.timeline.get_pdu_count(&event.event_id).await,
+			Ok(PduCount::Normal(_))
+		) {
+		return Ok(state_event);
+	}
+
+	Err(err!("{state_event_id} is not from before {}", event.event_id))
+}
+
+/// Whether a member of a room was joined when an event was sent, going by the
+/// depth of their memberships. This is for when the state at the event is not
+/// known.
+#[implement(super::Service)]
+async fn was_joined_by_depth(&self, user_id: &UserId, room_id: &RoomId, event: &Pdu) -> bool {
+	let Ok(current) = self
+		.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
+		.await
+	else {
+		return false;
+	};
+
+	let history = self.membership_history(room_id, &current);
+	let mut history = history
+		.iter()
+		.skip_while(|membership| membership.depth > event.depth);
+
+	// One of the same depth may have come either before or after the event, so the
+	// user has to have been joined both ways.
+	loop {
+		match history.next() {
+			| Some(membership) if membership.is_join =>
+				if membership.depth < event.depth {
+					return true;
+				},
+			| _ => return false,
+		}
+	}
+}
+
+/// Whether an event is part of the current state of a room, which its members can
+/// see anyway.
+#[implement(super::Service)]
+pub async fn is_current_state(&self, room_id: &RoomId, event: &Pdu) -> bool {
+	let Some(state_key) = event.state_key() else {
+		return false;
+	};
+
+	self.room_state_get_id(room_id, &event.kind.to_string().into(), state_key)
+		.await
+		.is_ok_and(|event_id| event_id == event.event_id)
 }
 
 #[implement(super::Service)]
@@ -232,7 +361,19 @@ pub async fn last_departure(&self, user_id: &UserId, room_id: &RoomId) -> Option
 	}
 
 	let latest = self.latest_membership(user_id, room_id).await?;
-	self.departure_before(user_id, room_id, latest)
+	let history = self.membership_history(room_id, &latest);
+	let left = departure(&history)?;
+	let get = |membership: &Membership| {
+		self.services
+			.timeline
+			.get_pdu_in_room(room_id, &membership.event_id)
+			.ok()
+	};
+
+	Some(Departure {
+		joined: get(history.get(left.saturating_add(1))?)?,
+		departed: if left == 0 { latest } else { get(history.get(left)?)? },
+	})
 }
 
 /// The latest membership event of a user who is not in a room, as far as there is
@@ -251,129 +392,136 @@ async fn latest_membership(&self, user_id: &UserId, room_id: &RoomId) -> Option<
 	}
 }
 
-#[implement(super::Service)]
-fn departure_before(
-	&self,
-	user_id: &UserId,
-	room_id: &RoomId,
-	mut later: Pdu,
-) -> Option<Departure> {
-	for _ in 0..MAX_MEMBERSHIP_CHANGES {
-		let earlier = self.previous_membership(user_id, room_id, &later)?;
-		if !is_join(&later) && is_join(&earlier) {
-			return Some(Departure { departed: later, joined: earlier });
-		}
+/// One of the memberships that a user has had of a room.
+pub(super) struct Membership {
+	event_id: OwnedEventId,
+	depth: UInt,
+	is_join: bool,
+}
 
-		later = earlier;
+impl From<&Pdu> for Membership {
+	fn from(event: &Pdu) -> Self {
+		Self {
+			event_id: event.event_id.clone(),
+			depth: event.depth,
+			is_join: is_join(event),
+		}
+	}
+}
+
+/// The memberships a user has had of a room, up to `latest` and starting from it.
+///
+/// This follows the events themselves back in time instead of comparing positions
+/// in the timeline, because events that were backfilled after the user left are
+/// positioned before their leave.
+#[implement(super::Service)]
+fn membership_history(&self, room_id: &RoomId, latest: &Pdu) -> Arc<[Membership]> {
+	if let Some(history) = self.membership_histories.get(&latest.event_id) {
+		return history;
 	}
 
-	None
+	let mut history = vec![Membership::from(latest)];
+	let mut previous = self.previous_membership(room_id, latest);
+	while let Ok(Some(membership)) = &previous {
+		history.push(membership.into());
+		if history.len() > MAX_MEMBERSHIP_CHANGES {
+			break;
+		}
+		previous = self.previous_membership(room_id, membership);
+	}
+
+	// Memberships do not change afterwards, but a missing one may still arrive.
+	let history: Arc<[_]> = history.into();
+	if previous.is_ok() {
+		self.membership_histories
+			.insert(latest.event_id.clone(), history.clone());
+	}
+
+	history
+}
+
+/// Which of a user's memberships ended their last joined period, if any did. The
+/// one after it is what they had joined with.
+fn departure(history: &[Membership]) -> Option<usize> {
+	history
+		.windows(2)
+		.position(|pair| matches!(pair, [later, earlier] if !later.is_join && earlier.is_join))
 }
 
 /// Whether a user who has left a room was joined to it when an event was sent,
-/// or at any point after that.
-///
-/// This follows the user's membership events back in time instead of comparing
-/// positions in the timeline, because events that were backfilled after the
-/// user left are positioned before their leave.
+/// or at any point after that. `membership` is what they had before the event.
 #[implement(super::Service)]
 async fn departed_user_was_joined_since(
 	&self,
 	user_id: &UserId,
 	room_id: &RoomId,
-	event_id: &EventId,
-	root_handle: &rezzy::hamt::RootHandle,
+	event: &Pdu,
+	membership: Result<Option<Pdu>>,
 ) -> bool {
-	let Some(latest) = self.latest_membership(user_id, room_id).await else {
-		return false;
-	};
-
-	let membership_at_event = match self
-		.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomMember, user_id.as_str())
-		.await
-	{
-		| Ok(membership) => Some(membership),
-		| Err(e) if e.is_not_found() => None,
-		| Err(_) => return false,
-	};
-	let membership = membership_at_event.as_ref().and_then(|membership| {
-		self.services
-			.timeline
-			.get_pdu_in_room(room_id, membership)
-			.ok()
-	});
-
-	// A user who was joined needs no further proof, unless nothing is known to have
-	// come after that join. They are out of the room, so they left at some point,
-	// but there is no telling whether that was before the event.
-	if membership.as_ref().is_some_and(is_join) {
-		return membership_at_event.as_ref() != Some(&latest.event_id);
-	}
-
-	let Some(Departure { departed, joined }) = self.departure_before(user_id, room_id, latest)
+	let (Ok(membership), Some(latest)) =
+		(membership, self.latest_membership(user_id, room_id).await)
 	else {
 		return false;
 	};
 
-	// The state before a merge event includes the event itself, in which case the
-	// departure would appear to come after the departure.
-	if departed.event_id == *event_id {
-		return true;
+	// A user who was joined needs no further proof, unless nothing is known to have
+	// come after that join. They are out of the room, so they left at some point,
+	// but there is no telling whether that was before the event.
+	if let Some(membership) = &membership {
+		if is_join(membership) {
+			return membership.event_id != latest.event_id;
+		}
 	}
 
-	// The user had no membership yet. A state reset can also remove one, but not
-	// from the events that came before the join.
-	let Some(membership_at_event) = membership_at_event else {
-		return self
-			.services
-			.timeline
-			.get_pdu_in_room(room_id, event_id)
-			.is_ok_and(|event| event.depth() < joined.depth());
+	let history = self.membership_history(room_id, &latest);
+	let Some((departed, stay)) =
+		departure(&history).and_then(|left| history.get(left..)?.split_first())
+	else {
+		return false;
 	};
 
-	let depth_at_event = membership.map(|membership| membership.depth());
+	match membership {
+		// The state before a merge event includes the event itself, in which case the
+		// departure would appear to come after the departure.
+		| _ if departed.event_id == event.event_id => true,
+		| Some(membership) => stay
+			.iter()
+			.any(|earlier| earlier.event_id == membership.event_id),
+		// The user had no membership yet. A state reset can also remove one, but not
+		// from the events that came before the join.
+		| None => stay
+			.first()
+			.is_some_and(|joined| event.depth < joined.depth),
+	}
+}
 
-	let mut membership = joined;
-	for _ in 0..MAX_MEMBERSHIP_CHANGES {
-		if membership.event_id == membership_at_event {
-			return true;
+/// The membership of a user which a later membership event of theirs replaced, if
+/// there was one. Fails if it is not known.
+#[implement(super::Service)]
+fn previous_membership(&self, room_id: &RoomId, later: &Pdu) -> Result<Option<Pdu>> {
+	let mut missing = None;
+	for event_id in later.auth_events() {
+		match self.services.timeline.get_pdu_in_room(room_id, event_id) {
+			| Ok(event)
+				if event.kind == TimelineEventType::RoomMember
+					&& event.state_key == later.state_key =>
+				return Ok(Some(event)),
+			| Ok(_) => {},
+			| Err(e) => missing = Some(e),
 		}
-
-		// Everything further back is older still.
-		if depth_at_event.is_some_and(|depth| membership.depth() < depth) {
-			return false;
-		}
-
-		let Some(earlier) = self.previous_membership(user_id, room_id, &membership) else {
-			return false;
-		};
-		membership = earlier;
 	}
 
-	false
+	missing.map_or(Ok(None), Err)
 }
 
-/// The membership of a user which a later membership event of theirs replaced.
-#[implement(super::Service)]
-fn previous_membership(&self, user_id: &UserId, room_id: &RoomId, later: &Pdu) -> Option<Pdu> {
-	later
-		.auth_events()
-		.filter_map(|event_id| {
-			self.services
-				.timeline
-				.get_pdu_in_room(room_id, event_id)
-				.ok()
-		})
-		.find(|event| {
-			event.kind == TimelineEventType::RoomMember
-				&& event.state_key.as_deref() == Some(user_id.as_str())
-		})
-}
+fn is_join(event: &Pdu) -> bool { has_membership(event, &MembershipState::Join) }
 
-fn is_join(event: &Pdu) -> bool {
+fn is_invite(event: &Pdu) -> bool { has_membership(event, &MembershipState::Invite) }
+
+fn has_membership(event: &Pdu, membership: &MembershipState) -> bool {
 	event
 		.get_content::<RoomMemberEventContent>()
-		.is_ok_and(|content| content.membership == MembershipState::Join)
+		.is_ok_and(|content| content.membership == *membership)
 }
 
 /// Whether a user is allowed to see the current state of a room.
