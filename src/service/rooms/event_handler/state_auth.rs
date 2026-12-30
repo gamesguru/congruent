@@ -5,14 +5,14 @@
 //! the state before the event which tells, and that has to be asked of events of
 //! the past just as of new ones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use conduwuit::{
 	Err, Result, err, implement,
 	matrix::{Event, PduCount, PduEvent, StateKey},
 	utils::stream::ReadyExt,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use slipstream::{
 	EventId, OwnedEventId, OwnedServerName, RoomId, RoomVersionId, ServerName, UserId,
 	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
@@ -24,6 +24,10 @@ use crate::rooms::{
 	},
 	pdu_metadata::RejectionCode,
 };
+
+/// How many events to go through for what is known about the past. An event for
+/// which that is not enough is not placed in the history.
+const MAX_KNOWN_EVENTS: usize = 500;
 
 /// The events of a state which decide whether an event is allowed.
 #[implement(super::Service)]
@@ -164,6 +168,9 @@ where
 	if !self
 		.rules_are_inherited(pdu, room_id, create_event, &state)
 		.await || !is_allowed(&auth_events)
+		|| self
+			.is_outdated(pdu, room_id, room_version_id, &auth_events)
+			.await?
 	{
 		return Err!(Request(Forbidden(
 			"Event is not allowed by the state which was given for it."
@@ -196,6 +203,146 @@ async fn witness(
 		.next()
 		.await;
 	other.unwrap_or_else(|| origin.to_owned())
+}
+
+/// Whether a state which another server gave for an event leaves out something that
+/// this server knows to have come before the event.
+///
+/// Someone who was banned did join at some point, so there is a genuine event to
+/// prove it. But a state cannot go back to what had been replaced already in the
+/// state after any of the previous events. Those of them which are not part of the
+/// history, maybe because they were refused as well, have others before them.
+#[implement(super::Service)]
+async fn is_outdated(
+	&self,
+	pdu: &PduEvent,
+	room_id: &RoomId,
+	room_version_id: &RoomVersionId,
+	claimed: &HashMap<(StateEventType, StateKey), PduEvent>,
+) -> Result<bool> {
+	let timeline = &self.services.timeline;
+	let mut seen = HashSet::new();
+	let mut queue: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
+	while let Some(event_id) = queue.pop() {
+		if !seen.insert(event_id.clone()) {
+			continue;
+		}
+		if seen.len() > MAX_KNOWN_EVENTS {
+			return Ok(true);
+		}
+		let Ok(event) = timeline.get_pdu_in_room(room_id, &event_id) else {
+			continue;
+		};
+		let Ok(count) = timeline.get_pdu_count(&event_id).await else {
+			queue.extend(event.prev_events().map(ToOwned::to_owned));
+			continue;
+		};
+
+		let state = self.state_after(room_id, &event).await?;
+		let known = self
+			.auth_events_of_state(pdu, room_id, room_version_id, &state)
+			.await?;
+		for (key, known) in known {
+			// The state on record for this one may be that of a later moment.
+			if !matches!(count, PduCount::Normal(_))
+				&& known.event_id != event.event_id
+				&& known.depth >= event.depth
+			{
+				continue;
+			}
+
+			let outdated = match claimed.get(&key) {
+				| None => true,
+				| Some(claimed) if claimed.event_id == known.event_id => false,
+				// Unlike others, these do not refer to the ones they replace.
+				| Some(claimed)
+					if key.0 == StateEventType::RoomJoinRules && claimed.depth < known.depth =>
+					true,
+				| Some(claimed) => self.was_replaced(room_id, claimed, known).await,
+			};
+			if outdated {
+				return Ok(true);
+			}
+		}
+	}
+
+	Ok(false)
+}
+
+/// What is on record as the state after an event, if anything.
+#[implement(super::Service)]
+async fn state_after(
+	&self,
+	room_id: &RoomId,
+	event: &PduEvent,
+) -> Result<HashMap<u64, OwnedEventId>> {
+	let accessor = &self.services.state_accessor;
+	let root_handle = match accessor.pdu_roothandle_after_event(&event.event_id).await {
+		| Ok(root_handle) => root_handle,
+		| Err(e) if e.is_not_found() => return Ok(HashMap::new()),
+		| Err(e) => return Err(e),
+	};
+	let mut state: HashMap<_, _> = accessor
+		.state_full_ids_hamt(room_id, &root_handle)
+		.try_collect()
+		.await?;
+	if let Some(state_key) = &event.state_key {
+		let key = self
+			.services
+			.short
+			.get_or_create_shortstatekey(&event.kind.to_string().into(), state_key)
+			.await;
+		state.insert(key, event.event_id.clone());
+	}
+
+	Ok(state)
+}
+
+/// Whether a state event is one of those that led to a later one of the same key.
+///
+/// The later one may refer to it. But who sent it could have left that out, so this
+/// also goes by what this server had in the state before.
+#[implement(super::Service)]
+async fn was_replaced(&self, room_id: &RoomId, earlier: &PduEvent, later: PduEvent) -> bool {
+	let timeline = &self.services.timeline;
+	let accessor = &self.services.state_accessor;
+	let kind = StateEventType::from(earlier.kind.to_string());
+	let state_key = earlier.state_key().unwrap_or_default();
+
+	let mut seen = HashSet::new();
+	let mut queue = vec![later];
+	while let Some(later) = queue.pop() {
+		if !seen.insert(later.event_id.clone()) {
+			continue;
+		}
+		if later.event_id == earlier.event_id || seen.len() > MAX_KNOWN_EVENTS {
+			return true;
+		}
+
+		queue.extend(
+			later
+				.auth_events()
+				.filter_map(|event_id| timeline.get_pdu_in_room(room_id, event_id).ok())
+				.filter(|event| {
+					event.kind == earlier.kind && event.state_key == earlier.state_key
+				}),
+		);
+		if !matches!(timeline.get_pdu_count(&later.event_id).await, Ok(PduCount::Normal(_))) {
+			continue;
+		}
+		if let Ok(root_handle) = accessor.pdu_roothandle_before_event(&later.event_id).await {
+			let before = accessor
+				.state_get_id_hamt(room_id, &root_handle, &kind, state_key)
+				.await;
+			queue.extend(
+				before
+					.ok()
+					.and_then(|event_id| timeline.get_pdu_in_room(room_id, &event_id).ok()),
+			);
+		}
+	}
+
+	false
 }
 
 /// Whether the state before an event is what this server has worked out from the
@@ -272,14 +419,15 @@ async fn rules_are_inherited<Pdu>(
 where
 	Pdu: Event + Send + Sync,
 {
-	// Without any power levels, there is nothing to go back to.
-	let Ok(current) = self
+	let current = match self
 		.services
 		.state_accessor
 		.room_state_get_id(room_id, &StateEventType::RoomPowerLevels, "")
 		.await
-	else {
-		return true;
+	{
+		| Ok(current) => current,
+		// Without any power levels, there is nothing to go back to.
+		| Err(e) => return e.is_not_found(),
 	};
 	let first = self.first_power_levels(room_id, &current);
 
@@ -433,10 +581,10 @@ fn first_power_levels(&self, room_id: &RoomId, event_id: &EventId) -> Option<Pdu
 
 #[cfg(test)]
 mod tests {
-	use std::time::Instant;
+	use std::{collections::HashMap, time::Instant};
 
 	use conduwuit::{PduEvent, matrix::Event};
-	use slipstream::{CanonicalJsonObject, EventId, RoomVersionId, codec, room_id};
+	use slipstream::{CanonicalJsonObject, EventId, OwnedEventId, RoomVersionId, codec, room_id};
 
 	use crate::{Services, rooms::state::tests::setup_test_services_with};
 
@@ -465,6 +613,7 @@ mod tests {
 			.iter()
 			.map(|event| format!(r#""{}""#, event.event_id))
 			.collect();
+		let depth = prev_event.map_or(1, |event| event.depth.saturating_add(1));
 		let prev_event = match prev_event {
 			| Some(event) => format!(r#""{}""#, event.event_id),
 			| None if kind == "m.room.create" => String::new(),
@@ -475,7 +624,7 @@ mod tests {
 			.unwrap_or_default();
 		let json: CanonicalJsonObject = codec::from_str(&format!(
 			r#"{{"room_id":"{room_id}","sender":"{sender}","type":"{kind}",{state_key}
-			"content":{content},"origin_server_ts":1,"depth":2,"prev_events":[{prev_event}],
+			"content":{content},"origin_server_ts":1,"depth":{depth},"prev_events":[{prev_event}],
 			"auth_events":[{}],"hashes":{{"sha256":""}},"signatures":{{}}}}"#,
 			auth_events.join(",")
 		))
@@ -536,18 +685,7 @@ mod tests {
 	async fn believes(services: &Services, event: &PduEvent, claimed: &[&PduEvent]) -> bool {
 		let room_id = &room_id!("!room:test.conduwuit.local");
 		let create = claimed[0];
-		let mut state = std::collections::HashMap::new();
-		for event in claimed {
-			let key = services
-				.rooms
-				.short
-				.get_or_create_shortstatekey(
-					&event.kind.to_string().into(),
-					event.state_key.as_deref().unwrap(),
-				)
-				.await;
-			state.insert(key, event.event_id.clone());
-		}
+		let state = ids(services, claimed).await;
 		let handler = &services.rooms.event_handler;
 		handler
 			.fetch_state_cache
@@ -572,6 +710,40 @@ mod tests {
 				.unwrap()
 		);
 		believed
+	}
+
+	/// Records the state after an event which was received live.
+	async fn put_state(services: &Services, event: &PduEvent, state: &[&PduEvent]) {
+		let room = room_id!("!room:test.conduwuit.local");
+		let state = ids(services, state).await;
+		let (root, nodes) = services
+			.rooms
+			.event_handler
+			.state_map_to_root_handle(&room, &state)
+			.await
+			.unwrap();
+		services
+			.rooms
+			.state
+			.set_event_roothandle_with_nodes(&room, &event.event_id, &root, &nodes)
+			.await
+			.unwrap();
+	}
+
+	async fn ids(services: &Services, events: &[&PduEvent]) -> HashMap<u64, OwnedEventId> {
+		let mut state = HashMap::new();
+		for event in events {
+			let key = services
+				.rooms
+				.short
+				.get_or_create_shortstatekey(
+					&event.kind.to_string().into(),
+					event.state_key.as_deref().unwrap(),
+				)
+				.await;
+			state.insert(key, event.event_id.clone());
+		}
+		state
 	}
 
 	fn create() -> PduEvent {
@@ -697,6 +869,158 @@ mod tests {
 		assert!(!believes(&says("eight"), &[c, alice, first, rules, bob, opened]).await);
 		// They have to be in the room.
 		assert!(!believes(&says("nine"), &[c, alice, first, rules]).await);
+	}
+
+	/// Someone who held back a branch can present the state from before they lost what
+	/// they had, which is genuine. That is refuted by what this server knows, however
+	/// the events are connected.
+	#[conduwuit_macros::async_test]
+	async fn states_do_not_go_back() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let member = "m.room.member";
+		let banned = r#"{"membership":"ban"}"#;
+		let carol = "@carol:remote.conduwuit.local";
+		let dave = "@dave:remote.conduwuit.local";
+
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let moderator = format!(r#"{{"users":{{"{ALICE}":100,"{carol}":50}}}}"#);
+		let first = &event("first", ALICE, LEVELS, &moderator, &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let mod_carol =
+			&event("carol", carol, (member, Some(carol)), JOIN, &[c, first, rules], None);
+		let dismissal =
+			&event("dismissal", ALICE, LEVELS, &power(ALICE, ""), &[c, alice, first], Some(bob));
+		let closed = &event(
+			"closed",
+			ALICE,
+			RULES,
+			r#"{"join_rule":"invite"}"#,
+			&[c, alice, dismissal],
+			Some(dismissal),
+		);
+		// Bob's client had changed the name in between, without mention of the join.
+		let renamed = &event(
+			"renamed",
+			BOB,
+			(member, Some(BOB)),
+			r#"{"membership":"join","displayname":"b"}"#,
+			&[c, first, rules],
+			Some(bob),
+		);
+		let ban = &event(
+			"ban",
+			ALICE,
+			(member, Some(BOB)),
+			banned,
+			&[c, alice, dismissal, renamed],
+			Some(closed),
+		);
+		let unban = &event(
+			"unban",
+			ALICE,
+			(member, Some(BOB)),
+			r#"{"membership":"leave"}"#,
+			&[c, alice, dismissal, ban],
+			None,
+		);
+		let invited = &event(
+			"invited",
+			ALICE,
+			(member, Some(BOB)),
+			r#"{"membership":"invite"}"#,
+			&[c, alice, dismissal, unban],
+			None,
+		);
+		let rejoined = &event(
+			"rejoined",
+			BOB,
+			(member, Some(BOB)),
+			JOIN,
+			&[c, dismissal, closed, invited],
+			None,
+		);
+		store(
+			&services,
+			&[
+				c, alice, first, rules, bob, mod_carol, dismissal, closed, renamed, ban, unban,
+				invited, rejoined,
+			],
+			Some(dismissal),
+		)
+		.await;
+		put_state(&services, rules, &[c, alice, first, rules]).await;
+		put_state(&services, bob, &[c, alice, first, rules, bob]).await;
+		put_state(&services, renamed, &[c, alice, first, rules, renamed, mod_carol]).await;
+		put_state(&services, ban, &[c, alice, dismissal, closed, ban, mod_carol]).await;
+
+		let body = r#"{"body":""}"#;
+		let refused = &event("refused", BOB, MESSAGE, body, &[c, bob, first], Some(ban));
+		services
+			.rooms
+			.timeline
+			.add_pdu_outlier(
+				&refused.event_id,
+				&refused.to_canonical_object(),
+				Some(&room_id!("!room:test.conduwuit.local")),
+			)
+			.await;
+
+		let hidden = "$hidden:remote.conduwuit.local";
+		let mut number = 0;
+		let mut after = |prev_events: &[&str],
+		                 sender: &str,
+		                 kind: (&str, Option<&str>),
+		                 content: &str,
+		                 auth_events: &[&PduEvent]| {
+			number += 1;
+			let event =
+				event(&format!("claim{number}"), sender, kind, content, auth_events, None);
+			let mut json = event.to_canonical_object();
+			json.insert(
+				"prev_events".to_owned(),
+				codec::from_str(&format!("{prev_events:?}")).unwrap(),
+			);
+			PduEvent::from_id_val(&event.event_id, json, event.room_id()).unwrap()
+		};
+		let ban_id = ban.event_id.as_str();
+		let known = &[c, alice, dismissal, closed, mod_carol][..];
+		for prev_events in [&[refused.event_id.as_str()][..], &[ban_id, hidden]] {
+			// The ban did not happen, or they never were there.
+			for membership in [bob, renamed] {
+				let event = after(prev_events, BOB, MESSAGE, body, &[c, bob, first]);
+				let claimed = [known, &[membership]].concat();
+				assert!(!believes(&services, &event, &claimed).await, "{prev_events:?}");
+			}
+			let event = after(prev_events, BOB, (member, Some(BOB)), JOIN, &[c, first, rules]);
+			let open = [c, alice, dismissal, rules, mod_carol];
+			assert!(!believes(&services, &event, &open).await, "{prev_events:?}");
+			// The room is still open to everyone.
+			let event = after(prev_events, dave, (member, Some(dave)), JOIN, &[c, first, rules]);
+			assert!(!believes(&services, &event, &open).await, "{prev_events:?}");
+			// Carol is still a moderator.
+			let topic = ("m.room.topic", Some(""));
+			let event =
+				after(prev_events, carol, topic, r#"{"topic":""}"#, &[c, first, mod_carol]);
+			let claimed = [c, alice, first, closed, mod_carol, ban];
+			assert!(!believes(&services, &event, &claimed).await, "{prev_events:?}");
+
+			// Whatever else has happened on the other branch is still possible.
+			let event = after(prev_events, BOB, MESSAGE, body, &[c, rejoined, dismissal]);
+			let claimed = [known, &[rejoined]].concat();
+			assert!(believes(&services, &event, &claimed).await, "{prev_events:?}");
+			let event = after(prev_events, carol, MESSAGE, body, &[c, mod_carol, dismissal]);
+			assert!(
+				believes(&services, &event, &[known, &[ban]].concat()).await,
+				"{prev_events:?}"
+			);
+		}
+
+		// Before all of that, nothing speaks against it.
+		let event =
+			after(&[renamed.event_id.as_str(), hidden], BOB, MESSAGE, body, &[c, renamed, first]);
+		assert!(believes(&services, &event, &[c, alice, first, rules, renamed]).await);
 	}
 
 	/// Rooms do not need to have power levels, in which case anyone can set them. That

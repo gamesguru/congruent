@@ -228,10 +228,10 @@ pub(super) async fn history_visibility_before(
 				// A room which has a visibility may have had one back then, and it is only
 				// missing from what another server gave as the state.
 				if !self.received_live(&event.event_id).await
-					&& self
+					&& !self
 						.room_state_get_id(room_id, &StateEventType::RoomHistoryVisibility, "")
 						.await
-						.is_ok()
+						.is_err_and(|e| e.is_not_found())
 				{
 					return Err(e);
 				}
