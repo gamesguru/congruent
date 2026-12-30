@@ -297,10 +297,22 @@ async fn departed_user_was_joined_since(
 		| Err(_) => return false,
 	};
 
+	let depth_at_event = self
+		.services
+		.timeline
+		.get_pdu_in_room(room_id, &membership_at_event)
+		.ok()
+		.map(|membership| membership.depth());
+
 	let mut membership = joined;
 	for _ in 0..MAX_MEMBERSHIP_CHANGES {
 		if membership.event_id == membership_at_event {
 			return true;
+		}
+
+		// Everything further back is older still.
+		if depth_at_event.is_some_and(|depth| membership.depth() < depth) {
+			return false;
 		}
 
 		let Some(earlier) = self.previous_membership(user_id, room_id, &membership) else {
