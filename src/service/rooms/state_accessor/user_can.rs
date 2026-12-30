@@ -202,7 +202,7 @@ pub async fn user_can_see_event(
 /// Fails if that is not known, rather than mistaking it for a room which has not
 /// set its visibility.
 #[implement(super::Service)]
-async fn history_visibility_before(
+pub(super) async fn history_visibility_before(
 	&self,
 	room_id: &RoomId,
 	event: &Pdu,
@@ -224,6 +224,17 @@ async fn history_visibility_before(
 			if event.kind != TimelineEventType::RoomCreate {
 				self.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomCreate, "")
 					.await?;
+
+				// A room which has a visibility may have had one back then, and it is only
+				// missing from what another server gave as the state.
+				if !self.received_live(&event.event_id).await
+					&& self
+						.room_state_get_id(room_id, &StateEventType::RoomHistoryVisibility, "")
+						.await
+						.is_ok()
+				{
+					return Err(e);
+				}
 			}
 
 			Ok(HistoryVisibility::Shared)
@@ -235,7 +246,7 @@ async fn history_visibility_before(
 /// The membership of a user in the state before an event, if they had one. Fails
 /// if that is not known.
 #[implement(super::Service)]
-async fn membership_before(
+pub(super) async fn membership_before(
 	&self,
 	room_id: &RoomId,
 	event: &Pdu,
@@ -279,14 +290,19 @@ async fn state_event_before(
 	// as when a room has reached the greatest depth.
 	if state_event.depth < event.depth
 		|| state_event.event_id == event.event_id
-		|| matches!(
-			self.services.timeline.get_pdu_count(&event.event_id).await,
-			Ok(PduCount::Normal(_))
-		) {
+		|| self.received_live(&event.event_id).await
+	{
 		return Ok(state_event);
 	}
 
 	Err(err!("{state_event_id} is not from before {}", event.event_id))
+}
+
+/// Whether an event was received as it was sent, so that the state before it is
+/// what this server worked out at the time. Others came to it as history.
+#[implement(super::Service)]
+pub(super) async fn received_live(&self, event_id: &EventId) -> bool {
+	matches!(self.services.timeline.get_pdu_count(event_id).await, Ok(PduCount::Normal(_)))
 }
 
 /// Whether a member of a room was joined when an event was sent, going by the
@@ -451,7 +467,7 @@ fn departure(history: &[Membership]) -> Option<usize> {
 /// Whether a user who has left a room was joined to it when an event was sent,
 /// or at any point after that. `membership` is what they had before the event.
 #[implement(super::Service)]
-async fn departed_user_was_joined_since(
+pub(super) async fn departed_user_was_joined_since(
 	&self,
 	user_id: &UserId,
 	room_id: &RoomId,
@@ -514,9 +530,9 @@ fn previous_membership(&self, room_id: &RoomId, later: &Pdu) -> Result<Option<Pd
 	missing.map_or(Ok(None), Err)
 }
 
-fn is_join(event: &Pdu) -> bool { has_membership(event, &MembershipState::Join) }
+pub(super) fn is_join(event: &Pdu) -> bool { has_membership(event, &MembershipState::Join) }
 
-fn is_invite(event: &Pdu) -> bool { has_membership(event, &MembershipState::Invite) }
+pub(super) fn is_invite(event: &Pdu) -> bool { has_membership(event, &MembershipState::Invite) }
 
 fn has_membership(event: &Pdu, membership: &MembershipState) -> bool {
 	event

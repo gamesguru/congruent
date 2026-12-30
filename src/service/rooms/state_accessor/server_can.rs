@@ -1,15 +1,29 @@
-use conduwuit::{Event, implement};
+use std::{
+	collections::BTreeSet,
+	sync::{Arc, atomic::Ordering},
+};
+
+use conduwuit::{Event, Pdu, debug, implement, utils::stream::ReadyExt};
 use futures::StreamExt;
+use rezzy::hamt::RootHandle;
 use slipstream::{
-	OwnedEventId, OwnedRoomId, OwnedServerName, UserId,
+	OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
 	events::{
 		StateEventType, TimelineEventType,
-		room::history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
+		room::{history_visibility::HistoryVisibility, member::MembershipState},
 	},
 };
 
-/// Whether a server is allowed to see an event through federation, based on
-/// the room's history_visibility at that event's state.
+use super::user_can::{is_invite, is_join};
+
+/// Whether a server is allowed to see an event through federation, based on the
+/// room's history_visibility and the memberships of its users when it was sent.
+///
+/// This goes for the content of the event. What other servers need to follow the
+/// room is given to them in any case, see `/state` and `/event_auth`.
+///
+/// What the room allows today says nothing about its past. If that is not known,
+/// a user of the server has to have been joined at the time.
 #[implement(super::Service)]
 pub async fn server_can_see_event(
 	&self,
@@ -17,32 +31,11 @@ pub async fn server_can_see_event(
 	room_id: OwnedRoomId,
 	event_id: OwnedEventId,
 ) -> bool {
-	if event_id.server_name().as_ref() == Some(&origin) {
-		return true;
-	}
+	let Ok(event) = self.services.timeline.get_pdu_in_room(&room_id, &event_id) else {
+		return false;
+	};
 
-	let timeline = self.services.timeline.clone();
-	let runtime = self.services.server.runtime().clone();
-	let lookup_event_id = event_id.clone();
-	let pdu = runtime
-		.spawn_blocking(move || timeline.get_pdu(&lookup_event_id))
-		.await;
-	if let Ok(Ok(pdu)) = pdu {
-		if pdu.sender.server_name() == origin
-			|| pdu.origin.as_deref() == Some(&origin)
-			|| pdu.kind == TimelineEventType::RoomCreate
-			|| (pdu.kind == TimelineEventType::RoomMember
-				&& pdu
-					.state_key()
-					.and_then(|k| UserId::parse(k).ok())
-					.is_some_and(|u| u.server_name() == origin))
-		{
-			return true;
-		}
-	}
-
-	// Fast path: check current room visibility
-	if self.is_world_readable(&room_id).await {
+	if is_from(&event, &origin) || event.kind == TimelineEventType::RoomCreate {
 		return true;
 	}
 
@@ -52,109 +45,162 @@ pub async fn server_can_see_event(
 		.server_in_room(&origin, &room_id)
 		.await;
 
-	// Fast path: if the server has joined users and visibility is Shared,
-	// all history is visible. Invited/knocked servers don't qualify.
-	if server_in_room {
-		if let Ok(room_root) = self.services.state.get_room_state_hamt(&room_id).await {
-			let history_visibility = self
-				.state_get_content_hamt(
-					&room_id,
-					&room_root,
-					&StateEventType::RoomHistoryVisibility,
-					"",
-				)
-				.await
-				.map_or(HistoryVisibility::Shared, |c: RoomHistoryVisibilityEventContent| {
-					c.history_visibility
-				});
+	// Servers in the room get these along with the state of the room.
+	if server_in_room
+		&& (authorizes_others(&event) || self.is_current_state(&room_id, &event).await)
+	{
+		return true;
+	}
 
-			if history_visibility == HistoryVisibility::Shared {
-				return true;
+	let root_handle = Box::pin(self.pdu_roothandle_before_event(&event_id))
+		.await
+		.ok();
+	let visibility = match &root_handle {
+		| Some(root_handle) =>
+			Box::pin(self.history_visibility_before(&room_id, &event, root_handle))
+				.await
+				.ok(),
+		| None => None,
+	};
+	match visibility {
+		| Some(HistoryVisibility::WorldReadable) => return true,
+		| Some(HistoryVisibility::Shared) if server_in_room => return true,
+		| _ => {},
+	}
+
+	// The state before events which are history to this server is that which others
+	// gave for them, or of another moment. That could claim anything about the users
+	// of the server that is asking, as could the depth of their memberships.
+	let received_live = self.received_live(&event_id).await;
+	if let (Some(root_handle), true) = (&root_handle, received_live) {
+		if visibility == Some(HistoryVisibility::Shared) {
+			for user_id in self.server_members(&room_id, &origin).await.iter() {
+				let membership = self
+					.membership_before(&room_id, &event, root_handle, user_id)
+					.await;
+				if self
+					.departed_user_was_joined_since(user_id, &room_id, &event, membership)
+					.await
+				{
+					return true;
+				}
+			}
+		} else {
+			match self
+				.server_membership_before(&room_id, &event, root_handle, &origin)
+				.await
+			{
+				| Some(MembershipState::Join) => return true,
+				| Some(MembershipState::Invite)
+					if visibility == Some(HistoryVisibility::Invited) =>
+					return true,
+				| _ => {},
 			}
 		}
 	}
 
-	// Fallback when the event's state root is missing (outliers, force-set
-	// imports, DB corruption). Check current room visibility instead of blindly
-	// granting.
-	let Ok(root_handle) = self.pdu_roothandle_before_event(&event_id).await else {
-		if let Ok(room_root) = self.services.state.get_room_state_hamt(&room_id).await {
-			let hv = self
-				.state_get_content_hamt(
-					&room_id,
-					&room_root,
-					&StateEventType::RoomHistoryVisibility,
-					"",
-				)
-				.await
-				.map_or(HistoryVisibility::Shared, |c: RoomHistoryVisibilityEventContent| {
-					c.history_visibility
-				});
+	if visibility.is_none() || !received_live {
+		self.services
+			.server
+			.metrics
+			.history_visibility_unknown
+			.fetch_add(1, Ordering::Relaxed);
+		debug!(
+			%origin,
+			%room_id,
+			%event_id,
+			?visibility,
+			"Withholding an event without knowing which servers could see it when it was sent"
+		);
+	}
 
-			return match hv {
-				| HistoryVisibility::WorldReadable => true,
-				| HistoryVisibility::Shared => server_in_room,
-				| _ => false,
-			};
+	false
+}
+
+/// Whether any user of a server was joined in the state before an event, or at
+/// least invited. The event has to be one that was received live, for which this
+/// depends on nothing but that state.
+#[implement(super::Service)]
+async fn server_membership_before(
+	&self,
+	room_id: &RoomId,
+	event: &Pdu,
+	root_handle: &RootHandle,
+	server: &ServerName,
+) -> Option<MembershipState> {
+	let key = (room_id.to_owned(), root_handle.clone(), server.to_owned());
+	if let Some(membership) = self.server_memberships.get(&key) {
+		return membership;
+	}
+
+	let mut best = None;
+	let mut complete = true;
+	for user_id in self.server_members(room_id, server).await.iter() {
+		match self
+			.membership_before(room_id, event, root_handle, user_id)
+			.await
+		{
+			| Ok(Some(membership)) if is_join(&membership) => {
+				best = Some(MembershipState::Join);
+				complete = true;
+				break;
+			},
+			| Ok(Some(membership)) if is_invite(&membership) =>
+				best = Some(MembershipState::Invite),
+			| Ok(_) => {},
+			| Err(_) => complete = false,
 		}
+	}
 
-		return false;
+	if complete {
+		self.server_memberships.insert(key, best.clone());
+	}
+	best
+}
+
+/// The users of a server who have a membership of a room, or have had one. Those
+/// who left or whose invite was withdrawn remain in the state of the room.
+#[implement(super::Service)]
+async fn server_members(&self, room_id: &RoomId, server: &ServerName) -> Arc<[OwnedUserId]> {
+	let Ok(root_handle) = self.services.state.get_room_state_hamt(room_id).await else {
+		return Arc::default();
 	};
 
-	let history_visibility = self
-		.state_get_content_hamt(
-			&room_id,
-			&root_handle,
-			&StateEventType::RoomHistoryVisibility,
-			"",
-		)
-		.await
-		.map_or(HistoryVisibility::Shared, |c: RoomHistoryVisibilityEventContent| {
-			c.history_visibility
-		});
-
-	match history_visibility {
-		| HistoryVisibility::WorldReadable => true,
-		| HistoryVisibility::Shared | HistoryVisibility::Custom(_) => {
-			// Spec: servers with joined users can see all history.
-			// Invited/knocked servers do NOT qualify for shared visibility.
-			server_in_room
-		},
-		| HistoryVisibility::Invited => {
-			// Allow if any member on requesting server was AT LEAST invited at that state
-			let mut members = self
-				.services
-				.state_cache
-				.room_useroncejoined(&room_id)
-				.chain(self.services.state_cache.room_members_invited(&room_id));
-
-			while let Some(member) = members.next().await {
-				if member.server_name() == origin
-					&& self
-						.user_was_invited_hamt(&room_id, &root_handle, &member)
-						.await
-				{
-					return true;
-				}
-			}
-
-			false
-		},
-		| HistoryVisibility::Joined => {
-			// Allow if any member on requesting server was joined at that state
-			let mut members = self.services.state_cache.room_useroncejoined(&room_id);
-
-			while let Some(member) = members.next().await {
-				if member.server_name() == origin
-					&& self
-						.user_was_joined_hamt(&room_id, &root_handle, &member)
-						.await
-				{
-					return true;
-				}
-			}
-
-			false
-		},
+	let key = (room_id.to_owned(), root_handle.clone(), server.to_owned());
+	if let Some(members) = self.server_members.get(&key) {
+		return members;
 	}
+
+	let members: BTreeSet<_> = self
+		.state_keys_with_ids_hamt(room_id, root_handle, &StateEventType::RoomMember)
+		.ready_filter_map(|(user_id, _)| OwnedUserId::parse(user_id.as_str()).ok())
+		.ready_filter(|user_id| user_id.server_name() == server)
+		.collect()
+		.await;
+	let members: Arc<[_]> = members.into_iter().collect();
+	self.server_members.insert(key, members.clone());
+
+	members
+}
+
+/// Whether an event is by a user of the server, or about their membership.
+fn is_from(event: &Pdu, server: &ServerName) -> bool {
+	event.sender.server_name() == server
+		|| event.kind == TimelineEventType::RoomMember
+			&& event
+				.state_key()
+				.and_then(|user_id| UserId::parse(user_id).ok())
+				.is_some_and(|user_id| user_id.server_name() == server)
+}
+
+/// Whether an event is of a kind that others refer to as their auth events.
+fn authorizes_others(event: &Pdu) -> bool {
+	event.state_key.is_some()
+		&& matches!(
+			event.kind,
+			TimelineEventType::RoomPowerLevels
+				| TimelineEventType::RoomJoinRules
+				| TimelineEventType::RoomMember
+				| TimelineEventType::RoomThirdPartyInvite
+		)
 }

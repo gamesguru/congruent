@@ -5,6 +5,9 @@ use slipstream::{MilliSecondsSinceUnixEpoch, api::federation::event::get_event_b
 use super::AccessCheck;
 use crate::{Ruma, router::extract::State};
 
+/// How far to look for an event that the server may see
+const SCAN_MAX: usize = 1500;
+
 /// # `GET /_matrix/federation/v1/timestamp_to_event/{roomId}`
 ///
 /// Get the ID of the event closest to the given timestamp.
@@ -38,21 +41,18 @@ pub(crate) async fn get_event_by_timestamp_route(
 	let stream = services
 		.rooms
 		.timeline
-		.pdus_by_timestamp(room_id, body.ts.0, body.dir);
+		.pdus_by_timestamp(room_id, body.ts.0, body.dir)
+		.take(SCAN_MAX);
 	pin_mut!(stream);
 
 	while let Some(item) = stream.next().await {
 		let pdu = item?;
 
-		if (AccessCheck {
-			services: &services,
-			origin: body.origin(),
-			room_id,
-			event_id: Some(&pdu.event_id),
-		})
-		.check()
-		.await
-		.is_ok()
+		if services
+			.rooms
+			.state_accessor
+			.server_can_see_event(body.origin().to_owned(), room_id.clone(), pdu.event_id.clone())
+			.await
 		{
 			return Ok(get_event_by_timestamp::v1::Response::new(
 				pdu.event_id.clone(),
