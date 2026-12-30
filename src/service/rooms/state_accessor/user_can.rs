@@ -231,16 +231,33 @@ pub async fn last_departure(&self, user_id: &UserId, room_id: &RoomId) -> Option
 		return None;
 	}
 
+	let latest = self.latest_membership(user_id, room_id).await?;
+	self.departure_before(user_id, room_id, latest)
+}
+
+/// The latest membership event of a user who is not in a room, as far as there is
+/// one. This may still be a join, if they were taken out of the room without an
+/// event.
+#[implement(super::Service)]
+async fn latest_membership(&self, user_id: &UserId, room_id: &RoomId) -> Option<Pdu> {
 	// The room's state goes stale once the last local user is gone, while a leave
 	// that another server helped with is only kept with the membership.
-	let mut later = match self.services.state_cache.left_state(user_id, room_id).await {
-		| Ok(Some(leave)) => leave,
+	match self.services.state_cache.left_state(user_id, room_id).await {
+		| Ok(Some(leave)) => Some(leave),
 		| _ => self
 			.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
 			.await
-			.ok()?,
-	};
+			.ok(),
+	}
+}
 
+#[implement(super::Service)]
+fn departure_before(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	mut later: Pdu,
+) -> Option<Departure> {
 	for _ in 0..MAX_MEMBERSHIP_CHANGES {
 		let earlier = self.previous_membership(user_id, room_id, &later)?;
 		if !is_join(&later) && is_join(&earlier) {
@@ -267,42 +284,54 @@ async fn departed_user_was_joined_since(
 	event_id: &EventId,
 	root_handle: &rezzy::hamt::RootHandle,
 ) -> bool {
-	let Some(Departure { departed, joined }) = self.last_departure(user_id, room_id).await else {
+	let Some(latest) = self.latest_membership(user_id, room_id).await else {
 		return false;
 	};
-
-	// The state before a merge event includes the event itself, in which case the
-	// departure would appear to come after the departure.
-	if departed.event_id == *event_id
-		|| self
-			.user_was_joined_hamt(room_id, root_handle, user_id)
-			.await
-	{
-		return true;
-	}
 
 	let membership_at_event = match self
 		.state_get_id_hamt(room_id, root_handle, &StateEventType::RoomMember, user_id.as_str())
 		.await
 	{
-		| Ok(membership) => membership,
-		// The user had no membership yet. A state reset can also remove one, but not
-		// from the events that came before the join.
-		| Err(e) if e.is_not_found() =>
-			return self
-				.services
-				.timeline
-				.get_pdu_in_room(room_id, event_id)
-				.is_ok_and(|event| event.depth() < joined.depth()),
+		| Ok(membership) => Some(membership),
+		| Err(e) if e.is_not_found() => None,
 		| Err(_) => return false,
 	};
+	let membership = membership_at_event.as_ref().and_then(|membership| {
+		self.services
+			.timeline
+			.get_pdu_in_room(room_id, membership)
+			.ok()
+	});
 
-	let depth_at_event = self
-		.services
-		.timeline
-		.get_pdu_in_room(room_id, &membership_at_event)
-		.ok()
-		.map(|membership| membership.depth());
+	// A user who was joined needs no further proof, unless nothing is known to have
+	// come after that join. They are out of the room, so they left at some point,
+	// but there is no telling whether that was before the event.
+	if membership.as_ref().is_some_and(is_join) {
+		return membership_at_event.as_ref() != Some(&latest.event_id);
+	}
+
+	let Some(Departure { departed, joined }) = self.departure_before(user_id, room_id, latest)
+	else {
+		return false;
+	};
+
+	// The state before a merge event includes the event itself, in which case the
+	// departure would appear to come after the departure.
+	if departed.event_id == *event_id {
+		return true;
+	}
+
+	// The user had no membership yet. A state reset can also remove one, but not
+	// from the events that came before the join.
+	let Some(membership_at_event) = membership_at_event else {
+		return self
+			.services
+			.timeline
+			.get_pdu_in_room(room_id, event_id)
+			.is_ok_and(|event| event.depth() < joined.depth());
+	};
+
+	let depth_at_event = membership.map(|membership| membership.depth());
 
 	let mut membership = joined;
 	for _ in 0..MAX_MEMBERSHIP_CHANGES {

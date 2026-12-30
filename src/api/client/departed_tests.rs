@@ -354,6 +354,60 @@ async fn losing_a_membership_to_a_state_reset_grants_nothing() {
 }
 
 #[conduwuit_macros::async_test]
+async fn joined_periods_need_no_further_proof() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+	let before = test.message(&alice, &room).await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	let during = test.message(&alice, &room).await;
+	let leave = test
+		.membership(&bob, &bob, &room, MembershipState::Leave)
+		.await;
+	let after = test.message(&alice, &room).await;
+
+	// A leave which does not lead back to the join.
+	let rooms = &test.services.rooms;
+	let mut leave = rooms.timeline.get_pdu(&leave).unwrap();
+	leave.auth_events = Vec::new();
+	rooms
+		.state_cache
+		.mark_as_left(&bob, &room, Some(leave))
+		.await;
+
+	assert!(sees(&test, &bob, &room, &during).await);
+	assert!(!sees(&test, &bob, &room, &before).await);
+	assert!(!sees(&test, &bob, &room, &after).await);
+}
+
+#[conduwuit_macros::async_test]
+async fn leaving_without_an_event_grants_nothing() {
+	let test = TestServices::new();
+	let alice = test.user("alice").await;
+	let bob = test.user("bob").await;
+	let room = test.room(&alice, JoinRule::Public).await;
+
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	let first = test.message(&alice, &room).await;
+	test.membership(&bob, &bob, &room, MembershipState::Leave)
+		.await;
+	test.membership(&bob, &bob, &room, MembershipState::Join)
+		.await;
+	test.services
+		.rooms
+		.state_cache
+		.mark_as_left(&bob, &room, None)
+		.await;
+	let after = test.message(&alice, &room).await;
+
+	assert!(sees(&test, &bob, &room, &first).await);
+	assert!(!sees(&test, &bob, &room, &after).await);
+}
+
+#[conduwuit_macros::async_test]
 async fn current_state_is_for_current_members() {
 	// The bypass is only meant for users who have joined the room.
 	for config in ["", "allow_local_users_to_bypass_history_visibility = true"] {
