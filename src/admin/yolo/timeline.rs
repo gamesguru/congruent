@@ -104,6 +104,52 @@ pub(super) async fn rebuild_state(&self, room_id: OwnedRoomId) -> Result {
 }
 
 #[admin_command]
+pub(super) async fn audit_state(&self, room_id: OwnedRoomId, verbose: bool) -> Result {
+	self.bail_restricted()?;
+
+	self.write_str(&format!("Auditing historical state associations for {room_id}..."))
+		.await?;
+	let report = Box::pin(
+		self.services
+			.rooms
+			.timeline
+			.audit_state_associations(&room_id),
+	)
+	.await?;
+
+	let mut output = format!(
+		"State audit for {}: {} events checked — {} verified, {} mismatched, {} missing roots, \
+		 {} unauthorized, {} unverifiable. No room data was changed.\n",
+		report.room_id,
+		report.total,
+		report.verified,
+		report.mismatched,
+		report.missing_roots,
+		report.unauthorized,
+		report.unverifiable,
+	);
+	if let Some(error) = &report.replay_error {
+		let _ = writeln!(output, "Replay error: {error}");
+	}
+	if verbose {
+		for (label, events) in [
+			("mismatched", &report.mismatched_samples),
+			("missing root", &report.missing_root_samples),
+			("unauthorized", &report.unauthorized_samples),
+			("unverifiable", &report.unverifiable_samples),
+		] {
+			if !events.is_empty() {
+				let _ = writeln!(output, "{label} (sample):");
+				for event_id in events {
+					let _ = writeln!(output, "  {event_id}");
+				}
+			}
+		}
+	}
+	self.write_str(&output).await
+}
+
+#[admin_command]
 pub(super) async fn purge_timeline_pdu(&self, event_id: OwnedEventId) -> Result {
 	self.bail_restricted()?;
 

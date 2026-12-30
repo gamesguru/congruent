@@ -1727,4 +1727,105 @@ mod tests {
 		let found = handler.first_power_levels(&room, &all.last().unwrap().event_id);
 		assert_eq!(found.unwrap().event_id, first.event_id);
 	}
+
+	/// The read-only audit distinguishes a root from before the event from a
+	/// missing root, and never changes the stored associations.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_reports_mismatched_roots() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let ban = &event(
+			"ban",
+			ALICE,
+			(member, Some(BOB)),
+			r#"{"membership":"ban"}"#,
+			&[c, alice, first, bob],
+			Some(bob),
+		);
+		store(&services, &[c, alice, first, rules, bob, ban], Some(first)).await;
+		put_state(&services, bob, &[c, alice, first, rules, bob]).await;
+		// The old promotion path attached the state from before the event.
+		put_state(&services, ban, &[c, alice, first, rules, bob]).await;
+
+		let before = services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&ban.event_id)
+			.await
+			.unwrap();
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, 6);
+		assert_eq!(report.mismatched, 1);
+		assert_eq!(report.mismatched_samples, vec![ban.event_id.clone()]);
+		assert!(report.verified >= 1);
+		assert!(report.missing_roots >= 4);
+		assert_eq!(report.unverifiable, 0);
+		let after = services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&ban.event_id)
+			.await
+			.unwrap();
+		assert!(before == after);
+	}
+
+	/// A forged state event is reported as unauthorized and is not applied while
+	/// replaying state for its descendants.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_reports_unauthorized_history() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let forged = &event("forged", BOB, LEVELS, &power(BOB, ""), &[c, bob], Some(bob));
+		let after = &event("after", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob], Some(forged));
+		store(&services, &[c, alice, first, rules, bob, forged, after], Some(first)).await;
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.unauthorized, 1);
+		assert_eq!(report.unauthorized_samples, vec![forged.event_id.clone()]);
+		assert_eq!(report.unverifiable, 1);
+		assert_eq!(report.unverifiable_samples, vec![after.event_id.clone()]);
+		assert!(report.replay_error.is_none());
+	}
+
+	/// A timeline event whose predecessor is absent is unverifiable rather than
+	/// treated as a clean root.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_reports_incomplete_predecessors() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		let gap = &event("gap", ALICE, MESSAGE, r#"{"body":""}"#, &[c], None);
+		store(&services, &[c, gap], None).await;
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.unverifiable, 1);
+		assert_eq!(report.unverifiable_samples, vec![gap.event_id.clone()]);
+	}
 }

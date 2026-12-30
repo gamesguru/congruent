@@ -12,7 +12,7 @@ use conduwuit_core::{
 };
 use rezzy::bitmap::Bitmap;
 use slipstream::{
-	OwnedEventId, OwnedUserId, RoomId, RoomVersionId,
+	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
 	events::{StateEventType, TimelineEventType},
 };
 
@@ -33,6 +33,141 @@ type EventMeta = (
 	Option<(String, String)>,
 	u64,
 );
+
+/// Maximum number of event IDs listed per category in an audit report.
+const MAX_AUDIT_SAMPLES: usize = 20;
+
+/// Read-only comparison between stored per-event state roots and state replayed
+/// from each event's predecessors in the timeline.
+#[derive(Debug, Clone)]
+pub struct StateAuditReport {
+	pub room_id: OwnedRoomId,
+	pub total: usize,
+	pub verified: usize,
+	pub mismatched: usize,
+	pub missing_roots: usize,
+	pub unauthorized: usize,
+	pub unverifiable: usize,
+	pub mismatched_samples: Vec<OwnedEventId>,
+	pub missing_root_samples: Vec<OwnedEventId>,
+	pub unauthorized_samples: Vec<OwnedEventId>,
+	pub unverifiable_samples: Vec<OwnedEventId>,
+	pub replay_error: Option<String>,
+}
+
+impl StateAuditReport {
+	fn record_sample(samples: &mut Vec<OwnedEventId>, event_id: &OwnedEventId) {
+		if samples.len() < MAX_AUDIT_SAMPLES {
+			samples.push(event_id.clone());
+		}
+	}
+}
+
+fn typed_unverifiable(report: &mut StateAuditReport, event_id: &OwnedEventId) {
+	report.unverifiable = report.unverifiable.saturating_add(1);
+	StateAuditReport::record_sample(&mut report.unverifiable_samples, event_id);
+}
+
+struct AuditStateProvider<'a> {
+	state: &'a rezzy::SharedState<String>,
+	events: &'a HashMap<String, rezzy::LeanEvent>,
+}
+
+impl rezzy::auth::StateProvider<String> for AuditStateProvider<'_> {
+	fn get_event(&self, event_type: &str, state_key: &str) -> Option<&rezzy::LeanEvent<String>> {
+		let key = (rezzy::EventType::from(event_type.to_owned()), state_key.to_owned());
+		let event_id = self.state.get(&key)?;
+		self.events.get(event_id)
+	}
+}
+
+fn audit_auth_check(
+	event: &rezzy::LeanEvent<String>,
+	state: &rezzy::SharedState<String>,
+	events: &HashMap<String, rezzy::LeanEvent>,
+	room_version: &RoomVersionId,
+) -> bool {
+	let provider = AuditStateProvider { state, events };
+	let version = rooms::auth_adapter::to_state_res_version(room_version);
+	if is_msc3389(room_version) {
+		rezzy::auth::check_auth_with_rules::<rezzy::unstable::msc3389::Msc3389, _>(
+			event, &provider, version, None,
+		)
+		.is_ok()
+	} else {
+		rezzy::auth::check_auth(event, &provider, version, None).is_ok()
+	}
+}
+
+fn shared_state_digest(state: &rezzy::SharedState<String>) -> [u8; 32] {
+	let mut lattice = rezzy::incremental::LtHash::default();
+	for ((kind, key), event_id) in state {
+		lattice.insert(kind.as_str(), key.as_str(), event_id.as_str());
+	}
+	lattice.digest()
+}
+
+fn shared_to_state_map(state: &rezzy::SharedState<String>) -> StateMap<OwnedEventId> {
+	state
+		.iter()
+		.filter_map(|((kind, key), event_id)| {
+			let event_id = OwnedEventId::parse(event_id.as_str()).ok()?;
+			Some((
+				(StateEventType::from(kind.to_string()), StateKey::from(key.clone())),
+				event_id,
+			))
+		})
+		.collect()
+}
+
+fn state_map_to_shared(state: StateMap<OwnedEventId>) -> rezzy::SharedState<String> {
+	state
+		.into_iter()
+		.map(|((kind, key), event_id)| {
+			(
+				(rezzy::EventType::from(kind.to_string()), key.to_string()),
+				event_id.to_string(),
+			)
+		})
+		.collect()
+}
+
+fn timeline_has_cycle(events_meta: &[EventMeta], event_set: &HashSet<OwnedEventId>) -> bool {
+	let mut indegree: HashMap<&OwnedEventId, usize> =
+		events_meta.iter().map(|(eid, ..)| (eid, 0_usize)).collect();
+	let mut children: HashMap<&OwnedEventId, Vec<&OwnedEventId>> = HashMap::new();
+	for (eid, prev, ..) in events_meta {
+		for parent in prev {
+			if event_set.contains(parent) {
+				*indegree.entry(eid).or_default() = indegree
+					.get(eid)
+					.copied()
+					.unwrap_or_default()
+					.saturating_add(1);
+				children.entry(parent).or_default().push(eid);
+			}
+		}
+	}
+	let mut ready: Vec<&OwnedEventId> = indegree
+		.iter()
+		.filter_map(|(eid, degree)| (*degree == 0).then_some(*eid))
+		.collect();
+	let mut processed = 0_usize;
+	while let Some(eid) = ready.pop() {
+		processed = processed.saturating_add(1);
+		if let Some(next) = children.get(eid) {
+			for child in next {
+				if let Some(degree) = indegree.get_mut(child) {
+					*degree = degree.saturating_sub(1);
+					if *degree == 0 {
+						ready.push(child);
+					}
+				}
+			}
+		}
+	}
+	processed != events_meta.len()
+}
 
 /// Safe u32 -> usize for Vec indexing of bitmap indices.
 #[inline]
@@ -87,7 +222,8 @@ impl super::Service {
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
-		let (events_meta, room_version, state_pdus) = self.rebuild_stream_events(room_id).await?;
+		let (events_meta, room_version, state_pdus) =
+			self.rebuild_stream_events(room_id, false).await?;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
 		let event_set: HashSet<OwnedEventId> =
@@ -142,6 +278,196 @@ impl super::Service {
 		Ok(())
 	}
 
+	/// Reads the timeline and checks stored per-event state roots against state
+	/// replayed from the event's predecessors. This does not write room state,
+	/// roots, metadata, or relationship indexes.
+	pub async fn audit_state_associations(&self, room_id: &RoomId) -> Result<StateAuditReport> {
+		let (events_meta, room_version, state_pdus) =
+			self.rebuild_stream_events(room_id, true).await?;
+		let event_set: HashSet<OwnedEventId> =
+			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
+		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+			Self::rebuild_auth_chains(&events_meta);
+
+		let ctx = RebuildCtx {
+			state_res_version: rooms::auth_adapter::try_state_res_version(&room_version)?,
+			room_version,
+			events_meta,
+			event_set,
+			eid_to_idx,
+			idx_to_eid,
+			auth_chain_bitmaps,
+			state_pdus,
+		};
+
+		let mut lean_events: HashMap<String, rezzy::LeanEvent> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		for (i, (eid, prev, auth, _state_key, depth)) in ctx.events_meta.iter().enumerate() {
+			let lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
+				lean_ev.clone()
+			} else {
+				rezzy::LeanEvent {
+					event_id: eid.to_string(),
+					prev_events: prev.iter().map(|id| format!("{id}")).collect(),
+					auth_events: auth.iter().map(|id| format!("{id}")).collect(),
+					depth: *depth,
+					rejected: false,
+					soft_fail: false,
+					..Default::default()
+				}
+			};
+			lean_events.insert(eid.to_string(), lean);
+		}
+
+		let mut rejected = HashSet::new();
+		for (eid, ..) in &ctx.events_meta {
+			if self.services.pdu_metadata.is_event_rejected(eid)?
+				|| self.services.pdu_metadata.is_event_soft_failed(eid)?
+			{
+				rejected.insert(eid.to_string());
+			}
+		}
+
+		let empty_hash = rezzy::incremental::LtHash::default().digest();
+		let mut state_after: HashMap<OwnedEventId, rezzy::SharedState<String>> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		let mut digests: HashMap<OwnedEventId, [u8; 32]> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		let mut tainted: HashMap<OwnedEventId, bool> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		let mut report = StateAuditReport {
+			room_id: room_id.to_owned(),
+			total: ctx.events_meta.len(),
+			verified: 0,
+			mismatched: 0,
+			missing_roots: 0,
+			unauthorized: 0,
+			unverifiable: 0,
+			mismatched_samples: Vec::new(),
+			missing_root_samples: Vec::new(),
+			unauthorized_samples: Vec::new(),
+			unverifiable_samples: Vec::new(),
+			replay_error: timeline_has_cycle(&ctx.events_meta, &ctx.event_set)
+				.then(|| "predecessor graph contains a cycle".to_owned()),
+		};
+
+		for (eid, prev, _auth, state_key, _depth) in &ctx.events_meta {
+			let missing_parent = prev.iter().any(|parent| !state_after.contains_key(parent));
+			let prev_tainted = prev
+				.iter()
+				.any(|parent| tainted.get(parent).copied().unwrap_or(true));
+
+			let state_before = if missing_parent || prev.is_empty() {
+				rezzy::SharedState::new()
+			} else if prev.len() == 1 {
+				state_after.get(&prev[0]).cloned().unwrap_or_default()
+			} else {
+				let fork_states: Vec<StateMap<OwnedEventId>> = prev
+					.iter()
+					.filter_map(|parent| state_after.get(parent))
+					.map(shared_to_state_map)
+					.collect();
+				let refs: Vec<&StateMap<OwnedEventId>> = fork_states.iter().collect();
+				let resolved = Self::resolve_fork_with_states(&ctx, &refs);
+				state_map_to_shared(resolved)
+			};
+
+			let base_digest = if missing_parent || prev.is_empty() {
+				empty_hash
+			} else if prev.len() == 1 {
+				digests.get(&prev[0]).copied().unwrap_or(empty_hash)
+			} else {
+				shared_state_digest(&state_before)
+			};
+
+			let auth_result = if missing_parent {
+				None
+			} else {
+				let event = lean_events
+					.get(eid.as_str())
+					.expect("every event has a LeanEvent");
+				if rejected.contains(eid.as_str()) {
+					Some(false)
+				} else {
+					Some(audit_auth_check(event, &state_before, &lean_events, &ctx.room_version))
+				}
+			};
+
+			let (state_after_event, digest_after) = if auth_result == Some(true)
+				&& let Some((kind, key)) = state_key
+			{
+				let mut next = state_before;
+				next.insert((rezzy::EventType::from(kind.clone()), key.clone()), eid.to_string());
+				let digest = shared_state_digest(&next);
+				(next, digest)
+			} else {
+				(state_before, base_digest)
+			};
+			state_after.insert(eid.clone(), state_after_event);
+			digests.insert(eid.clone(), digest_after);
+
+			let event_tainted = missing_parent || prev_tainted || auth_result != Some(true);
+			tainted.insert(eid.clone(), event_tainted);
+
+			if missing_parent || prev_tainted {
+				report.unverifiable = report.unverifiable.saturating_add(1);
+				StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
+				continue;
+			}
+			match auth_result {
+				| Some(false) => {
+					report.unauthorized = report.unauthorized.saturating_add(1);
+					StateAuditReport::record_sample(&mut report.unauthorized_samples, eid);
+					continue;
+				},
+				| None => {
+					report.unverifiable = report.unverifiable.saturating_add(1);
+					StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
+					continue;
+				},
+				| Some(true) => {},
+			}
+
+			let stored_root = match self
+				.services
+				.state_accessor
+				.pdu_roothandle_after_event(eid)
+				.await
+			{
+				| Ok(root) => root,
+				| Err(e) if e.is_not_found() => {
+					report.missing_roots = report.missing_roots.saturating_add(1);
+					StateAuditReport::record_sample(&mut report.missing_root_samples, eid);
+					continue;
+				},
+				| Err(_) => {
+					typed_unverifiable(&mut report, eid);
+					continue;
+				},
+			};
+			let Ok(stored_state) = self
+				.services
+				.state_accessor
+				.load_full_state_hamt(room_id, &stored_root)
+			else {
+				typed_unverifiable(&mut report, eid);
+				continue;
+			};
+			let mut stored_lattice = rezzy::incremental::LtHash::default();
+			for ((kind, key), event_id) in &stored_state {
+				stored_lattice.insert(kind.as_str(), key.as_str(), event_id.as_str());
+			}
+			if stored_lattice.digest() == digest_after {
+				report.verified = report.verified.saturating_add(1);
+			} else {
+				report.mismatched = report.mismatched.saturating_add(1);
+				StateAuditReport::record_sample(&mut report.mismatched_samples, eid);
+			}
+		}
+
+		Ok(report)
+	}
+
 	// ── Phase 1: Stream events and collect metadata ──
 	// Now extracts auth_events and event_type directly, eliminating the need
 	// for Phase 2 (prefetch).
@@ -149,6 +475,7 @@ impl super::Service {
 	async fn rebuild_stream_events(
 		&self,
 		room_id: &RoomId,
+		read_only: bool,
 	) -> Result<(Vec<EventMeta>, RoomVersionId, Vec<Option<rezzy::LeanEvent>>)> {
 		info!("rebuild_state: streaming events in topological order...");
 		let start = Instant::now();
@@ -190,7 +517,9 @@ impl super::Service {
 			let depth = pdu.depth();
 
 			// Timeline events are authoritative; clear any stale rejection flags.
-			self.services.pdu_metadata.unmark_event_rejected(&eid)?;
+			if !read_only {
+				self.services.pdu_metadata.unmark_event_rejected(&eid)?;
+			}
 
 			if *pdu.kind() == TimelineEventType::RoomCreate {
 				if let Ok(create_content) = slipstream::codec::from_str::<
@@ -208,7 +537,7 @@ impl super::Service {
 
 			// Derive the DAG-only caches in the same pass. These are pure
 			// functions of the event bodies, so imports can omit them.
-			if *pdu.kind() == TimelineEventType::RoomMember {
+			if !read_only && *pdu.kind() == TimelineEventType::RoomMember {
 				if let Some(Ok(user_id)) = pdu.state_key().map(OwnedUserId::parse) {
 					if pdu
 						.get_content::<slipstream::events::room::member::RoomMemberEventContent>()
@@ -223,27 +552,34 @@ impl super::Service {
 				}
 			}
 
-			if let Some(count) = count {
-				if let Ok(content) = pdu.get_content::<super::ExtractRelatesToEventId>() {
-					if let Ok(related_count) =
-						self.get_pdu_count(&content.relates_to.event_id).await
-					{
-						self.services
-							.pdu_metadata
-							.add_relation(count, related_count);
+			if !read_only {
+				if let Some(count) = count {
+					if let Ok(content) = pdu.get_content::<super::ExtractRelatesToEventId>() {
+						if let Ok(related_count) =
+							self.get_pdu_count(&content.relates_to.event_id).await
+						{
+							self.services
+								.pdu_metadata
+								.add_relation(count, related_count);
+						}
 					}
+				}
+
+				if !prev.is_empty() {
+					self.services
+						.pdu_metadata
+						.mark_as_referenced(room_id, prev.iter().map(AsRef::as_ref));
 				}
 			}
 
-			if !prev.is_empty() {
-				self.services
-					.pdu_metadata
-					.mark_as_referenced(room_id, prev.iter().map(AsRef::as_ref));
-			}
-
 			events_meta.push((eid.clone(), prev, auth, state_key, depth));
-			// Keep state event PDUs for fork resolution; drop messages
-			state_pdus.push(if is_state { Some(pdu_to_lean(&pdu)) } else { None });
+			// Keep state event PDUs for fork resolution; the read-only audit
+			// also needs full events to recheck authorization.
+			state_pdus.push(if is_state || read_only {
+				Some(pdu_to_lean(&pdu))
+			} else {
+				None
+			});
 		}
 
 		let state_count = state_pdus.iter().filter(|p| p.is_some()).count();
