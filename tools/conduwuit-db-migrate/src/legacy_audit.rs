@@ -21,7 +21,7 @@ use rust_rocksdb::{DB, IteratorMode, Options};
 
 use crate::{
 	SecondaryDb,
-	mtxdb_export::flagged_events,
+	mtxdb_export::verdict_events,
 };
 
 type AuditResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -53,7 +53,7 @@ impl Category {
 	fn is_suspect(self) -> bool { self != Self::Verified }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Sample {
 	room_id: String,
 	event_id: String,
@@ -75,6 +75,7 @@ struct Report {
 	room_rows: Vec<RoomStats>,
 	samples: HashMap<Category, Vec<Sample>>,
 	suspects: Option<BufWriter<File>>,
+	suspects_error: Option<String>,
 }
 
 impl Report {
@@ -94,6 +95,7 @@ impl Report {
 			room_rows: Vec::new(),
 			samples: HashMap::new(),
 			suspects,
+			suspects_error: None,
 		}
 	}
 
@@ -144,14 +146,16 @@ impl Report {
 		}
 		if category.is_suspect() {
 			if let Some(out) = &mut self.suspects {
-				let _ = writeln!(
+				if let Err(error) = writeln!(
 					out,
 					"{{\"category\":\"{}\",\"room_id\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
 					category.label(),
 					json_escape(&room.room_id),
 					json_escape(event_id),
 					json_escape(&detail),
-				);
+				) {
+					self.suspects_error = Some(format!("cannot write suspect output: {error}"));
+				}
 			}
 		}
 	}
@@ -306,7 +310,8 @@ struct SnapshotMaps {
 	short_room_to_room: HashMap<u64, String>,
 	room_version: HashMap<String, String>,
 	timeline: HashMap<u64, HashSet<String>>,
-	flagged: HashSet<String>,
+	rejected: HashSet<String>,
+	soft_failed: HashSet<String>,
 	inventory_errors: u64,
 }
 
@@ -465,7 +470,7 @@ fn load_snapshot_maps(db: &DB) -> AuditResult<SnapshotMaps> {
 			.insert(event_id.to_owned());
 	})?;
 
-	let flagged = flagged_events(db).unwrap_or_default();
+	let (rejected, soft_failed) = verdict_events(db)?;
 
 	Ok(SnapshotMaps {
 		event_to_short,
@@ -475,7 +480,8 @@ fn load_snapshot_maps(db: &DB) -> AuditResult<SnapshotMaps> {
 		short_room_to_room,
 		room_version,
 		timeline,
-		flagged,
+		rejected,
+		soft_failed,
 		inventory_errors,
 	})
 }
@@ -859,6 +865,9 @@ fn event_context_complete(
 			continue;
 		}
 		let Some(event) = events.get(&event_id) else { return false };
+		if event.rejected {
+			return false;
+		}
 		for auth in &event.auth_events {
 			stack.push(auth.clone());
 		}
@@ -997,7 +1006,8 @@ fn audit_room(
 		timeline_set.insert(event_id.clone());
 		match load_raw_pdu(db, event_id)? {
 			| Some(raw) => match parse_lean_event(&raw, event_id, &room_id) {
-				| Ok(event) => {
+				| Ok(mut event) => {
+					event.rejected = maps.rejected.contains(event_id);
 					events.insert(event_id.clone(), event);
 				},
 				| Err(error) => {
@@ -1026,7 +1036,8 @@ fn audit_room(
 			continue;
 		}
 		if let Some(raw) = load_raw_pdu(db, &event_id)? {
-			if let Ok(event) = parse_lean_event(&raw, &event_id, &room_id) {
+			if let Ok(mut event) = parse_lean_event(&raw, &event_id, &room_id) {
+				event.rejected = maps.rejected.contains(&event_id);
 				for auth in &event.auth_events {
 					queue.push(auth.clone());
 				}
@@ -1137,18 +1148,24 @@ fn audit_room(
 			}
 		};
 
+		let soft_failed = maps.soft_failed.contains(&event_id);
 		let auth_result = if missing_parent {
 			None
-		} else if maps.flagged.contains(&event_id) {
+		} else if maps.rejected.contains(&event_id) {
 			Some(AuthOutcome::Denied)
 		} else {
-			Some(auth_check(
+			let outcome = auth_check(
 				event,
 				&node_before.state,
 				&events,
 				state_res_version,
 				is_msc3389,
-			))
+			);
+			if soft_failed && !matches!(outcome, AuthOutcome::Denied) {
+				Some(AuthOutcome::Unverifiable)
+			} else {
+				Some(outcome)
+			}
 		};
 		let allowed = matches!(auth_result, Some(AuthOutcome::Allowed));
 		let node_after = if allowed {
@@ -1195,11 +1212,16 @@ fn audit_room(
 				continue;
 			},
 			| Some(AuthOutcome::Unverifiable) | None => {
+				let detail = if soft_failed {
+					"soft-failed event excluded from authorized history".to_owned()
+				} else {
+					"event authorization could not be verified".to_owned()
+				};
 				report.record(
 					&mut room,
 					Category::Unverifiable,
 					&event_id,
-					"event authorization could not be verified".to_owned(),
+					detail,
 				);
 				continue;
 			},
@@ -1360,6 +1382,9 @@ fn audit_database(
 		}
 		audit_room(db, &maps, short_room, &mut report)?;
 	}
+	if let Some(error) = report.suspects_error.take() {
+		return Err(error.into());
+	}
 	if let Some(out) = &mut report.suspects {
 		out.flush()?;
 	}
@@ -1431,6 +1456,7 @@ mod tests {
 			"shortstatekey_statekey",
 			"shorteventid_shortstatehash",
 			"shortstatehash_statediff",
+			"eventid_rejections",
 		];
 		let mut options = Options::default();
 		options.create_if_missing(true);
@@ -1541,6 +1567,111 @@ mod tests {
 		assert_eq!(unresolved[0].event_id, "$msg:test");
 		let missing = &report.samples[&Category::MissingAssociation];
 		assert_eq!(missing[0].event_id, "$create:test");
+
+		// A rejected auth-only record is outside the timeline. The two
+		// topic branches conflict, so resolution must inspect its verdict.
+		let rejected = "$rejected:test";
+		let fork = "$fork:test";
+		let merge = "$merge:test";
+		for (id, kind, key, prev, auth, depth) in [
+			(rejected, "m.room.power_levels", Some(""), vec![], vec!["$create:test"], 4),
+			(fork, "m.room.topic", Some(""), vec!["$msg:test"], vec!["$create:test", rejected], 5),
+			(merge, "m.room.message", None, vec!["$topic:test", fork], vec!["$create:test", "$pl:test"], 6),
+		] {
+			let json = pdu(id, kind, key, "{}", &prev, &auth, depth);
+			db.put_cf(cf("eventid_pdu"), id, json).unwrap();
+		}
+		for (count, id) in [(9_u64, fork), (10, merge)] {
+			let key = [short_room, count.to_be_bytes()].concat();
+			db.put_cf(cf("room_pducount_eventid"), key, id).unwrap();
+		}
+		db.put_cf(cf("eventid_rejections"), rejected, b"auth_check_failed").unwrap();
+		let report = audit_database(&db, None, 10, None).unwrap();
+		assert!(report.samples[&Category::Unverifiable].iter().any(|sample| {
+			sample.event_id == merge && sample.detail.contains("fork replay failed")
+		}));
+
+		drop(db);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+
+	#[test]
+	fn rejected_auth_chain_event_prevents_verifying_fork_merge() {
+		let dir = std::env::temp_dir()
+			.join(format!("conduwuit-legacy-audit-fork-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let cfs = [
+			"roomid_shortroomid",
+			"roomid_roomversion",
+			"room_pducount_eventid",
+			"eventid_pdu",
+			"eventid_shorteventid",
+			"shorteventid_eventid",
+			"shortstatekey_statekey",
+			"shortstatehash_statediff",
+			"shorteventid_shortstatehash",
+			"eventid_rejections",
+		];
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &dir, cfs).unwrap();
+		let cf = |name: &str| db.cf_handle(name).unwrap();
+
+		let room = "!room:test";
+		let short_room = 1_u64.to_be_bytes();
+		db.put_cf(cf("roomid_shortroomid"), room, short_room).unwrap();
+		db.put_cf(cf("roomid_roomversion"), room, b"11").unwrap();
+		for (short, value) in [
+			(10_u64, b"m.room.create\xff".as_slice()),
+			(20, b"m.room.member\xff@alice:test".as_slice()),
+			(30, b"m.room.power_levels\xff".as_slice()),
+			(40, b"m.room.topic\xff".as_slice()),
+		] {
+			db.put_cf(cf("shortstatekey_statekey"), short.to_be_bytes(), value)
+				.unwrap();
+		}
+
+		let events = [
+			("$create:test", "m.room.create", Some(""), r#"{"creator":"@alice:test","room_version":"11"}"#, vec![], vec![], 1_u64, 1_u64),
+			("$join:test", "m.room.member", Some("@alice:test"), r#"{"membership":"join"}"#, vec!["$create:test"], vec!["$create:test"], 2, 2),
+			("$pl:test", "m.room.power_levels", Some(""), r#"{"users":{"@alice:test":100}}"#, vec!["$join:test"], vec!["$create:test","$join:test"], 3, 3),
+			("$rejected:test", "m.room.message", None, r#"{"body":"bad"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test"], 4, 4),
+			("$branch1:test", "m.room.topic", Some(""), r#"{"topic":"one"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test","$rejected:test"], 5, 5),
+			("$branch2:test", "m.room.topic", Some(""), r#"{"topic":"two"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test"], 5, 6),
+			("$merge:test", "m.room.message", None, r#"{"body":"merge"}"#, vec!["$branch1:test","$branch2:test"], vec!["$create:test","$pl:test"], 6, 7),
+		];
+		for (index, (id, kind, state_key, content, prev, auth, depth, short_event)) in
+			events.iter().enumerate()
+		{
+			let json = pdu(id, kind, *state_key, content, prev, auth, *depth);
+			db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes()).unwrap();
+			db.put_cf(cf("shorteventid_eventid"), short_event.to_be_bytes(), id.as_bytes())
+				.unwrap();
+			db.put_cf(cf("eventid_shorteventid"), id.as_bytes(), short_event.to_be_bytes())
+				.unwrap();
+			let mut key = [0_u8; 16];
+			key[..8].copy_from_slice(&short_room);
+			key[8..].copy_from_slice(&(u64::try_from(index + 1).unwrap()).to_be_bytes());
+			db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes()).unwrap();
+		}
+		db.put_cf(cf("eventid_rejections"), b"$rejected:test", b"auth").unwrap();
+		db.put_cf(
+			cf("shortstatehash_statediff"),
+			10_u64.to_be_bytes(),
+			state_diff(0, &[(10, 1)], &[]),
+		)
+		.unwrap();
+
+		let report = audit_database(&db, None, 10, None).unwrap();
+		assert_eq!(report.unauthorized, 1);
+		let unverifiable = &report.samples[&Category::Unverifiable];
+		assert!(
+			unverifiable.iter().any(|sample| sample.event_id == "$merge:test"),
+			"merge depending on rejected auth-chain event must be unverifiable"
+		);
 
 		drop(db);
 		let _ = std::fs::remove_dir_all(&dir);

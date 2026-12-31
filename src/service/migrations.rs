@@ -549,9 +549,14 @@ async fn migrate(services: &Services) -> Result<()> {
 		.is_not_found()
 	{
 		info!("Recounting the replies in threads");
-		let corrected = services.rooms.threads.recount_replies().await;
-		info!(?corrected, "Recounted the replies in threads");
-		db["global"].insert(RECOUNT_THREADS_MARKER, []);
+		match services.rooms.threads.recount_replies().await {
+			| Ok(corrected) => {
+				info!(corrected, "Recounted the replies in threads");
+				db["global"].insert(RECOUNT_THREADS_MARKER, []);
+			},
+			| Err(e) =>
+				warn!("Failed to recount reply summaries; leaving marker unset for retry: {e}"),
+		}
 	}
 
 	{

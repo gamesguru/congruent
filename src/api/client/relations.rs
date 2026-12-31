@@ -1,7 +1,7 @@
 use conduwuit::{
 	Err, Result, at, debug_warn, err,
 	matrix::{Event, event::RelationTypeEqual, pdu::PduCount},
-	utils::{IterStream, ReadyExt, result::FlatOk, stream::WidebandExt},
+	utils::{IterStream, result::FlatOk, stream::WidebandExt},
 };
 use conduwuit_service::Services;
 use futures::StreamExt;
@@ -139,6 +139,7 @@ async fn paginate_relations_with_filter(
 		.get_relations(sender_user, room_id, target, start, limit, depth, dir)
 		.await
 		.into_iter()
+		.take_while(|(count, _)| Some(*count) != to)
 		// Redacting an event takes away its relation, but not our record of it.
 		.filter(|(_, pdu)| pdu.get_content_as_value().get("m.relates_to").is_some())
 		.filter(|(_, pdu)| {
@@ -152,7 +153,6 @@ async fn paginate_relations_with_filter(
 				.is_none_or(|rel_type| rel_type.relation_type_equal(pdu))
 		})
 		.stream()
-		.ready_take_while(|(count, _)| Some(*count) != to)
 		.take(limit)
 		.wide_filter_map(|item| visibility_filter(services, sender_user, item))
 		.wide_filter_map(|item| ignored_filter(services, item, sender_user))

@@ -512,22 +512,38 @@ pub(crate) fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerd
 	Ok(verdicts)
 }
 
-/// Events carrying a legacy rejection or soft-fail marker, from either the
-/// per-event metadata row or the older code maps.
-pub(crate) fn flagged_events(db: &DB) -> ExportResult<HashSet<String>> {
-	let mut flagged: HashSet<String> = metadata_verdicts(db)?
-		.into_iter()
-		.filter(|(_, verdict)| verdict.rejected || verdict.soft_failed)
-		.map(|(event_id, _)| event_id)
-		.collect();
-	for map in ["eventid_rejections", "eventid_softfailed"] {
-		for (event_id, _) in rows(db, map)? {
-			if let Ok(event_id) = String::from_utf8(event_id) {
-				flagged.insert(event_id);
-			}
+/// Events carrying a legacy rejection or soft-fail marker, separated by kind,
+/// from either the per-event metadata row or the older code maps.
+pub(crate) fn verdict_events(db: &DB) -> ExportResult<(HashSet<String>, HashSet<String>)> {
+	let mut rejected = HashSet::new();
+	let mut soft_failed = HashSet::new();
+	for (event_id, verdict) in metadata_verdicts(db)? {
+		if verdict.rejected {
+			rejected.insert(event_id.clone());
+		}
+		if verdict.soft_failed {
+			soft_failed.insert(event_id);
 		}
 	}
-	Ok(flagged)
+	for (event_id, _) in rows(db, "eventid_rejections")? {
+		if let Ok(event_id) = String::from_utf8(event_id) {
+			rejected.insert(event_id);
+		}
+	}
+	for (event_id, _) in rows(db, "eventid_softfailed")? {
+		if let Ok(event_id) = String::from_utf8(event_id) {
+			soft_failed.insert(event_id);
+		}
+	}
+	Ok((rejected, soft_failed))
+}
+
+/// Events carrying a legacy rejection or soft-fail marker, from either the
+/// per-event metadata row or the older code maps.
+#[allow(dead_code)]
+pub(crate) fn flagged_events(db: &DB) -> ExportResult<HashSet<String>> {
+	let (rejected, soft_failed) = verdict_events(db)?;
+	Ok(rejected.into_iter().chain(soft_failed).collect())
 }
 
 /// `eventid_pdu` carries every body, including events the source kept only as

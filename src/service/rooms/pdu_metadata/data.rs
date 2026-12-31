@@ -5,15 +5,11 @@ use conduwuit::{
 	arrayvec::ArrayVec,
 	debug, err,
 	matrix::{Event, PduCount},
-	utils::{
-		ReadyExt,
-		stream::{TryIgnore, WidebandExt},
-		string_from_bytes, u64_from_u8,
-	},
+	utils::{TryReadyExt, stream::TryIgnore, string_from_bytes, u64_from_u8},
 	warn,
 };
 use database::{Interfix, Map};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
 use crate::{
@@ -74,21 +70,14 @@ impl Data {
 		self.tofrom_relation.aput_raw::<BUFSIZE, _, _>(key, []);
 	}
 
-	pub(super) fn get_relations<'a>(
+	pub(super) fn get_relations_checked<'a>(
 		&'a self,
 		user_id: &'a UserId,
 		shortroomid: ShortRoomId,
 		target: ShortEventId,
 		from: PduCount,
 		dir: Direction,
-	) -> impl Stream<Item = PdusIterItem> + Send + 'a {
-		// Query from exact position then filter excludes it (saturating_inc could skip
-		// events at min/max boundaries).
-		//
-		// Relations currently only index normal timeline counts. `PduCount::min()`
-		// is a backfilled sentinel whose unsigned encoding lands far beyond any
-		// normal count, which would make forward pagination from the beginning
-		// return an empty stream.
+	) -> impl Stream<Item = Result<PdusIterItem>> + Send + 'a {
 		let from_unsigned = match (dir, from) {
 			| (Direction::Forward, PduCount::Backfilled(_)) => 0,
 			| _ => from.into_unsigned(),
@@ -97,34 +86,32 @@ impl Data {
 		current.extend(target.to_be_bytes());
 		current.extend(from_unsigned.to_be_bytes());
 		let current = current.as_slice();
-		match dir {
+		let target_bytes = target.to_be_bytes();
+		let stream = match dir {
 			| Direction::Forward => self.tofrom_relation.raw_keys_from(current).boxed(),
 			| Direction::Backward => self.tofrom_relation.rev_raw_keys_from(current).boxed(),
-		}
-		.ignore_err()
-		.ready_take_while(move |key| key.starts_with(&target.to_be_bytes()))
-		.map(|to_from| u64_from_u8(&to_from[8..16]))
-		.map(PduCount::from_unsigned)
-		.ready_filter(move |count| {
-			if from == PduCount::min() || from == PduCount::max() {
-				true
-			} else {
-				let count_unsigned = count.into_unsigned();
-				match dir {
-					| Direction::Forward => count_unsigned > from_unsigned,
-					| Direction::Backward => count_unsigned < from_unsigned,
-				}
-			}
-		})
-		.wide_filter_map(move |shorteventid| async move {
-			let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
-
-			let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await.ok()?;
-
-			pdu.as_mut_pdu().set_unsigned(Some(user_id));
-
-			Some((shorteventid, pdu))
-		})
+		};
+		stream
+			.ready_try_take_while(move |key| Ok(key.starts_with(&target_bytes)))
+			.ready_try_filter_map(move |key| {
+				let count = PduCount::from_unsigned(u64_from_u8(&key[8..16]));
+				let keep = if from == PduCount::min() || from == PduCount::max() {
+					true
+				} else {
+					let count_unsigned = count.into_unsigned();
+					match dir {
+						| Direction::Forward => count_unsigned > from_unsigned,
+						| Direction::Backward => count_unsigned < from_unsigned,
+					}
+				};
+				Ok(keep.then_some(count))
+			})
+			.and_then(move |shorteventid| async move {
+				let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
+				let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await?;
+				pdu.as_mut_pdu().set_unsigned(Some(user_id));
+				Ok((shorteventid, pdu))
+			})
 	}
 
 	#[inline]

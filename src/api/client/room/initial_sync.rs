@@ -64,6 +64,7 @@ async fn room_initial_sync(
 		.timeline
 		.pdus_rev(room_id, std::ops::Bound::Unbounded)
 		.ignore_err()
+		.take(limit.saturating_add(1))
 		.wide_filter_map(|item| ignored_filter(services, item, sender_user))
 		.wide_filter_map(|item| visibility_filter(services, item, sender_user))
 		.take(limit)

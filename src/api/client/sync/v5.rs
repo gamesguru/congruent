@@ -28,7 +28,7 @@ use futures::{
 use slipstream::{
 	DeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, UserId,
 	api::{
-		EndpointRequest,
+		Direction, EndpointRequest,
 		client::sync::sync_events::{self, DeviceLists, UnreadNotificationsCount},
 	},
 	codec::{DeError, Deserialize},
@@ -1346,9 +1346,19 @@ where
 			)
 			.await;
 			departed_state = Some(departed.root_handle);
-			TimelinePdus { pdus: timeline_pdus, limited, prev_batch } = departed.timeline;
+			TimelinePdus {
+				pdus: timeline_pdus,
+				limited,
+				prev_batch,
+				..
+			} = departed.timeline;
 		} else {
-			TimelinePdus { pdus: timeline_pdus, limited, prev_batch } = match load_timeline(
+			TimelinePdus {
+				pdus: timeline_pdus,
+				limited,
+				prev_batch,
+				..
+			} = match load_timeline(
 				services,
 				sender_user,
 				room_id,
@@ -1854,6 +1864,17 @@ async fn load_departed_room(
 			room.timeline
 				.pdus
 				.push_back((PduCount::Normal(left_count), latest_membership));
+			if room.timeline.pdus.len() > timeline_limit {
+				while room.timeline.pdus.len() > timeline_limit {
+					room.timeline.pdus.pop_front();
+				}
+				room.timeline.limited = true;
+				room.timeline.prev_batch = room
+					.timeline
+					.pdus
+					.front()
+					.map(|(count, _)| count.saturating_inc(Direction::Backward));
+			}
 		}
 	}
 

@@ -456,6 +456,13 @@ impl Data {
 						if !key.starts_with(&prefix) {
 							break;
 						}
+						if key.len() != 16 {
+							diagnostics.record_malformed(&format!(
+								"backfill timeline key has invalid length {}",
+								key.len()
+							));
+							continue;
+						}
 						let pdu_id = RawPduId::from(key);
 						let count = pdu_id.pdu_count();
 						if matches!(count, PduCount::Normal(_)) {
@@ -494,6 +501,13 @@ impl Data {
 						if !key.starts_with(&prefix) {
 							break;
 						}
+						if key.len() != 16 {
+							diagnostics.record_malformed(&format!(
+								"normal timeline key has invalid length {}",
+								key.len()
+							));
+							continue;
+						}
 						let pdu_id = RawPduId::from(key);
 						let count = pdu_id.pdu_count();
 						if let Ok(s) = std::str::from_utf8(val) {
@@ -514,6 +528,40 @@ impl Data {
 						}
 					},
 				}
+			}
+		}
+
+		if read_only && !all_event_ids.is_empty() {
+			match self.mtxdb_timeline.latest_entry(room_id.as_bytes()) {
+				| Ok(Some(entry)) => match self.mtxdb_events.locate_event_by_node(&entry.node_id)
+				{
+					| Ok(Some((event_id_bytes, _))) => {
+						let event_id = std::str::from_utf8(&event_id_bytes)
+							.ok()
+							.and_then(|event_id| OwnedEventId::parse(event_id).ok());
+						if !event_id.is_some_and(|event_id| {
+							all_event_ids
+								.iter()
+								.any(|(_, legacy_id)| *legacy_id == event_id)
+						}) {
+							diagnostics.record_index_error(&format!(
+								"mtxdb timeline tip for {room_id} is missing from the legacy \
+								 timeline 								 index"
+							));
+						}
+					},
+					| Ok(None) => diagnostics.record_index_error(&format!(
+						"mtxdb timeline tip {} references an unknown event node",
+						entry.stream_ordering
+					)),
+					| Err(e) => diagnostics.record_index_error(&format!(
+						"mtxdb timeline tip lookup failed for {room_id}: {e}"
+					)),
+				},
+				| Ok(None) => {},
+				| Err(e) => diagnostics.record_index_error(&format!(
+					"mtxdb timeline tip scan failed for {room_id}: {e}"
+				)),
 			}
 		}
 

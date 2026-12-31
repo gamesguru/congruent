@@ -48,13 +48,20 @@ async fn get_visible_event(
 ) -> Result<PduEvent> {
 	let not_found = || err!(Request(NotFound("Event not found.")));
 
-	// Only ask other servers on behalf of users who have access to the room.
+	// Only ask other servers on behalf of users who have access to the room
+	// or an established departure whose historical visibility still applies.
 	if services.rooms.timeline.get_pdu(event_id).is_err()
 		&& !services
 			.rooms
 			.state_accessor
 			.user_can_see_state_events(sender_user, room_id)
 			.await
+		&& services
+			.rooms
+			.state_accessor
+			.last_departure(sender_user, room_id)
+			.await
+			.is_none()
 	{
 		return Err(not_found());
 	}

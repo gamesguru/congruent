@@ -3,8 +3,8 @@ use std::{
 	sync::{Arc, atomic::Ordering},
 };
 
-use conduwuit::{Event, Pdu, debug, implement, utils::stream::ReadyExt};
-use futures::StreamExt;
+use conduwuit::{Event, Pdu, Result, debug, implement};
+use futures::TryStreamExt;
 use rezzy::hamt::RootHandle;
 use slipstream::{
 	OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
@@ -80,10 +80,14 @@ pub async fn server_can_see_event(
 	// The state before events which are history to this server is that which others
 	// gave for them, or of another moment. That could claim anything about the users
 	// of the server that is asking, as could the depth of their memberships.
-	let received_live = self.received_live(&event_id).await;
-	if let (Some(root_handle), true) = (&root_handle, received_live) {
+	let state_verified = self.received_live(&event_id).await
+		|| self.services.state.is_state_association_verified(&event_id);
+	if let (Some(root_handle), true) = (&root_handle, state_verified) {
 		if visibility == Some(HistoryVisibility::Shared) {
-			for user_id in self.server_members(&room_id, &origin).await.iter() {
+			let Ok(members) = self.server_members(&room_id, &origin).await else {
+				return false;
+			};
+			for user_id in members.iter() {
 				let membership = self
 					.membership_before(&room_id, &event, root_handle, user_id)
 					.await;
@@ -99,16 +103,17 @@ pub async fn server_can_see_event(
 				.server_membership_before(&room_id, &event, root_handle, &origin)
 				.await
 			{
-				| Some(MembershipState::Join) => return true,
-				| Some(MembershipState::Invite)
+				| Ok(Some(MembershipState::Join)) => return true,
+				| Ok(Some(MembershipState::Invite))
 					if visibility == Some(HistoryVisibility::Invited) =>
 					return true,
-				| _ => {},
+				| Ok(_) => {},
+				| Err(_) => return false,
 			}
 		}
 	}
 
-	if visibility.is_none() || !received_live {
+	if visibility.is_none() || !state_verified {
 		self.services
 			.server
 			.metrics
@@ -136,15 +141,16 @@ async fn server_membership_before(
 	event: &Pdu,
 	root_handle: &RootHandle,
 	server: &ServerName,
-) -> Option<MembershipState> {
+) -> Result<Option<MembershipState>> {
 	let key = (room_id.to_owned(), root_handle.clone(), server.to_owned());
 	if let Some(membership) = self.server_memberships.get(&key) {
-		return membership;
+		return Ok(membership);
 	}
 
+	let members = self.server_members(room_id, server).await?;
 	let mut best = None;
 	let mut complete = true;
-	for user_id in self.server_members(room_id, server).await.iter() {
+	for user_id in members.iter() {
 		match self
 			.membership_before(room_id, event, root_handle, user_id)
 			.await
@@ -164,32 +170,41 @@ async fn server_membership_before(
 	if complete {
 		self.server_memberships.insert(key, best.clone());
 	}
-	best
+	Ok(best)
 }
 
 /// The users of a server who have a membership of a room, or have had one. Those
 /// who left or whose invite was withdrawn remain in the state of the room.
 #[implement(super::Service)]
-async fn server_members(&self, room_id: &RoomId, server: &ServerName) -> Arc<[OwnedUserId]> {
-	let Ok(root_handle) = self.services.state.get_room_state_hamt(room_id).await else {
-		return Arc::default();
-	};
+async fn server_members(
+	&self,
+	room_id: &RoomId,
+	server: &ServerName,
+) -> Result<Arc<[OwnedUserId]>> {
+	let root_handle = self.services.state.get_room_state_hamt(room_id).await?;
 
 	let key = (room_id.to_owned(), root_handle.clone(), server.to_owned());
 	if let Some(members) = self.server_members.get(&key) {
-		return members;
+		return Ok(members);
 	}
 
 	let members: BTreeSet<_> = self
-		.state_keys_with_ids_hamt(room_id, root_handle, &StateEventType::RoomMember)
-		.ready_filter_map(|(user_id, _)| OwnedUserId::parse(user_id.as_str()).ok())
-		.ready_filter(|user_id| user_id.server_name() == server)
-		.collect()
-		.await;
+		.state_full_entries_hamt(room_id, root_handle)
+		.try_filter_map(|((event_type, state_key), _)| async move {
+			Ok((event_type == StateEventType::RoomMember)
+				.then_some(OwnedUserId::parse(state_key.as_str()).ok())
+				.flatten())
+		})
+		.try_collect::<BTreeSet<_>>()
+		.await?;
+	let members: BTreeSet<_> = members
+		.into_iter()
+		.filter(|user_id| user_id.server_name() == server)
+		.collect();
 	let members: Arc<[_]> = members.into_iter().collect();
 	self.server_members.insert(key, members.clone());
 
-	members
+	Ok(members)
 }
 
 /// Whether an event is by a user of the server, or about their membership.

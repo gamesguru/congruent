@@ -22,8 +22,8 @@ use conduwuit_core::{
 };
 use futures::{FutureExt, StreamExt};
 use slipstream::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, Int, OwnedEventId, RoomId, ServerName,
-	UInt,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, Int, OwnedEventId, RoomId, RoomVersionId,
+	ServerName, UInt,
 	api::federation,
 	events::{
 		StateEventType,
@@ -1810,7 +1810,10 @@ async fn associate_resolved_state(
 	// data), and check that it allows the event. Must run before acquiring any
 	// state.mutex guard for this room: resolution can perform federation I/O and
 	// thousands of short-ID lookups.
-	let state_at_event = self
+	let local_before = self
+		.local_state_before_event(room_id, pdu, &room_version_id)
+		.await?;
+	let verified_before = self
 		.services
 		.event_handler
 		.verified_state_before(origin, &create_event, room_id, &room_version_id, pdu)
@@ -1820,7 +1823,7 @@ async fn associate_resolved_state(
 	// `pdu_roothandle_after_event`), so a state event must include its own
 	// change; otherwise membership/join-rule changes vanish from historical
 	// reads and `pdu_roothandle_before_event` skips this event for descendants.
-	let mut state_at_event = state_at_event;
+	let mut state_at_event = verified_before;
 	if let Some(state_key) = pdu.state_key() {
 		let shortstatekey = self
 			.services
@@ -1836,11 +1839,55 @@ async fn associate_resolved_state(
 		.state_map_to_root_handle(room_id, &state_at_event)
 		.await?;
 
+	// Revalidate the local predecessor-root resolution under the same room state
+	// mutex held by `repair_state_associations`, without doing federation I/O in
+	// the lock. If the roots changed since the initial resolution, reject this
+	// publication so a repaired root is never overwritten by a stale snapshot.
+	let _state_lock = self.services.state.mutex.lock(room_id).await;
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return Err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		)));
+	}
+	let local_after = self
+		.local_state_before_event(room_id, pdu, &room_version_id)
+		.await?;
+	if local_after != local_before {
+		return Err!(Database(
+			"predecessor state roots changed before backfill root publication"
+		));
+	}
 	self.services
 		.state
 		.set_event_roothandle_with_nodes(room_id, pdu.event_id(), &root_handle, &pending_nodes)
 		.await?;
+	self.services
+		.state
+		.mark_state_association_verified(pdu.event_id());
 	Ok(())
+}
+
+#[implement(super::Service)]
+async fn local_state_before_event(
+	&self,
+	room_id: &RoomId,
+	pdu: &PduEvent,
+	room_version_id: &RoomVersionId,
+) -> Result<Option<HashMap<u64, OwnedEventId>>> {
+	let state = if pdu.prev_events().next().is_none() {
+		Some(HashMap::new())
+	} else if pdu.prev_events().count() == 1 {
+		self.services
+			.event_handler
+			.state_at_incoming_degree_one(pdu, room_id)
+			.await?
+	} else {
+		self.services
+			.event_handler
+			.state_at_incoming_resolved(pdu, room_id, room_version_id)
+			.await?
+	};
+	Ok(state)
 }
 
 /// Promote a batch of outlier events into the backfilled timeline in

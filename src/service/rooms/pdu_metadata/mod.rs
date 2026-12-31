@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use conduwuit::{Result, debug, matrix::PduCount, warn};
-use futures::{StreamExt, future::try_join};
+use futures::{TryStreamExt, future::try_join};
 use sha2::{Digest, Sha256};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
@@ -336,13 +336,27 @@ impl Service {
 		max_depth: u8,
 		dir: Direction,
 	) -> Vec<PdusIterItem> {
-		let room_id = self.services.short.get_shortroomid(room_id);
+		self.get_relations_checked(user_id, room_id, target, from, limit, max_depth, dir)
+			.await
+			.unwrap_or_default()
+	}
 
-		let target = self.services.timeline.get_pdu_count(target);
-
-		let Ok((room_id, target)) = try_join(room_id, target).await else {
-			return Vec::new();
-		};
+	#[allow(clippy::too_many_arguments)]
+	pub async fn get_relations_checked<'a>(
+		&'a self,
+		user_id: &'a UserId,
+		room_id: &'a RoomId,
+		target: &'a EventId,
+		from: PduCount,
+		limit: usize,
+		max_depth: u8,
+		dir: Direction,
+	) -> Result<Vec<PdusIterItem>> {
+		let (room_id, target) = try_join(
+			self.services.short.get_shortroomid(room_id),
+			self.services.timeline.get_pdu_count(target),
+		)
+		.await?;
 
 		let target = match target {
 			| PduCount::Normal(c) => c,
@@ -352,9 +366,9 @@ impl Service {
 
 		let mut pdus: Vec<_> = self
 			.db
-			.get_relations(user_id, room_id, target, from, dir)
-			.collect()
-			.await;
+			.get_relations_checked(user_id, room_id, target, from, dir)
+			.try_collect()
+			.await?;
 
 		let mut stack: Vec<_> = pdus
 			.iter()
@@ -371,9 +385,9 @@ impl Service {
 
 			let relations: Vec<_> = self
 				.db
-				.get_relations(user_id, room_id, target, from, dir)
-				.collect()
-				.await;
+				.get_relations_checked(user_id, room_id, target, from, dir)
+				.try_collect()
+				.await?;
 
 			for relation in relations {
 				if stack_pdu.1 < max_depth {
@@ -387,7 +401,7 @@ impl Service {
 			}
 		}
 
-		pdus
+		Ok(pdus)
 	}
 
 	pub fn mark_as_referenced<'a, I>(&self, room_id: &RoomId, event_ids: I)

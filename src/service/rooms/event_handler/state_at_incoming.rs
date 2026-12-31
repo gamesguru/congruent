@@ -36,13 +36,9 @@ where
 	if prev_pdu.room_id() != Some(room_id) {
 		return Err(err!(Database("prev_event is not in the same room")));
 	}
-	if self
-		.services
-		.state
-		.is_state_association_quarantined(prev_event)
-	{
-		return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
-	}
+	// A quarantined predecessor association is unusable, but it does not make a
+	// valid successor unverifiable: the root lookup below refuses the marker and
+	// this returns None so the caller can recover independently verified state.
 
 	// A rejected predecessor changes no state, so the state after it is the
 	// state before it. It keeps no snapshot of its own, so walk back through
@@ -77,13 +73,6 @@ where
 		let Ok(parent_pdu) = self.services.timeline.get_pdu_in_room(room_id, &parent) else {
 			return Ok(None);
 		};
-		if self
-			.services
-			.state
-			.is_state_association_quarantined(&parent)
-		{
-			return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
-		}
 		prev_event = parent;
 		prev_pdu = parent_pdu;
 	};
@@ -410,9 +399,6 @@ where
 {
 	let mut forks: Vec<StateMap<OwnedEventId>> = Vec::new();
 	for prev in incoming_pdu.prev_events() {
-		if self.services.state.is_state_association_quarantined(prev) {
-			return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
-		}
 		if prev == fetched_prev {
 			let fork: StateMap<OwnedEventId> = fetched_state
 				.iter()

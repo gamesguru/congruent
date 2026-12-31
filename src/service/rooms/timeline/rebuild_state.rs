@@ -96,6 +96,25 @@ enum ReplayOutcome {
 	MissingRoot,
 	Unauthorized,
 	Unverifiable,
+	UnverifiableMissingPredecessor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayTaint {
+	Clean,
+	MissingPredecessor,
+	Untrusted,
+}
+
+impl ReplayTaint {
+	fn combine(self, other: Self) -> Self {
+		use ReplayTaint::{Clean, MissingPredecessor, Untrusted};
+		match (self, other) {
+			| (Untrusted, _) | (_, Untrusted) => Untrusted,
+			| (MissingPredecessor, _) | (_, MissingPredecessor) => MissingPredecessor,
+			| (Clean, Clean) => Clean,
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -109,11 +128,21 @@ struct MismatchReplay {
 	digest_after: [u8; 32],
 }
 
+#[derive(Clone)]
+struct MissingRootReplay {
+	before: rezzy::SharedState<String>,
+	after: rezzy::SharedState<String>,
+	prev: Vec<OwnedEventId>,
+	state_key: Option<(String, String)>,
+	digest_after: [u8; 32],
+}
+
 struct ReplayData {
 	report: StateAuditReport,
 	outcomes: Vec<(OwnedEventId, ReplayOutcome)>,
 	verified_roots: HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
 	mismatches: HashMap<OwnedEventId, MismatchReplay>,
+	missing_roots: HashMap<OwnedEventId, MissingRootReplay>,
 }
 
 fn typed_unverifiable(report: &mut StateAuditReport, event_id: &OwnedEventId) {
@@ -455,7 +484,12 @@ impl super::Service {
 	/// second pass is a no-op. Rejection/soft-fail flags are never cleared.
 	pub async fn repair_state_associations(&self, room_id: &RoomId) -> Result<StateRepairReport> {
 		let _guard = self.services.state.mutex.lock(room_id).await;
-		let replay = self.replay_state_associations(room_id, true).await?;
+
+		// Block room state writes before replay reads or mutates anything. The
+		// block stays durable until a complete pass reconciles every marker and
+		// root, including when replay itself returns an error.
+		self.services.state.mark_state_repair_blocked(room_id);
+		let mut replay = self.replay_state_associations(room_id, true).await?;
 		let mut report = StateRepairReport {
 			room_id: room_id.to_owned(),
 			audit: replay.report.clone(),
@@ -465,11 +499,6 @@ impl super::Service {
 			quarantined_samples: Vec::new(),
 			fail_closed: None,
 		};
-
-		// Block room state writes before any marker or root is touched. The block
-		// stays durable until this pass has reconciled every marker and root, so
-		// an interruption or restart cannot leave the room half-repaired.
-		self.services.state.mark_state_repair_blocked(room_id);
 
 		let fail_closed = if let Some(error) = &replay.report.replay_error {
 			Some(format!("predecessor replay error: {error}"))
@@ -528,8 +557,55 @@ impl super::Service {
 							"Cleared historical state association quarantine",
 						);
 					}
+					self.services
+						.state
+						.mark_state_association_verified(&event_id);
 				},
-				| ReplayOutcome::MissingRoot => {},
+				| ReplayOutcome::MissingRoot => {
+					if self
+						.services
+						.state
+						.is_state_association_quarantined(&event_id)
+					{
+						let detail = replay.missing_roots.remove(&event_id).ok_or_else(|| {
+							err!(Database("missing replay detail for quarantined missing root"))
+						})?;
+						let new_root = self
+							.repair_event_root_from_parts(
+								room_id,
+								&event_id,
+								&detail.before,
+								&detail.after,
+								&detail.prev,
+								detail.state_key.as_ref(),
+								detail.digest_after,
+								&corrected_roots,
+							)
+							.await?;
+						self.services
+							.state
+							.clear_state_association_quarantine(&event_id)?;
+						info!(
+							%room_id,
+							%event_id,
+							after_root = %hex_bytes(&new_root.structural_hash),
+							after_digest = %hex_bytes(&new_root.state_group_id),
+							"Restored missing historical state association",
+						);
+						info!(
+							%room_id,
+							%event_id,
+							reason = "missing root restored",
+							"Cleared historical state association quarantine",
+						);
+						self.services
+							.state
+							.mark_state_association_verified(&event_id);
+						corrected_roots.insert(event_id, new_root);
+					}
+				},
+				// A gap alone neither establishes corruption nor clears a prior verdict.
+				| ReplayOutcome::UnverifiableMissingPredecessor => {},
 				| ReplayOutcome::Unauthorized => {
 					let reason = "unauthorized historical state".to_owned();
 					let changed = self
@@ -629,6 +705,9 @@ impl super::Service {
 							after_root: new_root.structural_hash,
 						});
 					}
+					self.services
+						.state
+						.mark_state_association_verified(&event_id);
 					corrected_roots.insert(event_id, new_root);
 				},
 			}
@@ -645,20 +724,44 @@ impl super::Service {
 		detail: &MismatchReplay,
 		corrected_roots: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
 	) -> Result<rezzy::hamt::RootHandle> {
-		let lattice = shared_state_lattice(&detail.after);
-		let parent_root = (detail.prev.len() == 1)
-			.then(|| corrected_roots.get(&detail.prev[0]).cloned())
+		self.repair_event_root_from_parts(
+			room_id,
+			event_id,
+			&detail.before,
+			&detail.after,
+			&detail.prev,
+			detail.state_key.as_ref(),
+			detail.digest_after,
+			corrected_roots,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn repair_event_root_from_parts(
+		&self,
+		room_id: &RoomId,
+		event_id: &OwnedEventId,
+		before: &rezzy::SharedState<String>,
+		after: &rezzy::SharedState<String>,
+		prev: &[OwnedEventId],
+		state_key: Option<&(String, String)>,
+		digest_after: [u8; 32],
+		corrected_roots: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
+	) -> Result<rezzy::hamt::RootHandle> {
+		let lattice = shared_state_lattice(after);
+		let parent_root = (prev.len() == 1)
+			.then(|| corrected_roots.get(&prev[0]).cloned())
 			.flatten();
 
 		let (root_handle, nodes) = if let Some(parent_root) = parent_root {
-			if let Some((kind, key)) = detail.state_key.as_ref() {
+			if let Some((kind, key)) = state_key {
 				let event_type = StateEventType::from(kind.as_str().to_owned());
 				let state_key = StateKey::from(key.clone());
 				let hamt_key = hamt_key(&event_type, &state_key);
 				let mut deltas = Vec::new();
-				if let Some(old_id) = detail
-					.before
-					.get(&(rezzy::EventType::from(kind.clone()), key.clone()))
+				if let Some(old_id) =
+					before.get(&(rezzy::EventType::from(kind.clone()), key.clone()))
 				{
 					deltas.push(LatticeDelta::Remove {
 						event_type: kind.clone(),
@@ -687,7 +790,7 @@ impl super::Service {
 				(parent_root, Vec::new())
 			}
 		} else {
-			let entries = shared_state_entries(&detail.after);
+			let entries = shared_state_entries(after);
 			self.services.state.persist_repaired_hamt_root(
 				room_id,
 				entries,
@@ -697,7 +800,7 @@ impl super::Service {
 			)?
 		};
 
-		if root_handle.state_group_id != detail.digest_after {
+		if root_handle.state_group_id != digest_after {
 			return Err(conduwuit::err!(Database(
 				"repaired state root digest does not match replayed state"
 			)));
@@ -793,12 +896,13 @@ impl super::Service {
 			HashMap::with_capacity(ctx.events_meta.len());
 		let mut digests: HashMap<OwnedEventId, [u8; 32]> =
 			HashMap::with_capacity(ctx.events_meta.len());
-		let mut tainted: HashMap<OwnedEventId, bool> =
+		let mut tainted: HashMap<OwnedEventId, ReplayTaint> =
 			HashMap::with_capacity(ctx.events_meta.len());
 		let mut outcomes: Vec<(OwnedEventId, ReplayOutcome)> =
 			Vec::with_capacity(ctx.events_meta.len());
 		let mut verified_roots = HashMap::new();
 		let mut mismatches = HashMap::new();
+		let mut missing_roots = HashMap::new();
 		let mut report = StateAuditReport {
 			room_id: room_id.to_owned(),
 			total: ctx.events_meta.len(),
@@ -820,9 +924,14 @@ impl super::Service {
 
 		for (eid, prev, _auth, state_key, _depth) in &ctx.events_meta {
 			let missing_parent = prev.iter().any(|parent| !state_after.contains_key(parent));
-			let prev_tainted = prev
-				.iter()
-				.any(|parent| tainted.get(parent).copied().unwrap_or(true));
+			let prev_taint = prev.iter().fold(ReplayTaint::Clean, |taint, parent| {
+				taint.combine(
+					tainted
+						.get(parent)
+						.copied()
+						.unwrap_or(ReplayTaint::MissingPredecessor),
+				)
+			});
 
 			let (state_before, untrusted_fork) = if missing_parent || prev.is_empty() {
 				(rezzy::SharedState::new(), false)
@@ -855,16 +964,38 @@ impl super::Service {
 				shared_state_digest(&state_before)
 			};
 
-			let auth_result = if missing_parent || untrusted_fork {
+			let early_taint = if untrusted_fork
+				|| prev_taint == ReplayTaint::Untrusted
+				|| (prev_taint == ReplayTaint::MissingPredecessor
+					&& (rejected_ids.contains(eid) || soft_failed_ids.contains(eid)))
+			{
+				Some(ReplayTaint::Untrusted)
+			} else if missing_parent || prev_taint == ReplayTaint::MissingPredecessor {
+				Some(ReplayTaint::MissingPredecessor)
+			} else {
+				None
+			};
+
+			let auth_result = if early_taint.is_some() {
 				None
 			} else {
 				let event = lean_events
 					.get(eid.as_str())
 					.expect("every event has a LeanEvent");
-				if rejected_ids.contains(eid) || soft_failed_ids.contains(eid) {
+				if rejected_ids.contains(eid) {
 					Some(AuditAuthOutcome::Denied)
 				} else {
-					Some(audit_auth_check(event, &state_before, &lean_events, &ctx.room_version))
+					let outcome =
+						audit_auth_check(event, &state_before, &lean_events, &ctx.room_version);
+					if soft_failed_ids.contains(eid)
+						&& !matches!(outcome, AuditAuthOutcome::Denied)
+					{
+						// Exclude or quarantine a soft-failed event without turning
+						// the soft-fail marker into an authorization rejection.
+						Some(AuditAuthOutcome::Unverifiable)
+					} else {
+						Some(outcome)
+					}
 				}
 			};
 
@@ -884,16 +1015,29 @@ impl super::Service {
 			state_after.insert(eid.clone(), state_after_event);
 			digests.insert(eid.clone(), digest_after);
 
-			let event_tainted = missing_parent || prev_tainted || untrusted_fork || !allowed;
-			tainted.insert(eid.clone(), event_tainted);
-			if event_tainted {
+			let event_taint = if let Some(taint) = early_taint {
+				taint
+			} else if allowed {
+				ReplayTaint::Clean
+			} else {
+				ReplayTaint::Untrusted
+			};
+			tainted.insert(eid.clone(), event_taint);
+			if event_taint == ReplayTaint::Untrusted {
 				untrusted_fork_events.insert(eid.clone());
 			}
 
-			if missing_parent || prev_tainted || untrusted_fork {
+			if let Some(taint) = early_taint {
 				report.unverifiable = report.unverifiable.saturating_add(1);
 				StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
-				outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
+				outcomes.push((
+					eid.clone(),
+					if taint == ReplayTaint::MissingPredecessor {
+						ReplayOutcome::UnverifiableMissingPredecessor
+					} else {
+						ReplayOutcome::Unverifiable
+					},
+				));
 				continue;
 			}
 			match auth_result {
@@ -923,6 +1067,15 @@ impl super::Service {
 					report.missing_roots = report.missing_roots.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.missing_root_samples, eid);
 					outcomes.push((eid.clone(), ReplayOutcome::MissingRoot));
+					if collect_repair {
+						missing_roots.insert(eid.clone(), MissingRootReplay {
+							before: repair_before.clone().unwrap_or_default(),
+							after: repair_after.clone().unwrap_or_default(),
+							prev: prev.clone(),
+							state_key: state_key.clone(),
+							digest_after,
+						});
+					}
 					continue;
 				},
 				| Err(_) => {
@@ -974,6 +1127,7 @@ impl super::Service {
 			outcomes,
 			verified_roots,
 			mismatches,
+			missing_roots,
 		})
 	}
 
@@ -1031,17 +1185,34 @@ impl super::Service {
 			let db = self.db.clone();
 			let runtime = self.services.server.runtime().clone();
 			let lookup_id = eid.clone();
-			let (pdu, _json) = runtime
+			let lookup = runtime
 				.spawn_blocking(move || db.get_from_eventid_pdu(&lookup_id))
-				.await
-				.map_err(|e| {
-					conduwuit::err!(Database(
+				.await;
+			let (pdu, _json) = match lookup {
+				| Ok(Ok(pair)) => pair,
+				| Ok(Err(e)) if read_only => {
+					diagnostics.record_index_error(&format!(
+						"rebuild_state: PDU body unreadable for {eid}: {e}"
+					));
+					continue;
+				},
+				| Err(e) if read_only => {
+					diagnostics.record_index_error(&format!(
 						"rebuild_state: blocking PDU read failed for {eid}: {e}"
-					))
-				})?
-				.map_err(|e| {
-					conduwuit::err!(Database("rebuild_state: missing PDU {eid}: {e}"))
-				})?;
+					));
+					continue;
+				},
+				| Ok(Err(e)) => {
+					return Err(conduwuit::err!(Database(
+						"rebuild_state: missing PDU {eid}: {e}"
+					)));
+				},
+				| Err(e) => {
+					return Err(conduwuit::err!(Database(
+						"rebuild_state: blocking PDU read failed for {eid}: {e}"
+					)));
+				},
+			};
 			let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
 			let auth: Vec<OwnedEventId> = pdu.auth_events().map(ToOwned::to_owned).collect();
 			let is_state = pdu.state_key().is_some();

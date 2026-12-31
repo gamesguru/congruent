@@ -204,13 +204,6 @@ pub(super) async fn load_left_room(
 				{
 					| Ok(root_handle) => root_handle,
 					// It came with someone else joining the room later on.
-					| Err(e) if e.is_not_found() => {
-						return Ok((
-							TimelinePdus::default(),
-							vec![leave_membership_event.clone()],
-							None,
-						));
-					},
 					| Err(e) => return Err(e),
 				};
 
@@ -272,10 +265,9 @@ pub(super) async fn load_left_room(
 					force_membership_event = loaded.2.is_none();
 					loaded
 				},
-				| Err(error)
-					if error.is_not_found()
-						&& (last_sync_end_count.is_some() || is_ban_or_kick) =>
-				{
+				| Err(error) if error.is_not_found() => {
+					// Initial requests with include_leave also keep their membership-only
+					// response when the historical root is still unavailable.
 					// The membership cache is updated before the leave event's timeline
 					// row and state root are visible (see the append path). A sync that
 					// wakes in that window must not drop the leave: next_batch advances
@@ -347,7 +339,7 @@ pub(super) async fn load_left_room(
 		Vec::new()
 	};
 
-	let TimelinePdus { pdus, limited, prev_batch } = timeline;
+	let TimelinePdus { pdus, limited, prev_batch, .. } = timeline;
 
 	// filter out ignored events from the timeline
 	let raw_timeline_pdus: Vec<PduEvent> = pdus
@@ -522,6 +514,7 @@ async fn build_left_state_and_timeline(
 		pdus: filtered_pdus,
 		prev_batch: raw_timeline.prev_batch,
 		limited: raw_timeline.limited,
+		unfiltered_events: raw_timeline.unfiltered_events,
 	};
 
 	let timeline_start_root_handle = async {

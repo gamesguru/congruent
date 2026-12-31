@@ -342,6 +342,7 @@ async fn build_state_and_timeline(
 		pdus,
 		limited: timeline_limited,
 		prev_batch: timeline_prev_batch,
+		..
 	} = timeline;
 
 	let user_has_join_event_in_sync = pdus

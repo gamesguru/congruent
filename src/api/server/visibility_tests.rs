@@ -437,7 +437,18 @@ async fn related_events_are_those_of_the_room() {
 		.receive_from(&remote, &bob, &room, replies_to(&member, "prying"))
 		.await;
 	let found = related(&test, &remote, &prying, None).await.unwrap();
-	assert_eq!(bodies(&["prying", private.as_str()], &found), [true, false]);
+	assert_eq!(bodies(&["prying"], &found), [true]);
+	assert!(
+		found.iter().all(|event| {
+			let Ok(event) = slipstream::codec::from_str::<slipstream::CanonicalJsonObject>(event)
+			else {
+				return false;
+			};
+			event.get("event_id").and_then(|value| value.as_str()) != Some(member.as_str())
+				&& event.get("room_id").and_then(|value| value.as_str()) != Some(private.as_str())
+		}),
+		"a private room's membership event must not be returned through this room: {found:?}"
+	);
 
 	// Naming another room, or none, is no way around the rules of this one.
 	test.append(
@@ -453,6 +464,8 @@ async fn related_events_are_those_of_the_room() {
 	let open = test.room(&alice, JoinRule::Public).await;
 	join(&test, &remote, &bob, &open).await;
 	for named in [None, Some(&room), Some(&open)] {
-		assert!(related(&test, &remote, &child, named).await.is_err(), "{named:?}");
+		related(&test, &remote, &child, named)
+			.await
+			.expect_err(&format!("{named:?}"));
 	}
 }

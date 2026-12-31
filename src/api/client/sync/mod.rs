@@ -16,7 +16,7 @@ use conduwuit::{
 use conduwuit_service::Services;
 use futures::{StreamExt, TryStreamExt};
 use slipstream::{
-	OwnedUserId, RoomId, UserId,
+	OwnedEventId, OwnedUserId, RoomId, UserId,
 	events::TimelineEventType::{
 		self, Beacon, CallInvite, PollStart, RoomEncrypted, RoomMessage, Sticker,
 	},
@@ -35,6 +35,9 @@ pub(crate) struct TimelinePdus {
 	pub pdus: VecDeque<(PduCount, PduEvent)>,
 	pub prev_batch: Option<PduCount>,
 	pub limited: bool,
+	/// (event_id, prev_events, is_state_event) from the unfiltered timeline
+	/// window, preserving DAG shape before per-user visibility filtering.
+	pub(crate) unfiltered_events: Vec<(OwnedEventId, Vec<OwnedEventId>, bool)>,
 }
 
 impl TimelinePdus {
@@ -190,33 +193,18 @@ async fn load_timeline(
 		pdus.drain(0..drop_count);
 	}
 
-	// 5b. Leave out what the user may not see, such as events from before they
-	// joined. The window has been decided by now, as the client can skip over these in
-	// the same way when it paginates. They must not count as a gap in what is left,
-	// so this comes before looking for one.
-	pdus = pdus
-		.into_iter()
-		.stream()
-		.wide_filter_map(|(count, mut pdu)| async move {
-			if !is_visible(services, sender_user, room_id, &pdu).await {
-				return None;
-			}
-
-			pdu.set_unsigned(Some(sender_user));
-			add_membership_to_unsigned(services, sender_user, &mut pdu).await;
-			if let Err(e) = services
-				.rooms
-				.pdu_metadata
-				.add_bundled_aggregations_to_pdu(sender_user, &mut pdu)
-				.await
-			{
-				debug_warn!("Failed to add bundled aggregations: {e}");
-			}
-
-			Some((count, pdu))
+	// Preserve the unfiltered window's DAG shape and state-event presence for
+	// incremental state computation before visibility filtering can empty it.
+	let unfiltered_events = pdus
+		.iter()
+		.map(|(_, pdu)| {
+			(
+				pdu.event_id.clone(),
+				pdu.prev_events().map(ToOwned::to_owned).collect(),
+				pdu.state_key().is_some(),
+			)
 		})
-		.collect()
-		.await;
+		.collect();
 
 	// 6. Execute hotfix branch's Topo Sort for correct DAG traversal ordering
 	//
@@ -292,6 +280,31 @@ async fn load_timeline(
 		}
 	}
 
+	// Decide gaps on the original window, even if visibility hides every PDU.
+	pdus = pdus
+		.into_iter()
+		.stream()
+		.wide_filter_map(|(count, mut pdu)| async move {
+			if !is_visible(services, sender_user, room_id, &pdu).await {
+				return None;
+			}
+
+			pdu.set_unsigned(Some(sender_user));
+			add_membership_to_unsigned(services, sender_user, &mut pdu).await;
+			if let Err(e) = services
+				.rooms
+				.pdu_metadata
+				.add_bundled_aggregations_to_pdu(sender_user, &mut pdu)
+				.await
+			{
+				debug_warn!("Failed to add bundled aggregations: {e}");
+			}
+
+			Some((count, pdu))
+		})
+		.collect()
+		.await;
+
 	// 8. Unified Telemetry Logging
 	if pdus.is_empty() && starting_count.is_some() {
 		info!(
@@ -324,7 +337,12 @@ async fn load_timeline(
 	// the client could not get at anything before it.
 	let prev_batch = prev_batch.filter(|_| limited || !pdus.is_empty());
 
-	Ok(TimelinePdus { pdus, prev_batch, limited })
+	Ok(TimelinePdus {
+		pdus,
+		prev_batch,
+		limited,
+		unfiltered_events,
+	})
 }
 
 /// Whether an event belongs in the timeline which is synced to a user.

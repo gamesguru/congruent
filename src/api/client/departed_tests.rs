@@ -574,11 +574,11 @@ async fn stale_thread_summaries_are_not_served() {
 	assert!(slipstream::codec::to_string(&summary).contains(kept.as_str()));
 
 	let threads = &test.services.rooms.threads;
-	assert_eq!(threads.recount_replies().await, 1);
+	assert_eq!(threads.recount_replies().await.unwrap(), 1);
 	let stored = timeline.get_pdu_json(&root).unwrap();
 	assert!(!slipstream::codec::to_string(&stored).contains("redacted words"));
 	assert!(slipstream::codec::to_string(&stored).contains("kept words"));
-	assert_eq!(threads.recount_replies().await, 0);
+	assert_eq!(threads.recount_replies().await.unwrap(), 0);
 
 	// Summaries are for clients, and other servers have their own.
 	let federated = test
@@ -1095,10 +1095,10 @@ async fn replies_are_recounted() {
 		.await;
 	let backfilled_summary = stored(&backfilled, None).await;
 
-	assert_eq!(rooms.threads.recount_replies().await, 1);
+	assert_eq!(rooms.threads.recount_replies().await.unwrap(), 1);
 	let corrected = stored(&root, None).await;
 	assert!(corrected.contains(r#""count":2"#) && corrected.contains(replies[2].as_str()));
 	assert_eq!(stored(&unrecorded, None).await, unrecorded_summary);
 	assert_eq!(stored(&backfilled, None).await, backfilled_summary);
-	assert_eq!(rooms.threads.recount_replies().await, 0);
+	assert_eq!(rooms.threads.recount_replies().await.unwrap(), 0);
 }

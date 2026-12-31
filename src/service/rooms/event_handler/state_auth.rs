@@ -2217,6 +2217,38 @@ mod tests {
 		assert!(second.fail_closed.is_none());
 	}
 
+	#[conduwuit_macros::async_test]
+	async fn state_repair_remote_join_keeps_descendants_visible() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		let gap = &event("gap", ALICE, MESSAGE, "{}", &[c], Some(c));
+		let join = &event("joined", BOB, ("m.room.member", Some(BOB)), JOIN, &[c], Some(gap));
+		let message = &event("message", BOB, MESSAGE, "{}", &[c, join], Some(join));
+		// The remote join snapshot is available, but its parent was never backfilled.
+		store(&services, &[c, join, message], None).await;
+		for pdu in [join, message] {
+			put_state(&services, pdu, &[c, join]).await;
+		}
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.audit.unverifiable, 2);
+		assert_eq!(report.quarantined, 0);
+		assert!(report.fail_closed.is_none());
+		for pdu in [join, message] {
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&pdu.event_id)
+				.await
+				.unwrap_or_else(|e| panic!("descendant root hidden for {}: {e}", pdu.event_id));
+		}
+	}
+
 	/// Unauthorized and tainted events are quarantined fail-closed, and repair
 	/// never clears an existing rejection flag.
 	#[conduwuit_macros::async_test]
@@ -3011,5 +3043,153 @@ mod tests {
 				.quarantine_state_association(&room, &alice.event_id, "unauthorized")
 				.unwrap()
 		);
+	}
+
+	/// A remote join can have timeline events whose predecessors were never
+	/// received. Repair leaves those missing-predecessor-only events
+	/// unverifiable but does not quarantine or hide their descendants.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_leaves_missing_predecessor_events_unquarantined() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let remote = "@remote:remote.conduwuit.local";
+		let remote_join = &event("remote_join", remote, (member, Some(remote)), JOIN, &[c], None);
+		let local_after = &event(
+			"local_after_remote_join",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"after"}"#,
+			&[c, alice],
+			Some(remote_join),
+		);
+		store(&services, &[c, alice, remote_join, local_after], Some(c)).await;
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.repaired, 0);
+		assert_eq!(report.quarantined, 0);
+		assert!(report.fail_closed.is_none());
+		assert!(
+			report
+				.audit
+				.unverifiable_samples
+				.contains(&remote_join.event_id)
+		);
+		assert!(
+			report
+				.audit
+				.unverifiable_samples
+				.contains(&local_after.event_id)
+		);
+		assert!(
+			!services
+				.rooms
+				.state
+				.is_state_association_quarantined(&remote_join.event_id)
+		);
+		assert!(
+			!services
+				.rooms
+				.state
+				.is_state_association_quarantined(&local_after.event_id)
+		);
+		assert!(!services.rooms.state.is_state_repair_blocked(&room));
+	}
+
+	/// Soft-failed events stay excluded/quarantined but are not reported as
+	/// authorization failures or given a permanent rejection marker.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_keeps_soft_failed_events_unrejected() {
+		use crate::rooms::pdu_metadata::SoftFailCode;
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let soft =
+			&event("soft_failed", ALICE, MESSAGE, r#"{"body":"soft"}"#, &[c, alice], Some(alice));
+		store(&services, &[c, alice, soft], Some(c)).await;
+		services
+			.rooms
+			.pdu_metadata
+			.mark_event_soft_failed(&soft.event_id, SoftFailCode::Manual)
+			.unwrap();
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.audit.unauthorized, 0);
+		assert!(report.audit.unverifiable_samples.contains(&soft.event_id));
+		assert!(
+			services
+				.rooms
+				.state
+				.is_state_association_quarantined(&soft.event_id)
+		);
+		assert!(
+			!services
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&soft.event_id)
+				.unwrap()
+		);
+		assert!(
+			services
+				.rooms
+				.pdu_metadata
+				.is_event_soft_failed(&soft.event_id)
+				.unwrap()
+		);
+	}
+
+	/// A quarantined missing root is restored from the independently replayed
+	/// state on a complete pass instead of staying hidden after the room block
+	/// is cleared.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_restores_quarantined_missing_root() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		put_state(&services, c, &[c]).await;
+		services
+			.rooms
+			.state
+			.quarantine_state_association(&room, &alice.event_id, "old quarantine")
+			.unwrap();
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert!(report.fail_closed.is_none());
+		assert!(report.audit.missing_roots >= 1);
+		assert!(
+			!services
+				.rooms
+				.state
+				.is_state_association_quarantined(&alice.event_id)
+		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&alice.event_id)
+			.await
+			.unwrap_or_else(|e| panic!("restored root is readable: {e}"));
 	}
 }

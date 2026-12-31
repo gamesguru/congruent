@@ -420,7 +420,7 @@ impl Service {
 
 	/// Corrects the stored summaries of all threads, which may still include replies
 	/// that have been redacted. Returns the number of summaries that were wrong.
-	pub async fn recount_replies(&self) -> usize {
+	pub async fn recount_replies(&self) -> Result<usize> {
 		let roots = self
 			.db
 			.threadid_userids
@@ -443,7 +443,7 @@ impl Service {
 
 			let summary = match root_id.pdu_count() {
 				| PduCount::Normal(_) => {
-					let replies = self.replies(&root, None).await;
+					let replies = self.replies(&root, None).await?;
 					// Every reply is recorded, or else there is no telling how many are not.
 					if latest.is_some_and(|latest| {
 						is_reply_in(&latest, root.event_id())
@@ -473,11 +473,14 @@ impl Service {
 				.await
 			{
 				| Ok(()) => corrected = corrected.saturating_add(1),
-				| Err(e) => warn!("Failed to correct the thread of {}: {e}", root.event_id()),
+				| Err(e) => {
+					warn!("Failed to correct the thread of {}: {e}", root.event_id());
+					return Err(e);
+				},
 			}
 		}
 
-		corrected
+		Ok(corrected)
 	}
 
 	/// Rebuilds the stored summary of a thread from its replies, or from `known`
@@ -489,7 +492,7 @@ impl Service {
 		let root_id = self.services.timeline.get_pdu_id(root_event_id).await?;
 		let root = self.services.timeline.get_pdu_from_id(&root_id).await?;
 		let summary = match root_id.pdu_count() {
-			| PduCount::Normal(_) => summarize(&self.replies(&root, None).await),
+			| PduCount::Normal(_) => summarize(&self.replies(&root, None).await?),
 			| PduCount::Backfilled(_) => known(&root),
 		};
 
@@ -552,7 +555,11 @@ impl Service {
 					latest_event: latest_event(&latest),
 					..stored
 				}),
-			| _ => summarize(&self.replies(root, Some(user_id)).await),
+			| _ => match self.replies(root, Some(user_id)).await {
+				| Ok(replies) => summarize(&replies),
+				// Keep the existing summary when the reply inventory is incomplete.
+				| Err(_) => return,
+			},
 		};
 
 		if let Value::Object(unsigned) = &mut unsigned {
@@ -566,14 +573,18 @@ impl Service {
 	///
 	/// This reads the whole thread. It finds nothing if the root was backfilled,
 	/// because relations to those are not recorded.
-	async fn replies(&self, root: &PduEvent, visible_to: Option<&UserId>) -> Vec<PduEvent> {
+	async fn replies(
+		&self,
+		root: &PduEvent,
+		visible_to: Option<&UserId>,
+	) -> Result<Vec<PduEvent>> {
 		let Some(room_id) = root.room_id_or_hash() else {
-			return Vec::new();
+			return Ok(Vec::new());
 		};
 		let replies = self
 			.services
 			.pdu_metadata
-			.get_relations(
+			.get_relations_checked(
 				visible_to.unwrap_or(&root.sender),
 				&room_id,
 				root.event_id(),
@@ -582,22 +593,22 @@ impl Service {
 				0,
 				Direction::Backward,
 			)
-			.await
+			.await?
 			.into_iter()
 			.map(|(_, reply)| reply)
 			.filter(|reply| is_reply_in(reply, root.event_id()))
 			.collect::<Vec<_>>();
 
 		let Some(user_id) = visible_to else {
-			return replies;
+			return Ok(replies);
 		};
-		replies
+		Ok(replies
 			.stream()
 			.wide_filter_map(|reply| async move {
 				self.can_see(user_id, &reply).await.then_some(reply)
 			})
 			.collect()
-			.await
+			.await)
 	}
 
 	async fn can_see(&self, user_id: &UserId, event: &PduEvent) -> bool {

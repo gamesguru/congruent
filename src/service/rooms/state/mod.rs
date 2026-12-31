@@ -229,6 +229,7 @@ const STATE_REBUILD_PENDING_PREFIX: &[u8] = b"state_rebuild_pending_v23:";
 const STATE_QUARANTINE_EVENT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:event:";
 const STATE_QUARANTINE_SHORT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:short:";
 const STATE_REPAIR_BLOCK_PREFIX: &[u8] = b"state_assoc_repair_block_v1:";
+const STATE_ASSOC_VERIFIED_PREFIX: &[u8] = b"state_assoc_verified_v1:event:";
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
 pub type RoomMutexGuard = MutexMapGuard<OwnedRoomId, ()>;
@@ -348,6 +349,23 @@ impl Service {
 			| Err(error) => return Err(error),
 		}
 		Ok(())
+	}
+
+	pub(crate) fn mark_state_association_verified(&self, event_id: &EventId) {
+		self.db
+			.quarantine
+			.insert(&Self::verified_event_key(event_id), []);
+	}
+
+	pub(crate) fn is_state_association_verified(&self, event_id: &EventId) -> bool {
+		self.db
+			.quarantine
+			.get_blocking(&Self::verified_event_key(event_id))
+			.is_ok()
+	}
+
+	fn verified_event_key(event_id: &EventId) -> Vec<u8> {
+		[STATE_ASSOC_VERIFIED_PREFIX, event_id.as_bytes()].concat()
 	}
 
 	pub(crate) fn is_state_association_quarantined(&self, event_id: &EventId) -> bool {
