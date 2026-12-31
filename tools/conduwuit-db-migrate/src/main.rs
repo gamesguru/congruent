@@ -98,8 +98,8 @@ fn usage() -> ! {
 	eprintln!("       conduwuit-db-migrate stats <rocksdb>");
 	eprintln!(
 		"       conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
-		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--checkpoint <jsonl> \
-		 [--resume]]"
+		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--pdu-cache-mb <n>] \
+		 [--trace-room <room_id> --trace-output <jsonl>] [--checkpoint <jsonl> [--resume]]"
 	);
 	std::process::exit(2);
 }

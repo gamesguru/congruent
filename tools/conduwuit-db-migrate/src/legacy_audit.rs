@@ -8,12 +8,13 @@
 //! the source RocksDB as a secondary instance.
 
 use std::{
+	borrow::Cow,
 	collections::{BTreeSet, HashMap, HashSet},
 	fs::{File, OpenOptions},
 	io::{BufRead, BufReader, BufWriter, Write},
 	path::{Path, PathBuf},
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 		mpsc,
 	},
@@ -26,8 +27,13 @@ use rust_rocksdb::{DB, IteratorMode, Options};
 use crate::{SecondaryDb, mtxdb_export::verdict_events};
 
 type AuditResult<T> = Result<T, Box<dyn std::error::Error>>;
+type LoadedPdus<'a> = Vec<Option<Cow<'a, [u8]>>>;
+type LegacyStateMap = HashMap<(String, String), String>;
 
 const DEFAULT_SAMPLES: usize = 20;
+const DEFAULT_PDU_CACHE_MB: usize = 0;
+#[cfg(test)]
+const DEFAULT_PDU_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CHECKPOINT_VERSION: u64 = 1;
 const MULTI_GET_BATCH: usize = 1024;
 
@@ -89,13 +95,30 @@ impl SuspectRecord {
 	fn write_jsonl(&self, room_id: &str, out: &mut impl Write) -> std::io::Result<()> {
 		writeln!(
 			out,
-			"{{\"category\":\"{}\",\"room_id\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+			r#"{{"category":"{}","room_id":"{}","event_id":"{}","detail":"{}"}}"#,
 			self.category.label(),
 			json_escape(room_id),
 			json_escape(&self.event_id),
 			json_escape(&self.detail),
 		)
 	}
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PduLoadStats {
+	calls: u64,
+	db_calls: u64,
+	multi_get_calls: u64,
+	keys: u64,
+	cache_hits: u64,
+	cache_misses: u64,
+	primary_hits: u64,
+	primary_misses: u64,
+	mapping_hits: u64,
+	mapped_body_hits: u64,
+	outlier_hits: u64,
+	misses: u64,
+	bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,18 +130,66 @@ struct RoomMetrics {
 	fork_resolution: Duration,
 	digest_rebuild: Duration,
 	legacy_digest: Duration,
+	replay_loop: Duration,
+	report_record: Duration,
+	pdu_load_calls: u64,
+	pdu_load_db_calls: u64,
+	pdu_load_multi_get_calls: u64,
+	pdu_load_keys: u64,
+	pdu_cache_hits: u64,
+	pdu_cache_misses: u64,
+	pdu_load_primary_hits: u64,
+	pdu_load_primary_misses: u64,
+	pdu_load_mapping_hits: u64,
+	pdu_load_mapped_body_hits: u64,
+	pdu_load_outlier_hits: u64,
+	pdu_load_misses: u64,
+	pdu_load_bytes: u64,
 	forks_total: u64,
 	forks_identical: u64,
 	forks_divergent: u64,
 	forks_reused_parent: u64,
 	auth_context_cache_hits: u64,
 	auth_context_cache_misses: u64,
+	auth_context_traversals: u64,
+	auth_context_events_visited: u64,
 	legacy_digest_cache_hits: u64,
 	legacy_digest_cache_misses: u64,
+	digests_computed: u64,
+	state_entries_rebuilt: u64,
+	state_entries_applied: u64,
 	peak_live_replay_nodes: u64,
 }
 
 impl RoomMetrics {
+	fn add_pdu_stats(&mut self, stats: &PduLoadStats) {
+		self.pdu_load_calls = self.pdu_load_calls.saturating_add(stats.calls);
+		self.pdu_load_db_calls = self.pdu_load_db_calls.saturating_add(stats.db_calls);
+		self.pdu_load_multi_get_calls = self
+			.pdu_load_multi_get_calls
+			.saturating_add(stats.multi_get_calls);
+		self.pdu_load_keys = self.pdu_load_keys.saturating_add(stats.keys);
+		self.pdu_cache_hits = self.pdu_cache_hits.saturating_add(stats.cache_hits);
+		self.pdu_cache_misses = self.pdu_cache_misses.saturating_add(stats.cache_misses);
+		self.pdu_load_primary_hits = self
+			.pdu_load_primary_hits
+			.saturating_add(stats.primary_hits);
+		self.pdu_load_primary_misses = self
+			.pdu_load_primary_misses
+			.saturating_add(stats.primary_misses);
+		self.pdu_load_mapping_hits = self
+			.pdu_load_mapping_hits
+			.saturating_add(stats.mapping_hits);
+		self.pdu_load_mapped_body_hits = self
+			.pdu_load_mapped_body_hits
+			.saturating_add(stats.mapped_body_hits);
+		self.pdu_load_outlier_hits = self
+			.pdu_load_outlier_hits
+			.saturating_add(stats.outlier_hits);
+		self.pdu_load_misses = self.pdu_load_misses.saturating_add(stats.misses);
+		self.pdu_load_bytes = self.pdu_load_bytes.saturating_add(stats.bytes);
+	}
+
 	fn merge(&mut self, other: &Self) {
 		self.pdu_load = self.pdu_load.saturating_add(other.pdu_load);
 		self.pdu_parse = self.pdu_parse.saturating_add(other.pdu_parse);
@@ -127,6 +198,35 @@ impl RoomMetrics {
 		self.fork_resolution = self.fork_resolution.saturating_add(other.fork_resolution);
 		self.digest_rebuild = self.digest_rebuild.saturating_add(other.digest_rebuild);
 		self.legacy_digest = self.legacy_digest.saturating_add(other.legacy_digest);
+		self.replay_loop = self.replay_loop.saturating_add(other.replay_loop);
+		self.report_record = self.report_record.saturating_add(other.report_record);
+		self.pdu_load_calls = self.pdu_load_calls.saturating_add(other.pdu_load_calls);
+		self.pdu_load_db_calls = self
+			.pdu_load_db_calls
+			.saturating_add(other.pdu_load_db_calls);
+		self.pdu_load_multi_get_calls = self
+			.pdu_load_multi_get_calls
+			.saturating_add(other.pdu_load_multi_get_calls);
+		self.pdu_load_keys = self.pdu_load_keys.saturating_add(other.pdu_load_keys);
+		self.pdu_cache_hits = self.pdu_cache_hits.saturating_add(other.pdu_cache_hits);
+		self.pdu_cache_misses = self.pdu_cache_misses.saturating_add(other.pdu_cache_misses);
+		self.pdu_load_primary_hits = self
+			.pdu_load_primary_hits
+			.saturating_add(other.pdu_load_primary_hits);
+		self.pdu_load_primary_misses = self
+			.pdu_load_primary_misses
+			.saturating_add(other.pdu_load_primary_misses);
+		self.pdu_load_mapping_hits = self
+			.pdu_load_mapping_hits
+			.saturating_add(other.pdu_load_mapping_hits);
+		self.pdu_load_mapped_body_hits = self
+			.pdu_load_mapped_body_hits
+			.saturating_add(other.pdu_load_mapped_body_hits);
+		self.pdu_load_outlier_hits = self
+			.pdu_load_outlier_hits
+			.saturating_add(other.pdu_load_outlier_hits);
+		self.pdu_load_misses = self.pdu_load_misses.saturating_add(other.pdu_load_misses);
+		self.pdu_load_bytes = self.pdu_load_bytes.saturating_add(other.pdu_load_bytes);
 		self.forks_total = self.forks_total.saturating_add(other.forks_total);
 		self.forks_identical = self.forks_identical.saturating_add(other.forks_identical);
 		self.forks_divergent = self.forks_divergent.saturating_add(other.forks_divergent);
@@ -139,15 +239,67 @@ impl RoomMetrics {
 		self.auth_context_cache_misses = self
 			.auth_context_cache_misses
 			.saturating_add(other.auth_context_cache_misses);
+		self.auth_context_traversals = self
+			.auth_context_traversals
+			.saturating_add(other.auth_context_traversals);
+		self.auth_context_events_visited = self
+			.auth_context_events_visited
+			.saturating_add(other.auth_context_events_visited);
 		self.legacy_digest_cache_hits = self
 			.legacy_digest_cache_hits
 			.saturating_add(other.legacy_digest_cache_hits);
 		self.legacy_digest_cache_misses = self
 			.legacy_digest_cache_misses
 			.saturating_add(other.legacy_digest_cache_misses);
+		self.digests_computed = self.digests_computed.saturating_add(other.digests_computed);
+		self.state_entries_rebuilt = self
+			.state_entries_rebuilt
+			.saturating_add(other.state_entries_rebuilt);
+		self.state_entries_applied = self
+			.state_entries_applied
+			.saturating_add(other.state_entries_applied);
 		self.peak_live_replay_nodes = self
 			.peak_live_replay_nodes
 			.max(other.peak_live_replay_nodes);
+	}
+}
+
+struct ForensicTrace {
+	room_id: String,
+	writer: Mutex<BufWriter<File>>,
+}
+
+impl ForensicTrace {
+	fn new(room_id: &str, path: &Path) -> AuditResult<Self> {
+		let file = File::create(path).map_err(|error| {
+			format!("cannot create forensic trace {}: {error}", path.display())
+		})?;
+		Ok(Self {
+			room_id: room_id.to_owned(),
+			writer: Mutex::new(BufWriter::new(file)),
+		})
+	}
+
+	fn matches(&self, room_id: &str) -> bool { self.room_id == room_id }
+
+	fn write_line(&self, line: &str) -> AuditResult<()> {
+		let mut writer = self
+			.writer
+			.lock()
+			.map_err(|_| "forensic trace writer poisoned")?;
+		writeln!(writer, "{line}").map_err(|error| {
+			format!("cannot write forensic trace for {}: {error}", self.room_id).into()
+		})
+	}
+
+	fn flush(&self) -> AuditResult<()> {
+		let mut writer = self
+			.writer
+			.lock()
+			.map_err(|_| "forensic trace writer poisoned")?;
+		writer.flush().map_err(|error| {
+			format!("cannot flush forensic trace for {}: {error}", self.room_id).into()
+		})
 	}
 }
 
@@ -179,6 +331,7 @@ impl RoomResult {
 		detail: String,
 		samples_limit: usize,
 	) {
+		let started = Instant::now();
 		self.stats.total = self.stats.total.saturating_add(1);
 		match category {
 			| Category::Verified => {
@@ -217,6 +370,7 @@ impl RoomResult {
 				detail,
 			});
 		}
+		self.metrics.report_record = self.metrics.report_record.saturating_add(started.elapsed());
 	}
 }
 
@@ -237,6 +391,11 @@ struct Report {
 	suspects: Option<BufWriter<File>>,
 	suspects_error: Option<String>,
 	snapshot_index: Duration,
+	pdu_preload: Duration,
+	pdu_preload_rows: u64,
+	pdu_preload_matched: u64,
+	pdu_preload_bytes: u64,
+	pdu_preload_capped: bool,
 	metrics: RoomMetrics,
 }
 
@@ -263,6 +422,11 @@ impl Report {
 			suspects,
 			suspects_error: None,
 			snapshot_index,
+			pdu_preload: Duration::ZERO,
+			pdu_preload_rows: 0,
+			pdu_preload_matched: 0,
+			pdu_preload_bytes: 0,
+			pdu_preload_capped: false,
 			metrics: RoomMetrics::default(),
 		}
 	}
@@ -332,7 +496,25 @@ impl Report {
 		let metrics = &self.metrics;
 		println!("  profiling:");
 		println!("    snapshot_index_ms: {:.3}", self.snapshot_index.as_secs_f64() * 1_000.0);
+		println!("    pdu_preload_ms: {:.3}", self.pdu_preload.as_secs_f64() * 1_000.0);
+		println!("    pdu_preload_rows: {}", self.pdu_preload_rows);
+		println!("    pdu_preload_matched: {}", self.pdu_preload_matched);
+		println!("    pdu_preload_bytes: {}", self.pdu_preload_bytes);
+		println!("    pdu_preload_capped: {}", self.pdu_preload_capped);
 		println!("    pdu_load_ms: {:.3}", metrics.pdu_load.as_secs_f64() * 1_000.0);
+		println!("    pdu_load_calls: {}", metrics.pdu_load_calls);
+		println!("    pdu_load_db_calls: {}", metrics.pdu_load_db_calls);
+		println!("    pdu_load_multi_get_calls: {}", metrics.pdu_load_multi_get_calls);
+		println!("    pdu_load_keys: {}", metrics.pdu_load_keys);
+		println!("    pdu_cache_hits: {}", metrics.pdu_cache_hits);
+		println!("    pdu_cache_misses: {}", metrics.pdu_cache_misses);
+		println!("    pdu_load_primary_hits: {}", metrics.pdu_load_primary_hits);
+		println!("    pdu_load_primary_misses: {}", metrics.pdu_load_primary_misses);
+		println!("    pdu_load_mapping_hits: {}", metrics.pdu_load_mapping_hits);
+		println!("    pdu_load_mapped_body_hits: {}", metrics.pdu_load_mapped_body_hits);
+		println!("    pdu_load_outlier_hits: {}", metrics.pdu_load_outlier_hits);
+		println!("    pdu_load_misses: {}", metrics.pdu_load_misses);
+		println!("    pdu_load_bytes: {}", metrics.pdu_load_bytes);
 		println!("    pdu_parse_ms: {:.3}", metrics.pdu_parse.as_secs_f64() * 1_000.0);
 		println!(
 			"    topological_sort_ms: {:.3}",
@@ -345,6 +527,8 @@ impl Report {
 		);
 		println!("    digest_rebuild_ms: {:.3}", metrics.digest_rebuild.as_secs_f64() * 1_000.0);
 		println!("    legacy_digest_ms: {:.3}", metrics.legacy_digest.as_secs_f64() * 1_000.0);
+		println!("    replay_loop_ms: {:.3}", metrics.replay_loop.as_secs_f64() * 1_000.0);
+		println!("    report_record_ms: {:.3}", metrics.report_record.as_secs_f64() * 1_000.0);
 		println!("    events_total: {}", self.timeline_events);
 		println!("    forks_total: {}", metrics.forks_total);
 		println!("    forks_identical: {}", metrics.forks_identical);
@@ -352,8 +536,13 @@ impl Report {
 		println!("    forks_reused_parent: {}", metrics.forks_reused_parent);
 		println!("    auth_context_cache_hits: {}", metrics.auth_context_cache_hits);
 		println!("    auth_context_cache_misses: {}", metrics.auth_context_cache_misses);
+		println!("    auth_context_traversals: {}", metrics.auth_context_traversals);
+		println!("    auth_context_events_visited: {}", metrics.auth_context_events_visited);
 		println!("    legacy_digest_cache_hits: {}", metrics.legacy_digest_cache_hits);
 		println!("    legacy_digest_cache_misses: {}", metrics.legacy_digest_cache_misses);
+		println!("    digests_computed: {}", metrics.digests_computed);
+		println!("    state_entries_rebuilt: {}", metrics.state_entries_rebuilt);
+		println!("    state_entries_applied: {}", metrics.state_entries_applied);
 		println!("    peak_live_replay_nodes: {}", metrics.peak_live_replay_nodes);
 
 		let mut suspect_rooms: Vec<&RoomStats> = self
@@ -670,30 +859,48 @@ fn get_cf(db: &DB, name: &str, key: &[u8]) -> AuditResult<Option<Vec<u8>>> {
 	Ok(db.get_cf(cf, key)?)
 }
 
-fn batch_get_cf(db: &DB, cf_name: &str, keys: &[&[u8]]) -> AuditResult<Vec<Option<Vec<u8>>>> {
+fn batch_get_cf(
+	db: &DB,
+	cf_name: &str,
+	keys: &[&[u8]],
+) -> AuditResult<(Vec<Option<Vec<u8>>>, u64)> {
 	let Some(cf) = db.cf_handle(cf_name) else {
-		return Ok(vec![None; keys.len()]);
+		return Ok((vec![None; keys.len()], 0));
 	};
 	let mut out = Vec::with_capacity(keys.len());
+	let mut calls = 0_u64;
 	for chunk in keys.chunks(MULTI_GET_BATCH) {
 		let rows = db.multi_get_cf(chunk.iter().map(|key| (cf, *key)));
+		calls = calls.saturating_add(1);
 		for row in rows {
 			out.push(row?);
 		}
 	}
-	Ok(out)
+	Ok((out, calls))
 }
 
-fn load_raw_pdus(db: &DB, event_ids: &[String]) -> AuditResult<Vec<Option<Vec<u8>>>> {
+fn load_raw_pdus_from_db(
+	db: &DB,
+	event_ids: &[String],
+) -> AuditResult<(Vec<Option<Vec<u8>>>, PduLoadStats)> {
+	let mut stats = PduLoadStats::default();
 	let mut raw = vec![None; event_ids.len()];
 	if event_ids.is_empty() {
-		return Ok(raw);
+		return Ok((raw, stats));
 	}
+	stats.calls = stats.calls.saturating_add(1);
+	stats.keys = stats
+		.keys
+		.saturating_add(u64::try_from(event_ids.len()).unwrap_or(u64::MAX));
 	let keys: Vec<&[u8]> = event_ids.iter().map(|id| id.as_bytes()).collect();
-	for (index, value) in batch_get_cf(db, "eventid_pdu", &keys)?
-		.into_iter()
-		.enumerate()
-	{
+	let (primary, primary_calls) = batch_get_cf(db, "eventid_pdu", &keys)?;
+	stats.multi_get_calls = stats.multi_get_calls.saturating_add(primary_calls);
+	for (index, value) in primary.into_iter().enumerate() {
+		if value.is_some() {
+			stats.primary_hits = stats.primary_hits.saturating_add(1);
+		} else {
+			stats.primary_misses = stats.primary_misses.saturating_add(1);
+		}
 		raw[index] = value;
 	}
 
@@ -702,49 +909,194 @@ fn load_raw_pdus(db: &DB, event_ids: &[String]) -> AuditResult<Vec<Option<Vec<u8
 		.enumerate()
 		.filter_map(|(index, value)| value.is_none().then_some(index))
 		.collect();
-	if remaining.is_empty() {
-		return Ok(raw);
-	}
+	if !remaining.is_empty() {
+		let id_keys: Vec<&[u8]> = remaining
+			.iter()
+			.map(|&index| event_ids[index].as_bytes())
+			.collect();
+		let (pdu_ids, mapping_calls) = batch_get_cf(db, "eventid_pduid", &id_keys)?;
+		stats.multi_get_calls = stats.multi_get_calls.saturating_add(mapping_calls);
+		let mut mapped_indices = Vec::new();
+		let mut pdu_keys = Vec::new();
+		for (position, &index) in remaining.iter().enumerate() {
+			if let Some(pdu_id) = &pdu_ids[position] {
+				stats.mapping_hits = stats.mapping_hits.saturating_add(1);
+				mapped_indices.push(index);
+				pdu_keys.push(pdu_id.as_slice());
+			}
+		}
+		if !pdu_keys.is_empty() {
+			let (bodies, body_calls) = batch_get_cf(db, "pduid_pdu", &pdu_keys)?;
+			stats.multi_get_calls = stats.multi_get_calls.saturating_add(body_calls);
+			for (position, body) in bodies.into_iter().enumerate() {
+				if body.is_some() {
+					stats.mapped_body_hits = stats.mapped_body_hits.saturating_add(1);
+				}
+				raw[mapped_indices[position]] = body;
+			}
+		}
 
-	let id_keys: Vec<&[u8]> = remaining
-		.iter()
-		.map(|&index| event_ids[index].as_bytes())
-		.collect();
-	let pdu_ids = batch_get_cf(db, "eventid_pduid", &id_keys)?;
-	let mut mapped_indices = Vec::new();
-	let mut pdu_keys = Vec::new();
-	for (position, &index) in remaining.iter().enumerate() {
-		if let Some(pdu_id) = &pdu_ids[position] {
-			mapped_indices.push(index);
-			pdu_keys.push(pdu_id.as_slice());
+		let still_missing: Vec<usize> = raw
+			.iter()
+			.enumerate()
+			.filter_map(|(index, value)| value.is_none().then_some(index))
+			.collect();
+		if !still_missing.is_empty() {
+			let outlier_keys: Vec<&[u8]> = still_missing
+				.iter()
+				.map(|&index| event_ids[index].as_bytes())
+				.collect();
+			let (outliers, outlier_calls) =
+				batch_get_cf(db, "eventid_outlierpdu", &outlier_keys)?;
+			stats.multi_get_calls = stats.multi_get_calls.saturating_add(outlier_calls);
+			for (position, value) in outliers.into_iter().enumerate() {
+				if value.is_some() {
+					stats.outlier_hits = stats.outlier_hits.saturating_add(1);
+				}
+				raw[still_missing[position]] = value;
+			}
 		}
 	}
-	if !pdu_keys.is_empty() {
-		let bodies = batch_get_cf(db, "pduid_pdu", &pdu_keys)?;
-		for (position, body) in bodies.into_iter().enumerate() {
-			raw[mapped_indices[position]] = body;
+	for value in &raw {
+		match value {
+			| Some(bytes) =>
+				stats.bytes = stats
+					.bytes
+					.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+			| None => stats.misses = stats.misses.saturating_add(1),
 		}
 	}
+	Ok((raw, stats))
+}
 
-	let still_missing: Vec<usize> = raw
-		.iter()
-		.enumerate()
-		.filter_map(|(index, value)| value.is_none().then_some(index))
+fn load_raw_pdus_with_stats<'c, 'k>(
+	db: &DB,
+	event_ids: &[String],
+	cache: &'c HashMap<&'k str, Vec<u8>>,
+) -> AuditResult<(LoadedPdus<'c>, PduLoadStats)> {
+	let mut stats = PduLoadStats::default();
+	let mut raw: LoadedPdus<'c> = std::iter::repeat_with(|| None)
+		.take(event_ids.len())
 		.collect();
-	if still_missing.is_empty() {
-		return Ok(raw);
+	if event_ids.is_empty() {
+		return Ok((raw, stats));
 	}
-	let outlier_keys: Vec<&[u8]> = still_missing
-		.iter()
-		.map(|&index| event_ids[index].as_bytes())
-		.collect();
-	for (position, value) in batch_get_cf(db, "eventid_outlierpdu", &outlier_keys)?
+	stats.calls = stats.calls.saturating_add(1);
+	stats.keys = stats
+		.keys
+		.saturating_add(u64::try_from(event_ids.len()).unwrap_or(u64::MAX));
+
+	let mut missing_indices = Vec::new();
+	let mut missing_ids = Vec::new();
+	for (index, event_id) in event_ids.iter().enumerate() {
+		if let Some(bytes) = cache.get(event_id.as_str()) {
+			raw[index] = Some(Cow::Borrowed(bytes.as_slice()));
+			stats.cache_hits = stats.cache_hits.saturating_add(1);
+		} else {
+			stats.cache_misses = stats.cache_misses.saturating_add(1);
+			missing_indices.push(index);
+			missing_ids.push(event_id.clone());
+		}
+	}
+	if !missing_ids.is_empty() {
+		let (loaded, db_stats) = load_raw_pdus_from_db(db, &missing_ids)?;
+		stats.db_calls = stats.db_calls.saturating_add(db_stats.calls);
+		stats.multi_get_calls = stats
+			.multi_get_calls
+			.saturating_add(db_stats.multi_get_calls);
+		stats.primary_hits = stats.primary_hits.saturating_add(db_stats.primary_hits);
+		stats.primary_misses = stats.primary_misses.saturating_add(db_stats.primary_misses);
+		stats.mapping_hits = stats.mapping_hits.saturating_add(db_stats.mapping_hits);
+		stats.mapped_body_hits = stats
+			.mapped_body_hits
+			.saturating_add(db_stats.mapped_body_hits);
+		stats.outlier_hits = stats.outlier_hits.saturating_add(db_stats.outlier_hits);
+		for (position, value) in loaded.into_iter().enumerate() {
+			raw[missing_indices[position]] = value.map(Cow::Owned);
+		}
+	}
+	for value in &raw {
+		match value {
+			| Some(bytes) =>
+				stats.bytes = stats
+					.bytes
+					.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+			| None => stats.misses = stats.misses.saturating_add(1),
+		}
+	}
+	Ok((raw, stats))
+}
+
+#[cfg(test)]
+fn load_raw_pdus(db: &DB, event_ids: &[String]) -> AuditResult<Vec<Option<Vec<u8>>>> {
+	let cache: HashMap<&str, Vec<u8>> = HashMap::new();
+	let loaded = load_raw_pdus_with_stats(db, event_ids, &cache)?.0;
+	Ok(loaded
 		.into_iter()
-		.enumerate()
-	{
-		raw[still_missing[position]] = value;
+		.map(|value| value.map(Cow::into_owned))
+		.collect())
+}
+
+#[derive(Default)]
+struct PduPreloadStats {
+	rows: u64,
+	matched: u64,
+	bytes: u64,
+	capped: bool,
+}
+
+fn preload_pdus<'a>(
+	db: &DB,
+	maps: &'a SnapshotMaps,
+	short_rooms: &[u64],
+	max_bytes: usize,
+) -> AuditResult<(HashMap<&'a str, Vec<u8>>, PduPreloadStats)> {
+	let mut cache = HashMap::new();
+	let mut stats = PduPreloadStats::default();
+	if max_bytes == 0 || short_rooms.is_empty() {
+		return Ok((cache, stats));
 	}
-	Ok(raw)
+	let mut needed: HashSet<&str> = HashSet::new();
+	for short_room in short_rooms {
+		if let Some(ids) = maps.timeline.get(short_room) {
+			for event_id in ids {
+				needed.insert(event_id.as_str());
+			}
+		}
+	}
+	if needed.is_empty() {
+		return Ok((cache, stats));
+	}
+	let needed_total = u64::try_from(needed.len()).unwrap_or(u64::MAX);
+	let Some(cf) = db.cf_handle("eventid_pdu") else {
+		return Ok((cache, stats));
+	};
+	let mut cached_bytes = 0_usize;
+	for row in db.iterator_cf(cf, IteratorMode::Start) {
+		let (key, value) = row?;
+		stats.rows = stats.rows.saturating_add(1);
+		let Ok(event_id) = std::str::from_utf8(&key) else {
+			continue;
+		};
+		let Some(&needed_id) = needed.get(event_id) else {
+			continue;
+		};
+		let len = value.len();
+		if cached_bytes.saturating_add(len) > max_bytes {
+			stats.capped = true;
+			break;
+		}
+		cached_bytes = cached_bytes.saturating_add(len);
+		stats.matched = stats.matched.saturating_add(1);
+		stats.bytes = stats
+			.bytes
+			.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+		cache.insert(needed_id, value.into_vec());
+		if stats.matched == needed_total {
+			break;
+		}
+	}
+	Ok((cache, stats))
 }
 
 fn string_array(value: Option<&rezzy::JsonValue>) -> Vec<String> {
@@ -913,8 +1265,10 @@ struct LegacyStateResolver<'a> {
 	short_state_key: &'a HashMap<u64, (String, String)>,
 	diff_cache: HashMap<u64, Arc<LegacyDiff>>,
 	digest_cache: HashMap<u64, Arc<LegacyDigest>>,
+	state_map_cache: HashMap<u64, Arc<LegacyStateMap>>,
 	digest_cache_hits: u64,
 	digest_cache_misses: u64,
+	digests_computed: u64,
 }
 
 impl<'a> LegacyStateResolver<'a> {
@@ -925,9 +1279,52 @@ impl<'a> LegacyStateResolver<'a> {
 			short_state_key: &maps.short_state_key,
 			diff_cache: HashMap::new(),
 			digest_cache: HashMap::new(),
+			state_map_cache: HashMap::new(),
 			digest_cache_hits: 0,
 			digest_cache_misses: 0,
+			digests_computed: 0,
 		}
+	}
+
+	fn resolve_state_map(&mut self, start: u64) -> Result<Arc<LegacyStateMap>, String> {
+		if let Some(cached) = self.state_map_cache.get(&start) {
+			return Ok(Arc::clone(cached));
+		}
+		let mut stack: Vec<(u64, Arc<LegacyDiff>)> = Vec::new();
+		let mut visiting = HashSet::new();
+		let mut current = Some(start);
+		let mut base: Option<Arc<LegacyStateMap>> = None;
+		while let Some(hash) = current {
+			if let Some(cached) = self.state_map_cache.get(&hash) {
+				base = Some(Arc::clone(cached));
+				break;
+			}
+			if !visiting.insert(hash) {
+				return Err(format!("state-diff cycle at shortstatehash {hash}"));
+			}
+			let diff = self.load_diff(hash)?;
+			current = diff.parent;
+			stack.push((hash, diff));
+		}
+		let mut current_map = base.unwrap_or_else(|| Arc::new(HashMap::new()));
+		while let Some((hash, diff)) = stack.pop() {
+			let mut map = (*current_map).clone();
+			for entry in &diff.removed {
+				let (event_type, state_key, event_id) = self.decode_entry(entry)?;
+				let key = (event_type, state_key);
+				if map.get(&key).is_some_and(|value| value == &event_id) {
+					map.remove(&key);
+				}
+			}
+			for entry in &diff.added {
+				let (event_type, state_key, event_id) = self.decode_entry(entry)?;
+				map.insert((event_type, state_key), event_id);
+			}
+			let next = Arc::new(map);
+			self.state_map_cache.insert(hash, Arc::clone(&next));
+			current_map = next;
+		}
+		Ok(current_map)
 	}
 
 	fn load_diff(&mut self, hash: u64) -> Result<Arc<LegacyDiff>, String> {
@@ -993,6 +1390,7 @@ impl<'a> LegacyStateResolver<'a> {
 				lattice.insert(&event_type, &state_key, &event_id);
 			}
 			let digest = lattice.digest();
+			self.digests_computed = self.digests_computed.saturating_add(1);
 			let next = Arc::new(LegacyDigest { lattice, digest });
 			self.digest_cache.insert(hash, Arc::clone(&next));
 			current_digest = next;
@@ -1111,6 +1509,8 @@ struct AuthContextCache {
 	complete: HashMap<String, bool>,
 	hits: u64,
 	misses: u64,
+	traversals: u64,
+	events_visited: u64,
 }
 
 impl AuthContextCache {
@@ -1148,6 +1548,7 @@ impl AuthContextCache {
 			return complete;
 		}
 		self.misses = self.misses.saturating_add(1);
+		self.traversals = self.traversals.saturating_add(1);
 		let mut seen: HashSet<&str> = HashSet::new();
 		let mut stack: Vec<&str> = vec![root];
 		let mut complete = true;
@@ -1164,6 +1565,7 @@ impl AuthContextCache {
 			if !seen.insert(event_id) {
 				continue;
 			}
+			self.events_visited = self.events_visited.saturating_add(1);
 			let Some(event) = events.get(event_id) else {
 				complete = false;
 				break;
@@ -1297,14 +1699,17 @@ fn topological_order(
 fn audit_room(
 	db: &DB,
 	maps: &SnapshotMaps,
+	pdu_cache: &HashMap<&str, Vec<u8>>,
 	short_room: u64,
 	samples_limit: usize,
+	trace: Option<&ForensicTrace>,
 ) -> AuditResult<RoomResult> {
 	let room_id = maps
 		.short_room_to_room
 		.get(&short_room)
 		.cloned()
 		.unwrap_or_else(|| format!("!unknown-{short_room:016x}"));
+	let trace = trace.filter(|trace| trace.matches(&room_id));
 	let mut result = RoomResult::new(short_room, room_id.clone());
 	let timeline_ids: Vec<String> = maps
 		.timeline
@@ -1322,15 +1727,16 @@ fn audit_room(
 	}
 
 	let load_start = Instant::now();
-	let raw_pdus = load_raw_pdus(db, &timeline_ids)?;
+	let (raw_pdus, load_stats) = load_raw_pdus_with_stats(db, &timeline_ids, pdu_cache)?;
 	result.metrics.pdu_load = result.metrics.pdu_load.saturating_add(load_start.elapsed());
+	result.metrics.add_pdu_stats(&load_stats);
 	let mut events: HashMap<String, LeanEvent<String>> =
 		HashMap::with_capacity(timeline_ids.len());
 	let mut unreadable: HashMap<String, String> = HashMap::new();
 	let parse_start = Instant::now();
 	for (event_id, raw) in timeline_ids.iter().zip(raw_pdus) {
 		match raw {
-			| Some(raw) => match parse_lean_event(&raw, event_id, &room_id) {
+			| Some(raw) => match parse_lean_event(raw.as_ref(), event_id, &room_id) {
 				| Ok(mut event) => {
 					event.rejected = maps.rejected.contains(event_id);
 					events.insert(event_id.clone(), event);
@@ -1372,12 +1778,13 @@ fn audit_room(
 			break;
 		}
 		let load_start = Instant::now();
-		let raw_pdus = load_raw_pdus(db, &wave)?;
+		let (raw_pdus, load_stats) = load_raw_pdus_with_stats(db, &wave, pdu_cache)?;
 		result.metrics.pdu_load = result.metrics.pdu_load.saturating_add(load_start.elapsed());
+		result.metrics.add_pdu_stats(&load_stats);
 		let parse_start = Instant::now();
 		for (event_id, raw) in wave.into_iter().zip(raw_pdus) {
 			let Some(raw) = raw else { continue };
-			if let Ok(mut event) = parse_lean_event(&raw, &event_id, &room_id) {
+			if let Ok(mut event) = parse_lean_event(raw.as_ref(), &event_id, &room_id) {
 				event.rejected = maps.rejected.contains(&event_id);
 				for auth in &event.auth_events {
 					queue.push(auth.clone());
@@ -1452,10 +1859,28 @@ fn audit_room(
 	let mut state_after: HashMap<String, ReplayNode> = HashMap::with_capacity(timeline_ids.len());
 	let mut tainted: HashMap<String, bool> = HashMap::with_capacity(timeline_ids.len());
 
+	let mut trace_error: Option<String> = None;
+	let mut trace_seen_mismatch = false;
+	let mut trace_verified_before = 0_u64;
+	let mut trace_verified_descendants_after_mismatch = 0_u64;
+	let mut trace_mismatches = 0_u64;
+	let mut trace_first_mismatch: Option<String> = None;
+	let mut trace_ancestry: HashMap<String, bool> = HashMap::new();
+
+	let replay_started = Instant::now();
 	for event_id in order {
 		let Some(event) = events.get(&event_id) else {
 			continue;
 		};
+		let trace_descends_from_mismatch = trace.is_some()
+			&& event.prev_events.iter().any(|parent| {
+				trace_ancestry
+					.get(parent.as_str())
+					.copied()
+					.unwrap_or(false)
+			});
+		let mut trace_event_mismatch = false;
+		let mut trace_event_verified = false;
 		{
 			let mut process = || {
 				if let Some(reason) = unreadable.get(&event_id) {
@@ -1528,12 +1953,20 @@ fn audit_room(
 										result.metrics.forks_reused_parent.saturating_add(1);
 									parent.clone()
 								} else {
+									let entries =
+										u64::try_from(resolved.len()).unwrap_or(u64::MAX);
 									let start = Instant::now();
 									let node = ReplayNode::from_state(resolved);
 									result.metrics.digest_rebuild = result
 										.metrics
 										.digest_rebuild
 										.saturating_add(start.elapsed());
+									result.metrics.state_entries_rebuilt = result
+										.metrics
+										.state_entries_rebuilt
+										.saturating_add(entries);
+									result.metrics.digests_computed =
+										result.metrics.digests_computed.saturating_add(1);
 									node
 								}
 							},
@@ -1577,7 +2010,12 @@ fn audit_room(
 				let allowed = matches!(auth_result, Some(AuthOutcome::Allowed));
 				let node_after = if allowed {
 					if let Some(state_key) = &event.state_key {
-						node_before.apply(&event_id, &event.event_type, state_key)
+						let node = node_before.apply(&event_id, &event.event_type, state_key);
+						result.metrics.state_entries_applied =
+							result.metrics.state_entries_applied.saturating_add(1);
+						result.metrics.digests_computed =
+							result.metrics.digests_computed.saturating_add(1);
+						node
 					} else {
 						node_before.clone()
 					}
@@ -1654,6 +2092,9 @@ fn audit_room(
 					result.metrics.legacy_digest.saturating_add(start.elapsed());
 				match resolved {
 					| Ok(legacy_digest) if legacy_digest == state_before_digest => {
+						if trace.is_some() {
+							trace_event_verified = true;
+						}
 						result.record(
 							Category::Verified,
 							&event_id,
@@ -1662,6 +2103,134 @@ fn audit_room(
 						);
 					},
 					| Ok(legacy_digest) => {
+						if trace.is_some() {
+							trace_event_mismatch = true;
+							trace_seen_mismatch = true;
+							trace_mismatches = trace_mismatches.saturating_add(1);
+							if trace_first_mismatch.is_none() {
+								trace_first_mismatch = Some(event_id.clone());
+							}
+							let replay_after_digest = state_after
+								.get(&event_id)
+								.map(|node| node.digest)
+								.unwrap_or([0_u8; 32]);
+							let detailed = trace_mismatches <= 5;
+							let (legacy_map, legacy_map_error) = if detailed {
+								match resolver.resolve_state_map(state_hash) {
+									| Ok(map) => (Some(map), None),
+									| Err(error) => (None, Some(error)),
+								}
+							} else {
+								(None, None)
+							};
+							let (legacy_only, replay_only, changed, diffs) = if let Some(map) =
+								&legacy_map
+							{
+								let mut diffs = Vec::new();
+								let mut legacy_only = 0_u64;
+								let mut replay_only = 0_u64;
+								let mut changed = 0_u64;
+								for (key, legacy_id) in map.iter() {
+									let replay_key =
+										(rezzy::EventType::from(key.0.clone()), key.1.clone());
+									match node_before.state.get(&replay_key) {
+										| Some(replay_id) if replay_id == legacy_id => {},
+										| Some(replay_id) => {
+											changed = changed.saturating_add(1);
+											diffs.push((
+												key.0.clone(),
+												key.1.clone(),
+												Some(legacy_id.clone()),
+												Some(replay_id.clone()),
+											));
+										},
+										| None => {
+											legacy_only = legacy_only.saturating_add(1);
+											diffs.push((
+												key.0.clone(),
+												key.1.clone(),
+												Some(legacy_id.clone()),
+												None,
+											));
+										},
+									}
+								}
+								for ((event_type, state_key), replay_id) in &node_before.state {
+									let event_type = event_type.as_str().to_owned();
+									let state_key = state_key.clone();
+									if !map.contains_key(&(event_type.clone(), state_key.clone()))
+									{
+										replay_only = replay_only.saturating_add(1);
+										diffs.push((
+											event_type,
+											state_key,
+											None,
+											Some(replay_id.clone()),
+										));
+									}
+								}
+								diffs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+								(legacy_only, replay_only, changed, diffs)
+							} else {
+								(0, 0, 0, Vec::new())
+							};
+							let opt_json = |value: &Option<String>| match value {
+								| Some(value) => format!("\"{}\"", json_escape(value)),
+								| None => "null".to_owned(),
+							};
+							let state_key_json = match &event.state_key {
+								| Some(key) => format!("\"{}\"", json_escape(key)),
+								| None => "null".to_owned(),
+							};
+							let legacy_map_json = match &legacy_map_error {
+								| Some(error) => format!("\"{}\"", json_escape(error)),
+								| None => "null".to_owned(),
+							};
+							let diffs_truncated = diffs.len() > 40;
+							let mut line = format!(
+								r#"{{"kind":"mismatch","room_id":"{}","event_id":"{}","event_type":"{}","state_key":{},"sender":"{}","depth":{},"origin_server_ts":{},"prev_count":{},"legacy_before":"{}","replay_before":"{}","replay_after":"{}","legacy_equals_after":{},"details_included":{},"legacy_map":{},"legacy_map_error":{},"legacy_only":{},"replay_only":{},"changed":{},"diffs_truncated":{},"diffs":["#,
+								json_escape(&room_id),
+								json_escape(&event_id),
+								json_escape(&event.event_type),
+								state_key_json,
+								json_escape(&event.sender),
+								event.depth,
+								event.origin_server_ts,
+								event.prev_events.len(),
+								hex(&legacy_digest),
+								hex(&state_before_digest),
+								hex(&replay_after_digest),
+								legacy_digest == replay_after_digest,
+								detailed,
+								legacy_map.is_some(),
+								legacy_map_json,
+								legacy_only,
+								replay_only,
+								changed,
+								diffs_truncated,
+							);
+							for (index, (event_type, state_key, legacy_id, replay_id)) in
+								diffs.iter().take(40).enumerate()
+							{
+								if index > 0 {
+									line.push(',');
+								}
+								line.push_str(&format!(
+									r#"{{"event_type":"{}","state_key":"{}","legacy":{},"replay":{}}}"#,
+									json_escape(event_type),
+									json_escape(state_key),
+									opt_json(legacy_id),
+									opt_json(replay_id),
+								));
+							}
+							line.push_str("]}");
+							if trace_error.is_none()
+								&& let Some(trace) = trace
+								&& let Err(error) = trace.write_line(&line)
+							{
+								trace_error = Some(error.to_string());
+							}
+						}
 						result.record(
 							Category::Mismatched,
 							&event_id,
@@ -1685,6 +2254,18 @@ fn audit_room(
 			};
 			process();
 		}
+		if trace.is_some() {
+			let mismatch_on_path = trace_descends_from_mismatch || trace_event_mismatch;
+			trace_ancestry.insert(event_id.clone(), mismatch_on_path);
+			if trace_event_verified {
+				if trace_descends_from_mismatch {
+					trace_verified_descendants_after_mismatch =
+						trace_verified_descendants_after_mismatch.saturating_add(1);
+				} else if !trace_seen_mismatch {
+					trace_verified_before = trace_verified_before.saturating_add(1);
+				}
+			}
+		}
 		result.metrics.peak_live_replay_nodes = result
 			.metrics
 			.peak_live_replay_nodes
@@ -1701,11 +2282,49 @@ fn audit_room(
 			}
 		}
 	}
+	result.metrics.replay_loop = result
+		.metrics
+		.replay_loop
+		.saturating_add(replay_started.elapsed());
+
+	if let Some(trace) = trace {
+		let first = trace_first_mismatch
+			.as_deref()
+			.map(json_escape)
+			.unwrap_or_default();
+		let summary = format!(
+			r#"{{"kind":"summary","room_id":"{}","mismatches":{},"verified_before_first_mismatch":{},"verified_descendants_after_mismatch":{},"first_mismatch":"{}"}}"#,
+			json_escape(&room_id),
+			trace_mismatches,
+			trace_verified_before,
+			trace_verified_descendants_after_mismatch,
+			first,
+		);
+		if trace_error.is_none()
+			&& let Err(error) = trace.write_line(&summary)
+		{
+			trace_error = Some(error.to_string());
+		}
+		if trace_error.is_none()
+			&& let Err(error) = trace.flush()
+		{
+			trace_error = Some(error.to_string());
+		}
+	}
+	if let Some(error) = trace_error {
+		return Err(format!("forensic trace failed: {error}").into());
+	}
 
 	result.metrics.auth_context_cache_hits = auth_context.hits;
 	result.metrics.auth_context_cache_misses = auth_context.misses;
+	result.metrics.auth_context_traversals = auth_context.traversals;
+	result.metrics.auth_context_events_visited = auth_context.events_visited;
 	result.metrics.legacy_digest_cache_hits = resolver.digest_cache_hits;
 	result.metrics.legacy_digest_cache_misses = resolver.digest_cache_misses;
+	result.metrics.digests_computed = result
+		.metrics
+		.digests_computed
+		.saturating_add(resolver.digests_computed);
 	Ok(result)
 }
 
@@ -1717,9 +2336,7 @@ fn serialize_checkpoint_room(room: &RoomResult) -> String {
 	let stats = &room.stats;
 	let mut out = String::new();
 	out.push_str(&format!(
-		"{{\"version\":{CHECKPOINT_VERSION},\"short_room\":{},\"room_id\":\"{}\",\"stats\":{{\"\
-		 total\":{},\"verified\":{},\"mismatched\":{},\"missing_association\":{},\"\
-		 unresolved_association\":{},\"unauthorized\":{},\"unverifiable\":{},\"cycle\":{}}}",
+		r#"{{"version":{CHECKPOINT_VERSION},"short_room":{},"room_id":"{}","stats":{{"total":{},"verified":{},"mismatched":{},"missing_association":{},"unresolved_association":{},"unauthorized":{},"unverifiable":{},"cycle":{}}}"#,
 		room.short_room,
 		json_escape(&stats.room_id),
 		stats.total,
@@ -1748,7 +2365,7 @@ fn serialize_checkpoint_room(room: &RoomResult) -> String {
 				out.push(',');
 			}
 			out.push_str(&format!(
-				"{{\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+				r#"{{"event_id":"{}","detail":"{}"}}"#,
 				json_escape(&sample.event_id),
 				json_escape(&sample.detail),
 			));
@@ -1761,7 +2378,7 @@ fn serialize_checkpoint_room(room: &RoomResult) -> String {
 			out.push(',');
 		}
 		out.push_str(&format!(
-			"{{\"category\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+			r#"{{"category":"{}","event_id":"{}","detail":"{}"}}"#,
 			suspect.category.label(),
 			json_escape(&suspect.event_id),
 			json_escape(&suspect.detail),
@@ -1770,12 +2387,7 @@ fn serialize_checkpoint_room(room: &RoomResult) -> String {
 	out.push_str("],\"metrics\":{");
 	let metrics = &room.metrics;
 	out.push_str(&format!(
-		"\"pdu_load_us\":{},\"pdu_parse_us\":{},\"topological_sort_us\":{},\"auth_check_us\":{},\
-		 \"fork_resolution_us\":{},\"digest_rebuild_us\":{},\"legacy_digest_us\":{},\"\
-		 forks_total\":{},\"forks_identical\":{},\"forks_divergent\":{},\"forks_reused_parent\":\
-		 {},\"auth_context_cache_hits\":{},\"auth_context_cache_misses\":{},\"\
-		 legacy_digest_cache_hits\":{},\"legacy_digest_cache_misses\":{},\"\
-		 peak_live_replay_nodes\":{}",
+		r#""pdu_load_us":{},"pdu_parse_us":{},"topological_sort_us":{},"auth_check_us":{},"fork_resolution_us":{},"digest_rebuild_us":{},"legacy_digest_us":{},"replay_loop_us":{},"report_record_us":{},"pdu_load_calls":{},"pdu_load_db_calls":{},"pdu_load_multi_get_calls":{},"pdu_load_keys":{},"pdu_cache_hits":{},"pdu_cache_misses":{},"pdu_load_primary_hits":{},"pdu_load_primary_misses":{},"pdu_load_mapping_hits":{},"pdu_load_mapped_body_hits":{},"pdu_load_outlier_hits":{},"pdu_load_misses":{},"pdu_load_bytes":{},"forks_total":{},"forks_identical":{},"forks_divergent":{},"forks_reused_parent":{},"auth_context_cache_hits":{},"auth_context_cache_misses":{},"auth_context_traversals":{},"auth_context_events_visited":{},"legacy_digest_cache_hits":{},"legacy_digest_cache_misses":{},"digests_computed":{},"state_entries_rebuilt":{},"state_entries_applied":{},"peak_live_replay_nodes":{}"#,
 		duration_micros(metrics.pdu_load),
 		duration_micros(metrics.pdu_parse),
 		duration_micros(metrics.topological_sort),
@@ -1783,14 +2395,34 @@ fn serialize_checkpoint_room(room: &RoomResult) -> String {
 		duration_micros(metrics.fork_resolution),
 		duration_micros(metrics.digest_rebuild),
 		duration_micros(metrics.legacy_digest),
+		duration_micros(metrics.replay_loop),
+		duration_micros(metrics.report_record),
+		metrics.pdu_load_calls,
+		metrics.pdu_load_db_calls,
+		metrics.pdu_load_multi_get_calls,
+		metrics.pdu_load_keys,
+		metrics.pdu_cache_hits,
+		metrics.pdu_cache_misses,
+		metrics.pdu_load_primary_hits,
+		metrics.pdu_load_primary_misses,
+		metrics.pdu_load_mapping_hits,
+		metrics.pdu_load_mapped_body_hits,
+		metrics.pdu_load_outlier_hits,
+		metrics.pdu_load_misses,
+		metrics.pdu_load_bytes,
 		metrics.forks_total,
 		metrics.forks_identical,
 		metrics.forks_divergent,
 		metrics.forks_reused_parent,
 		metrics.auth_context_cache_hits,
 		metrics.auth_context_cache_misses,
+		metrics.auth_context_traversals,
+		metrics.auth_context_events_visited,
 		metrics.legacy_digest_cache_hits,
 		metrics.legacy_digest_cache_misses,
+		metrics.digests_computed,
+		metrics.state_entries_rebuilt,
+		metrics.state_entries_applied,
 		metrics.peak_live_replay_nodes,
 	));
 	out.push_str("}}");
@@ -1819,6 +2451,13 @@ fn checkpoint_u64(value: &rezzy::JsonValue, name: &str) -> AuditResult<u64> {
 		| Some(value) => Ok(value),
 		| None => Err(format!("checkpoint field {name} is not an unsigned integer").into()),
 	}
+}
+
+fn checkpoint_u64_default(value: &rezzy::JsonValue, name: &str) -> u64 {
+	value
+		.get(name)
+		.and_then(|field| field.as_u64())
+		.unwrap_or(0)
 }
 
 fn checkpoint_bool(value: &rezzy::JsonValue, name: &str) -> AuditResult<bool> {
@@ -1916,14 +2555,49 @@ fn parse_checkpoint_room(line: &str) -> AuditResult<RoomResult> {
 			"digest_rebuild_us",
 		)?),
 		legacy_digest: Duration::from_micros(checkpoint_u64(metrics_value, "legacy_digest_us")?),
+		replay_loop: Duration::from_micros(checkpoint_u64_default(
+			metrics_value,
+			"replay_loop_us",
+		)),
+		report_record: Duration::from_micros(checkpoint_u64_default(
+			metrics_value,
+			"report_record_us",
+		)),
+		pdu_load_calls: checkpoint_u64_default(metrics_value, "pdu_load_calls"),
+		pdu_load_db_calls: checkpoint_u64_default(metrics_value, "pdu_load_db_calls"),
+		pdu_load_multi_get_calls: checkpoint_u64_default(
+			metrics_value,
+			"pdu_load_multi_get_calls",
+		),
+		pdu_load_keys: checkpoint_u64_default(metrics_value, "pdu_load_keys"),
+		pdu_cache_hits: checkpoint_u64_default(metrics_value, "pdu_cache_hits"),
+		pdu_cache_misses: checkpoint_u64_default(metrics_value, "pdu_cache_misses"),
+		pdu_load_primary_hits: checkpoint_u64_default(metrics_value, "pdu_load_primary_hits"),
+		pdu_load_primary_misses: checkpoint_u64_default(metrics_value, "pdu_load_primary_misses"),
+		pdu_load_mapping_hits: checkpoint_u64_default(metrics_value, "pdu_load_mapping_hits"),
+		pdu_load_mapped_body_hits: checkpoint_u64_default(
+			metrics_value,
+			"pdu_load_mapped_body_hits",
+		),
+		pdu_load_outlier_hits: checkpoint_u64_default(metrics_value, "pdu_load_outlier_hits"),
+		pdu_load_misses: checkpoint_u64_default(metrics_value, "pdu_load_misses"),
+		pdu_load_bytes: checkpoint_u64_default(metrics_value, "pdu_load_bytes"),
 		forks_total: checkpoint_u64(metrics_value, "forks_total")?,
 		forks_identical: checkpoint_u64(metrics_value, "forks_identical")?,
 		forks_divergent: checkpoint_u64(metrics_value, "forks_divergent")?,
 		forks_reused_parent: checkpoint_u64(metrics_value, "forks_reused_parent")?,
 		auth_context_cache_hits: checkpoint_u64(metrics_value, "auth_context_cache_hits")?,
 		auth_context_cache_misses: checkpoint_u64(metrics_value, "auth_context_cache_misses")?,
+		auth_context_traversals: checkpoint_u64_default(metrics_value, "auth_context_traversals"),
+		auth_context_events_visited: checkpoint_u64_default(
+			metrics_value,
+			"auth_context_events_visited",
+		),
 		legacy_digest_cache_hits: checkpoint_u64(metrics_value, "legacy_digest_cache_hits")?,
 		legacy_digest_cache_misses: checkpoint_u64(metrics_value, "legacy_digest_cache_misses")?,
+		digests_computed: checkpoint_u64_default(metrics_value, "digests_computed"),
+		state_entries_rebuilt: checkpoint_u64_default(metrics_value, "state_entries_rebuilt"),
+		state_entries_applied: checkpoint_u64_default(metrics_value, "state_entries_applied"),
 		peak_live_replay_nodes: checkpoint_u64(metrics_value, "peak_live_replay_nodes")?,
 	};
 
@@ -2016,6 +2690,9 @@ struct AuditCliOptions {
 	samples_limit: usize,
 	suspects_path: Option<String>,
 	jobs: usize,
+	pdu_cache_mb: usize,
+	trace_room: Option<String>,
+	trace_output: Option<String>,
 	checkpoint: Option<String>,
 	resume: bool,
 }
@@ -2028,6 +2705,9 @@ impl Default for AuditCliOptions {
 			samples_limit: DEFAULT_SAMPLES,
 			suspects_path: None,
 			jobs: 1,
+			pdu_cache_mb: DEFAULT_PDU_CACHE_MB,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: None,
 			resume: false,
 		}
@@ -2040,6 +2720,9 @@ struct AuditConfig<'a> {
 	samples_limit: usize,
 	suspects_path: Option<&'a str>,
 	jobs: usize,
+	pdu_cache_bytes: usize,
+	trace_room: Option<&'a str>,
+	trace_output: Option<&'a Path>,
 	checkpoint: Option<&'a Path>,
 	resume: bool,
 }
@@ -2064,8 +2747,8 @@ fn read_rooms_file(path: &Path) -> AuditResult<Vec<String>> {
 fn usage() -> ! {
 	eprintln!(
 		"usage: conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
-		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--checkpoint <jsonl> \
-		 [--resume]]"
+		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--pdu-cache-mb <n>] \
+		 [--trace-room <room_id> --trace-output <jsonl>] [--checkpoint <jsonl> [--resume]]"
 	);
 	std::process::exit(2);
 }
@@ -2114,6 +2797,30 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 					.map_err(|_| "--jobs must be a positive integer")?;
 				index += 1;
 			},
+			| "--pdu-cache-mb" => {
+				options.pdu_cache_mb = args
+					.get(index)
+					.ok_or("--pdu-cache-mb needs a value")?
+					.parse()
+					.map_err(|_| "--pdu-cache-mb must be an unsigned integer")?;
+				index += 1;
+			},
+			| "--trace-room" => {
+				options.trace_room = Some(
+					args.get(index)
+						.cloned()
+						.ok_or("--trace-room needs a value")?,
+				);
+				index += 1;
+			},
+			| "--trace-output" => {
+				options.trace_output = Some(
+					args.get(index)
+						.cloned()
+						.ok_or("--trace-output needs a value")?,
+				);
+				index += 1;
+			},
 			| "--checkpoint" => {
 				options.checkpoint = Some(
 					args.get(index)
@@ -2133,6 +2840,9 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 	}
 	if options.room_filter.is_some() && options.rooms_file.is_some() {
 		return Err("use either --room or --rooms-file, not both".into());
+	}
+	if options.trace_room.is_some() != options.trace_output.is_some() {
+		return Err("--trace-room and --trace-output must be used together".into());
 	}
 	if options.resume && options.checkpoint.is_none() {
 		return Err("--resume requires --checkpoint".into());
@@ -2158,12 +2868,16 @@ fn audit(rocks_path: &Path, options: AuditCliOptions) -> AuditResult<()> {
 	let names = DB::list_cf(&db_options, rocks_path)?;
 	let db = SecondaryDb::open(&db_options, rocks_path, &names)?;
 	let checkpoint = options.checkpoint.as_deref().map(Path::new);
+	let trace_output = options.trace_output.as_deref().map(Path::new);
 	let config = AuditConfig {
 		room_filter: options.room_filter.as_deref(),
 		selected_rooms: selected_rooms.as_ref(),
 		samples_limit: options.samples_limit,
 		suspects_path: options.suspects_path.as_deref(),
 		jobs: options.jobs,
+		pdu_cache_bytes: options.pdu_cache_mb.saturating_mul(1024 * 1024),
+		trace_room: options.trace_room.as_deref(),
+		trace_output,
 		checkpoint,
 		resume: options.resume,
 	};
@@ -2185,6 +2899,9 @@ fn audit_database(
 		samples_limit,
 		suspects_path,
 		jobs: 1,
+		pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+		trace_room: None,
+		trace_output: None,
 		checkpoint: None,
 		resume: false,
 	})
@@ -2197,6 +2914,13 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 	if config.resume && config.checkpoint.is_none() {
 		return Err("--resume requires --checkpoint".into());
 	}
+	if config.trace_room.is_some() != config.trace_output.is_some() {
+		return Err("--trace-room and --trace-output must be used together".into());
+	}
+	let forensic_trace = match (config.trace_room, config.trace_output) {
+		| (Some(room_id), Some(path)) => Some(ForensicTrace::new(room_id, path)?),
+		| _ => None,
+	};
 	let index_start = Instant::now();
 	let maps = load_snapshot_maps(db)?;
 	let snapshot_index = index_start.elapsed();
@@ -2264,6 +2988,16 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 		.collect();
 	schedule.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+	let preload_rooms: Vec<u64> = schedule.iter().map(|&(short_room, _)| short_room).collect();
+	let preload_start = Instant::now();
+	let (pdu_cache, preload_stats) =
+		preload_pdus(db, &maps, &preload_rooms, config.pdu_cache_bytes)?;
+	report.pdu_preload = preload_start.elapsed();
+	report.pdu_preload_rows = preload_stats.rows;
+	report.pdu_preload_matched = preload_stats.matched;
+	report.pdu_preload_bytes = preload_stats.bytes;
+	report.pdu_preload_capped = preload_stats.capped;
+
 	let mut first_error: Option<String> = None;
 	if !schedule.is_empty() {
 		let worker_count = config.jobs.min(schedule.len()).max(1);
@@ -2271,6 +3005,8 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 		let stop = AtomicBool::new(false);
 		let (sender, receiver) = mpsc::channel();
 		let maps = &maps;
+		let pdu_cache = &pdu_cache;
+		let trace = forensic_trace.as_ref();
 		std::thread::scope(|scope| {
 			for _ in 0..worker_count {
 				let sender = sender.clone();
@@ -2286,10 +3022,17 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 						let Some(&(short_room, _)) = schedule.get(index) else {
 							break;
 						};
-						let outcome = audit_room(db, maps, short_room, config.samples_limit)
-							.map_err(|error| {
-								format!("room audit failed for {short_room:016x}: {error}")
-							});
+						let outcome = audit_room(
+							db,
+							maps,
+							pdu_cache,
+							short_room,
+							config.samples_limit,
+							trace,
+						)
+						.map_err(|error| {
+							format!("room audit failed for {short_room:016x}: {error}")
+						});
 						if outcome.is_err() {
 							stop.store(true, Ordering::Relaxed);
 						}
@@ -2322,6 +3065,12 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 			}
 		});
 	}
+	if let Some(trace) = &forensic_trace
+		&& let Err(error) = trace.flush()
+		&& first_error.is_none()
+	{
+		first_error = Some(error.to_string());
+	}
 	if let Some(error) = first_error {
 		return Err(error.into());
 	}
@@ -2347,8 +3096,8 @@ mod tests {
 	use rust_rocksdb::{DB, Options};
 
 	use super::{
-		AuditConfig, Category, Report, audit_database, audit_database_config, load_raw_pdus,
-		parse_checkpoint_room, read_rooms_file,
+		AuditConfig, Category, DEFAULT_PDU_CACHE_BYTES, Report, audit_database,
+		audit_database_config, load_raw_pdus, parse_checkpoint_room, read_rooms_file,
 	};
 
 	fn state_diff(parent: u64, added: &[(u64, u64)], removed: &[(u64, u64)]) -> Vec<u8> {
@@ -2386,18 +3135,15 @@ mod tests {
 		auth: &[&str],
 		depth: u64,
 	) -> String {
-		pdu_in_room(
-			"!room:test",
-			&TestPdu {
-				id,
-				kind,
-				state_key,
-				content,
-				prev,
-				auth,
-				depth,
-			},
-		)
+		pdu_in_room("!room:test", &TestPdu {
+			id,
+			kind,
+			state_key,
+			content,
+			prev,
+			auth,
+			depth,
+		})
 	}
 
 	fn pdu_in_room(room_id: &str, pdu: &TestPdu<'_>) -> String {
@@ -2827,16 +3573,32 @@ mod tests {
 		assert_eq!(left.metrics.forks_identical, right.metrics.forks_identical);
 		assert_eq!(left.metrics.forks_divergent, right.metrics.forks_divergent);
 		assert_eq!(left.metrics.forks_reused_parent, right.metrics.forks_reused_parent);
+		assert_eq!(left.metrics.pdu_load_calls, right.metrics.pdu_load_calls);
+		assert_eq!(left.metrics.pdu_load_db_calls, right.metrics.pdu_load_db_calls);
+		assert_eq!(left.metrics.pdu_load_multi_get_calls, right.metrics.pdu_load_multi_get_calls);
+		assert_eq!(left.metrics.pdu_load_keys, right.metrics.pdu_load_keys);
+		assert_eq!(left.metrics.pdu_cache_hits, right.metrics.pdu_cache_hits);
+		assert_eq!(left.metrics.pdu_cache_misses, right.metrics.pdu_cache_misses);
+		assert_eq!(left.metrics.pdu_load_primary_hits, right.metrics.pdu_load_primary_hits);
+		assert_eq!(left.metrics.pdu_load_bytes, right.metrics.pdu_load_bytes);
 		assert_eq!(left.metrics.auth_context_cache_hits, right.metrics.auth_context_cache_hits);
 		assert_eq!(
 			left.metrics.auth_context_cache_misses,
 			right.metrics.auth_context_cache_misses
+		);
+		assert_eq!(left.metrics.auth_context_traversals, right.metrics.auth_context_traversals);
+		assert_eq!(
+			left.metrics.auth_context_events_visited,
+			right.metrics.auth_context_events_visited
 		);
 		assert_eq!(left.metrics.legacy_digest_cache_hits, right.metrics.legacy_digest_cache_hits);
 		assert_eq!(
 			left.metrics.legacy_digest_cache_misses,
 			right.metrics.legacy_digest_cache_misses
 		);
+		assert_eq!(left.metrics.digests_computed, right.metrics.digests_computed);
+		assert_eq!(left.metrics.state_entries_rebuilt, right.metrics.state_entries_rebuilt);
+		assert_eq!(left.metrics.state_entries_applied, right.metrics.state_entries_applied);
 		assert_eq!(left.metrics.peak_live_replay_nodes, right.metrics.peak_live_replay_nodes);
 	}
 
@@ -2968,18 +3730,15 @@ mod tests {
 			for (index, (id, kind, state_key, content, prev, auth, depth, short_event)) in
 				events.iter().enumerate()
 			{
-				let json = pdu_in_room(
-					room_id,
-					&TestPdu {
-						id,
-						kind,
-						state_key: *state_key,
-						content,
-						prev,
-						auth,
-						depth: *depth,
-					},
-				);
+				let json = pdu_in_room(room_id, &TestPdu {
+					id,
+					kind,
+					state_key: *state_key,
+					content,
+					prev,
+					auth,
+					depth: *depth,
+				});
 				db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes())
 					.unwrap();
 				db.put_cf(cf("shorteventid_eventid"), short_event.to_be_bytes(), id.as_bytes())
@@ -3034,6 +3793,9 @@ mod tests {
 			samples_limit: 10,
 			suspects_path: Some(serial_suspects.to_str().unwrap()),
 			jobs: 1,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: None,
 			resume: false,
 		})
@@ -3046,6 +3808,13 @@ mod tests {
 		assert_eq!(serial.metrics.forks_total, 2);
 		assert_eq!(serial.metrics.forks_identical, 2);
 		assert_eq!(serial.metrics.forks_reused_parent, 2);
+		assert_eq!(serial.metrics.pdu_load_calls, 2);
+		assert_eq!(serial.metrics.pdu_load_db_calls, 0);
+		assert_eq!(serial.metrics.pdu_load_multi_get_calls, 0);
+		assert_eq!(serial.metrics.pdu_load_keys, 14);
+		assert_eq!(serial.metrics.pdu_cache_hits, 14);
+		assert_eq!(serial.metrics.pdu_cache_misses, 0);
+		assert_eq!(serial.pdu_preload_matched, 14);
 		assert!(serial.metrics.peak_live_replay_nodes < serial.timeline_events);
 
 		let parallel = audit_database_config(&db, &AuditConfig {
@@ -3054,6 +3823,9 @@ mod tests {
 			samples_limit: 10,
 			suspects_path: Some(parallel_suspects.to_str().unwrap()),
 			jobs: 4,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: None,
 			resume: false,
 		})
@@ -3071,6 +3843,9 @@ mod tests {
 			samples_limit: 10,
 			suspects_path: Some(first_suspects.to_str().unwrap()),
 			jobs: 2,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: false,
 		})
@@ -3086,6 +3861,9 @@ mod tests {
 			samples_limit: 10,
 			suspects_path: Some(resume_suspects.to_str().unwrap()),
 			jobs: 4,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: true,
 		})
@@ -3111,6 +3889,9 @@ mod tests {
 			samples_limit: 10,
 			suspects_path: Some(resume_again_suspects.to_str().unwrap()),
 			jobs: 3,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: true,
 		})
@@ -3126,6 +3907,62 @@ mod tests {
 				.lines()
 				.count(),
 			2
+		);
+
+		let trace_path = base.join("trace-room-a.jsonl");
+		let traced = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: None,
+			jobs: 1,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: Some("!room-a:test"),
+			trace_output: Some(&trace_path),
+			checkpoint: None,
+			resume: false,
+		})
+		.unwrap();
+		assert_reports_match(&serial, &traced);
+		let trace_lines = std::fs::read_to_string(&trace_path)
+			.unwrap()
+			.lines()
+			.map(str::to_owned)
+			.collect::<Vec<_>>();
+		assert_eq!(trace_lines.len(), 2);
+		let trace_mismatch = rezzy::JsonValue::parse(&trace_lines[0]).unwrap();
+		assert_eq!(trace_mismatch.get("kind").and_then(|value| value.as_str()), Some("mismatch"));
+		assert_eq!(
+			trace_mismatch
+				.get("details_included")
+				.and_then(|value| value.as_bool()),
+			Some(true)
+		);
+		assert_eq!(
+			trace_mismatch
+				.get("diffs_truncated")
+				.and_then(|value| value.as_bool()),
+			Some(false)
+		);
+		assert!(
+			trace_mismatch
+				.get("diffs")
+				.and_then(|value| value.as_array())
+				.is_some_and(|diffs| !diffs.is_empty())
+		);
+		let trace_summary = rezzy::JsonValue::parse(&trace_lines[1]).unwrap();
+		assert_eq!(trace_summary.get("kind").and_then(|value| value.as_str()), Some("summary"));
+		assert_eq!(
+			trace_summary
+				.get("mismatches")
+				.and_then(|value| value.as_u64()),
+			Some(1)
+		);
+		assert_eq!(
+			trace_summary
+				.get("first_mismatch")
+				.and_then(|value| value.as_str()),
+			Some("$a_topic:test")
 		);
 
 		drop(db);
