@@ -196,7 +196,7 @@ impl super::Service {
 	/// Helper method to add bundled aggregations to a PDU's unsigned field
 	fn add_bundled_aggregations_to_unsigned(
 		pdu: &mut PduEvent,
-		aggregations_json: slipstream::json::Value,
+		mut aggregations_json: slipstream::json::Value,
 	) -> Result<()> {
 		use slipstream::json::{Object as Map, Value as JsonValue};
 
