@@ -2974,4 +2974,42 @@ mod tests {
 			);
 		}
 	}
+
+	/// Quarantine writes report whether they actually changed a marker, so
+	/// repeated repairs do not log unchanged quarantines again.
+	#[conduwuit_macros::async_test]
+	async fn quarantine_state_association_reports_only_real_changes() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		put_state(&services, alice, &[c, alice]).await;
+
+		let state = &services.rooms.state;
+		assert!(
+			state
+				.quarantine_state_association(&room, &alice.event_id, "unauthorized")
+				.unwrap()
+		);
+		assert!(
+			!state
+				.quarantine_state_association(&room, &alice.event_id, "unauthorized")
+				.unwrap()
+		);
+		assert!(
+			state
+				.quarantine_state_association(&room, &alice.event_id, "unverifiable")
+				.unwrap()
+		);
+		state
+			.clear_state_association_quarantine(&alice.event_id)
+			.unwrap();
+		assert!(
+			state
+				.quarantine_state_association(&room, &alice.event_id, "unauthorized")
+				.unwrap()
+		);
+	}
 }

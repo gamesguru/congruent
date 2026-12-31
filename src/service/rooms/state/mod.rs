@@ -311,20 +311,28 @@ impl Service {
 		room_id: &RoomId,
 		event_id: &EventId,
 		reason: &str,
-	) -> Result<()> {
+	) -> Result<bool> {
 		let value = format!("{room_id}\0{reason}");
-		self.db
-			.quarantine
-			.insert(&Self::quarantine_event_key(event_id), value.as_bytes());
+		let event_key = Self::quarantine_event_key(event_id);
+		let mut changed = !self.quarantine_marker_matches(&event_key, value.as_bytes());
+		self.db.quarantine.insert(&event_key, value.as_bytes());
 		match self.services.short.get_shorteventid_blocking(event_id) {
 			| Ok(short) => {
 				let key = Self::quarantine_short_key(short);
+				changed |= !self.quarantine_marker_matches(&key, event_id.as_bytes());
 				self.db.quarantine.insert(&key, event_id.as_bytes());
 			},
 			| Err(error) if error.is_not_found() => {},
 			| Err(error) => return Err(error),
 		}
-		Ok(())
+		Ok(changed)
+	}
+
+	fn quarantine_marker_matches(&self, key: &[u8], expected: &[u8]) -> bool {
+		match self.db.quarantine.get_blocking(key) {
+			| Ok(value) => &*value == expected,
+			| Err(_) => false,
+		}
 	}
 
 	pub(crate) fn clear_state_association_quarantine(&self, event_id: &EventId) -> Result<()> {

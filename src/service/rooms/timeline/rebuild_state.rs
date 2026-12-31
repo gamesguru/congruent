@@ -483,15 +483,18 @@ impl super::Service {
 		};
 		if let Some(reason) = fail_closed {
 			for (event_id, _) in &replay.outcomes {
-				self.services
+				let changed = self
+					.services
 					.state
 					.quarantine_state_association(room_id, event_id, &reason)?;
-				info!(
-					%room_id,
-					%event_id,
-					reason = %reason,
-					"Quarantined historical state association",
-				);
+				if changed {
+					info!(
+						%room_id,
+						%event_id,
+						reason = %reason,
+						"Quarantined historical state association",
+					);
+				}
 				report.quarantined = report.quarantined.saturating_add(1);
 				if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 					report
@@ -529,15 +532,18 @@ impl super::Service {
 				| ReplayOutcome::MissingRoot => {},
 				| ReplayOutcome::Unauthorized => {
 					let reason = "unauthorized historical state".to_owned();
-					self.services
+					let changed = self
+						.services
 						.state
 						.quarantine_state_association(room_id, &event_id, &reason)?;
-					info!(
-						%room_id,
-						%event_id,
-						reason = %reason,
-						"Quarantined historical state association",
-					);
+					if changed {
+						info!(
+							%room_id,
+							%event_id,
+							reason = %reason,
+							"Quarantined historical state association",
+						);
+					}
 					report.quarantined = report.quarantined.saturating_add(1);
 					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 						report.quarantined_samples.push((event_id.clone(), reason));
@@ -553,15 +559,18 @@ impl super::Service {
 				},
 				| ReplayOutcome::Unverifiable => {
 					let reason = "unverifiable historical state".to_owned();
-					self.services
+					let changed = self
+						.services
 						.state
 						.quarantine_state_association(room_id, &event_id, &reason)?;
-					info!(
-						%room_id,
-						%event_id,
-						reason = %reason,
-						"Quarantined historical state association",
-					);
+					if changed {
+						info!(
+							%room_id,
+							%event_id,
+							reason = %reason,
+							"Quarantined historical state association",
+						);
+					}
 					report.quarantined = report.quarantined.saturating_add(1);
 					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 						report.quarantined_samples.push((event_id.clone(), reason));
