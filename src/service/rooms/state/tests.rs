@@ -47,7 +47,7 @@ pub(crate) async fn setup_test_services_with(
 	// provider. `rustls` is a dev-dependency built with the `ring` feature (see
 	// Cargo.toml), so this is unconditional and independent of which provider
 	// the library's optional `ring`/`aws_lc_rs` features select for consumers.
-	let _ = rustls::crypto::ring::default_provider().install_default();
+	let _ = conduwuit::tls::ring_provider().install_default();
 	let lock = crate::DB_TEST_MUTEX.lock().await;
 	let count = TEST_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let db_path = std::env::temp_dir().join(format!("conduwuit_state_test_db_{count}"));
@@ -1643,10 +1643,11 @@ async fn test_room_export_carries_verdicts_and_redactions() {
 	let text = String::from_utf8(out).unwrap();
 	let mut events = std::collections::HashMap::new();
 	for line in text.lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		if object.get("t").and_then(|t| t.as_str()) == Some("event") {
 			events.insert(object["event_id"].as_str().unwrap().to_owned(), object);
 		}
@@ -1773,10 +1774,11 @@ async fn test_keys_export_carries_every_kind_and_payload() {
 	let mut keys = std::collections::HashMap::new();
 	let mut notary = None;
 	for line in text.lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		assert_eq!(object["t"].as_str(), Some("server_keys"));
 		assert_eq!(object["origin"].as_str(), Some("keys.example.org"));
 		match object["kind"].as_str().unwrap() {
@@ -1857,10 +1859,11 @@ async fn test_room_export_outliers_duplicates_and_end_count() {
 	let mut event_lines = Vec::new();
 	let mut end = None;
 	for line in String::from_utf8(out).unwrap().lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		match object.get("t").and_then(|t| t.as_str()) {
 			| Some("event") => event_lines.push(object),
 			| Some("end") => end = Some(object),

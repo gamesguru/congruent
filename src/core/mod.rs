@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod mods;
 pub mod rt;
 pub mod server;
+pub mod tls;
 pub mod utils;
 
 pub use ::arrayvec;

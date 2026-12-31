@@ -73,9 +73,10 @@ and `--resume` skips them (discarding only a truncated trailing checkpoint
 line). Output and suspect order remain deterministic by short room id.
 Preloading the primary PDU column family is opt-in through `--pdu-cache-mb
 <n>` (default 0); it trades memory for sequential reads on full audits.
-`--trace-room <room_id> --trace-output <path>` writes mismatch diagnostics for
-one room, truncating the output file and failing the audit on trace I/O
-errors. Unreadable timeline rows or event bodies are counted as inventory
+`--trace-room <room_id> --trace-output <path>` writes mismatch diagnostics and
+reverse matches of mismatched legacy state digests against every replay
+pre/post-event snapshot for one room, truncating the output file and failing
+the audit on trace I/O errors. Unreadable timeline rows or event bodies are counted as inventory
 errors and do not abort the scan. The report includes phase timings, PDU
 read/preload counters, and fork/replay counters for profiling.
 

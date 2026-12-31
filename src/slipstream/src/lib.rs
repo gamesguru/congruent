@@ -122,9 +122,9 @@ pub mod canonical_json {
 	}
 
 	#[must_use]
-	pub fn into_object(value: Value) -> Option<Object> {
-		match value {
-			| Value::Object(object) => Some(object),
+	pub fn into_object(mut value: Value) -> Option<Object> {
+		match &mut value {
+			| Value::Object(object) => Some(std::mem::take(object)),
 			| _ => None,
 		}
 	}

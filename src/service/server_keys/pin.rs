@@ -571,7 +571,7 @@ mod tests {
 	#[conduwuit_macros::async_test]
 	async fn a_second_event_finds_a_body_the_first_pin_moved_from_pending() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let db_path = std::env::temp_dir()
 			.join(format!("conduwuit_pending_pin_test_{}_{count}", std::process::id()));

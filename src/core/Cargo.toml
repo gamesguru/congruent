@@ -82,6 +82,9 @@ parking_lot.workspace = true
 lock_api.workspace = true
 dashmap.workspace = true
 rustc-hash.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-webpki.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

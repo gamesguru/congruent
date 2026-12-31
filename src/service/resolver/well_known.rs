@@ -56,11 +56,13 @@ async fn request_well_known_inner(&self, dest: &str) -> Result<Option<String>> {
 
 	let body: slipstream::json::Value = slipstream::codec::from_str(&text).unwrap_or_default();
 
-	let m_server = body
+	let Some(m_server) = body
 		.get("m.server")
-		.unwrap_or(&slipstream::json::Value::Null)
-		.as_str()
-		.unwrap_or_default();
+		.and_then(slipstream::json::Value::as_str)
+	else {
+		debug_error!("response content missing or invalid");
+		return Ok(None);
+	};
 
 	if slipstream::identifiers_validation::server_name::validate(m_server).is_err() {
 		debug_error!("response content missing or invalid");

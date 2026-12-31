@@ -10,6 +10,6 @@ publish = false
 
 [dependencies]
 redb = "4.3.0"
-rezzy = { git = "https://gitlab.com/wombat-foundation/rezzy.git", rev = "e7c48c2c6a1f8446c34c3b230c66a0d34bc0aa27" }
+rezzy = { git = "https://gitlab.com/wombat-foundation/rezzy.git", branch = "alpha" }
 slipstream = { package = "conduwuit_slipstream", path = "../../src/slipstream" }
 rust-rocksdb = { package = "rust-rocksdb", git = "https://forgejo.ellis.link/continuwuation/rust-rocksdb-zaidoon1", rev = "61d9d23872197e9ace4a477f2617d5c9f50ecb23", default-features = false }

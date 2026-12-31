@@ -1319,7 +1319,8 @@ mod tests {
 		};
 		let mut line = Vec::new();
 		event_line(&mut line, &event).unwrap();
-		let Value::Object(record) = Value::parse_bytes(&line).unwrap() else {
+		let mut parsed = Value::parse_bytes(&line).unwrap();
+		let Value::Object(record) = &mut parsed else {
 			panic!("event record is not an object");
 		};
 		assert_eq!(record.get("rejected").and_then(Value::as_bool), Some(true));
@@ -1366,7 +1367,8 @@ mod tests {
 		};
 		let mut line = Vec::new();
 		event_line(&mut line, &event).unwrap();
-		let Value::Object(record) = Value::parse_bytes(&line).unwrap() else {
+		let mut parsed = Value::parse_bytes(&line).unwrap();
+		let Value::Object(record) = &mut parsed else {
 			panic!("event record is not an object");
 		};
 		assert_eq!(record.get("rejected").and_then(Value::as_bool), Some(true));

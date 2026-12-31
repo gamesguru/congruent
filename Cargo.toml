@@ -114,9 +114,17 @@ version = "0.5.2"
 default-features = false
 features = ["util"]
 
+[workspace.dependencies.ring]
+version = "0.17.14"
+
 [workspace.dependencies.rustls]
 version = "0.23.25"
 default-features = false
+
+[workspace.dependencies.rustls-webpki]
+version = "0.103.17"
+default-features = false
+features = ["std", "ring"]
 
 [workspace.dependencies.rustc-hash]
 version = "2.1.2"
@@ -299,7 +307,7 @@ version = "2.0.2"
 [workspace.dependencies.mtx-slipstream]
 package = "mtx-slipstream"
 git = "https://gitlab.com/wombat-foundation/mtx-slipstream.git"
-branch = "dev"
+branch = "alpha"
 
 [workspace.dependencies.mtxdb]
 git = "https://gitlab.com/wombat-foundation/mtxdb.git"
@@ -307,11 +315,11 @@ branch = "alpha"
 
 [workspace.dependencies.rezzy]
 git = "https://gitlab.com/wombat-foundation/rezzy.git"
-branch = "dev"
+branch = "alpha"
 
 [workspace.dependencies.rezzy-recon]
 git = "https://gitlab.com/wombat-foundation/rezzy.git"
-branch = "dev"
+branch = "alpha"
 
 [workspace.dependencies.sha2]
 version = "0.11.0"

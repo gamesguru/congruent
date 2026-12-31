@@ -43,10 +43,14 @@ fn prepare_verified_event(
 		}
 	}
 
-	if let Some(slipstream::CanonicalJsonValue::Object(unsigned)) = stashed_unsigned
-		&& !unsigned.is_empty()
+	if let Some(mut unsigned) = stashed_unsigned
+		&& let slipstream::CanonicalJsonValue::Object(unsigned_obj) = &mut unsigned
+		&& !unsigned_obj.is_empty()
 	{
-		val.insert("unsigned".to_owned(), slipstream::CanonicalJsonValue::Object(unsigned));
+		val.insert(
+			"unsigned".to_owned(),
+			slipstream::CanonicalJsonValue::Object(std::mem::take(unsigned_obj)),
+		);
 	}
 
 	val.insert(

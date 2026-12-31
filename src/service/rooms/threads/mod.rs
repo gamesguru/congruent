@@ -761,8 +761,11 @@ fn latest_event<E: Event>(event: &E) -> Raw<Value> {
 
 fn set_summary(unsigned: &mut CanonicalJsonObject, summary: Option<&BundledThread>) {
 	let mut relations = match unsigned.remove("m.relations") {
-		| Some(CanonicalJsonValue::Object(relations)) => relations,
-		| _ => CanonicalJsonObject::default(),
+		| Some(mut value) => match &mut value {
+			| CanonicalJsonValue::Object(relations) => std::mem::take(relations),
+			| _ => CanonicalJsonObject::default(),
+		},
+		| None => CanonicalJsonObject::default(),
 	};
 
 	match summary {

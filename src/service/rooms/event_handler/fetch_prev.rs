@@ -394,7 +394,8 @@ where
 		.stream()
 		.broad_filter_map({
 			move |(eid, mut val): (OwnedEventId, slipstream::CanonicalJsonObject)| async move {
-				if let Some(CanonicalJsonValue::Object(mut unsigned_obj)) = val.remove("unsigned")
+				if let Some(mut unsigned) = val.remove("unsigned")
+					&& let CanonicalJsonValue::Object(unsigned_obj) = &mut unsigned
 				{
 					unsigned_obj.remove("prev_content");
 					unsigned_obj.remove("prev_sender");
@@ -402,7 +403,7 @@ where
 					if !unsigned_obj.is_empty() {
 						val.insert(
 							"unsigned".to_owned(),
-							CanonicalJsonValue::Object(unsigned_obj),
+							CanonicalJsonValue::Object(std::mem::take(unsigned_obj)),
 						);
 					}
 				}

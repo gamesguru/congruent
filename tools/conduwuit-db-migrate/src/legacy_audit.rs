@@ -9,7 +9,7 @@
 
 use std::{
 	borrow::Cow,
-	collections::{BTreeSet, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	fs::{File, OpenOptions},
 	io::{BufRead, BufReader, BufWriter, Write},
 	path::{Path, PathBuf},
@@ -267,6 +267,16 @@ impl RoomMetrics {
 struct ForensicTrace {
 	room_id: String,
 	writer: Mutex<BufWriter<File>>,
+}
+
+struct TraceSnapshot {
+	digest: [u8; 32],
+	event_id: String,
+	depth: u64,
+	origin_server_ts: u64,
+	event_type: String,
+	sender: String,
+	relation: &'static str,
 }
 
 impl ForensicTrace {
@@ -1866,6 +1876,8 @@ fn audit_room(
 	let mut trace_mismatches = 0_u64;
 	let mut trace_first_mismatch: Option<String> = None;
 	let mut trace_ancestry: HashMap<String, bool> = HashMap::new();
+	let mut trace_snapshots: Vec<TraceSnapshot> = Vec::new();
+	let mut trace_mismatch_legacy: BTreeMap<[u8; 32], Vec<(String, u64)>> = BTreeMap::new();
 
 	let replay_started = Instant::now();
 	for event_id in order {
@@ -2023,7 +2035,24 @@ fn audit_room(
 					node_before.clone()
 				};
 				let state_before_digest = node_before.digest;
+				let state_after_digest = node_after.digest;
 				state_after.insert(event_id.clone(), node_after);
+				if trace.is_some() {
+					for (digest, relation) in [
+						(state_before_digest, "before"),
+						(state_after_digest, "after"),
+					] {
+						trace_snapshots.push(TraceSnapshot {
+							digest,
+							event_id: event_id.clone(),
+							depth: event.depth,
+							origin_server_ts: event.origin_server_ts,
+							event_type: event.event_type.clone(),
+							sender: event.sender.clone(),
+							relation,
+						});
+					}
+				}
 
 				let event_tainted = missing_parent || prev_tainted || !allowed;
 				tainted.insert(event_id.clone(), event_tainted);
@@ -2110,6 +2139,10 @@ fn audit_room(
 							if trace_first_mismatch.is_none() {
 								trace_first_mismatch = Some(event_id.clone());
 							}
+							trace_mismatch_legacy
+								.entry(legacy_digest)
+								.or_default()
+								.push((event_id.clone(), event.depth));
 							let replay_after_digest = state_after
 								.get(&event_id)
 								.map(|node| node.digest)
@@ -2288,6 +2321,59 @@ fn audit_room(
 		.saturating_add(replay_started.elapsed());
 
 	if let Some(trace) = trace {
+		for (legacy_digest, mut mismatch_events) in trace_mismatch_legacy {
+			mismatch_events.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+			let mut matches: Vec<&TraceSnapshot> = trace_snapshots
+				.iter()
+				.filter(|snapshot| snapshot.digest == legacy_digest)
+				.collect();
+			matches.sort_by(|a, b| {
+				a.depth
+					.cmp(&b.depth)
+					.then_with(|| a.event_id.cmp(&b.event_id))
+					.then_with(|| a.relation.cmp(b.relation))
+			});
+			let mismatch_min_depth = mismatch_events.first().map_or(0, |entry| entry.1);
+			let mismatch_max_depth = mismatch_events.last().map_or(0, |entry| entry.1);
+			let mut line = format!(
+				r#"{{"kind":"reverse_match","legacy_before":"{}","mismatch_count":{},"mismatch_min_depth":{},"mismatch_max_depth":{},"mismatch_events":["#,
+				hex(&legacy_digest),
+				mismatch_events.len(),
+				mismatch_min_depth,
+				mismatch_max_depth,
+			);
+			for (index, (event_id, _)) in mismatch_events.iter().take(10).enumerate() {
+				if index > 0 {
+					line.push(',');
+				}
+				line.push_str(&format!("\"{}\"", json_escape(event_id)));
+			}
+			line.push_str(&format!(
+				r#"],"match_count":{},"matches_truncated":{},"matches":["#,
+				matches.len(),
+				matches.len() > 25,
+			));
+			for (index, snapshot) in matches.iter().take(25).enumerate() {
+				if index > 0 {
+					line.push(',');
+				}
+				line.push_str(&format!(
+					r#"{{"event_id":"{}","depth":{},"origin_server_ts":{},"event_type":"{}","sender":"{}","relation":"{}"}}"#,
+					json_escape(&snapshot.event_id),
+					snapshot.depth,
+					snapshot.origin_server_ts,
+					json_escape(&snapshot.event_type),
+					json_escape(&snapshot.sender),
+					snapshot.relation,
+				));
+			}
+			line.push_str("]}");
+			if trace_error.is_none()
+				&& let Err(error) = trace.write_line(&line)
+			{
+				trace_error = Some(error.to_string());
+			}
+		}
 		let first = trace_first_mismatch
 			.as_deref()
 			.map(json_escape)
@@ -3929,7 +4015,7 @@ mod tests {
 			.lines()
 			.map(str::to_owned)
 			.collect::<Vec<_>>();
-		assert_eq!(trace_lines.len(), 2);
+		assert_eq!(trace_lines.len(), 3);
 		let trace_mismatch = rezzy::JsonValue::parse(&trace_lines[0]).unwrap();
 		assert_eq!(trace_mismatch.get("kind").and_then(|value| value.as_str()), Some("mismatch"));
 		assert_eq!(
@@ -3950,7 +4036,28 @@ mod tests {
 				.and_then(|value| value.as_array())
 				.is_some_and(|diffs| !diffs.is_empty())
 		);
-		let trace_summary = rezzy::JsonValue::parse(&trace_lines[1]).unwrap();
+		let trace_reverse = rezzy::JsonValue::parse(&trace_lines[1]).unwrap();
+		assert_eq!(
+			trace_reverse.get("kind").and_then(|value| value.as_str()),
+			Some("reverse_match")
+		);
+		assert_eq!(
+			trace_reverse.get("legacy_before"),
+			trace_mismatch.get("legacy_before")
+		);
+		assert_eq!(
+			trace_reverse
+				.get("mismatch_count")
+				.and_then(|value| value.as_u64()),
+			Some(1)
+		);
+		assert!(
+			trace_reverse
+				.get("matches")
+				.and_then(|value| value.as_array())
+				.is_some()
+		);
+		let trace_summary = rezzy::JsonValue::parse(&trace_lines[2]).unwrap();
 		assert_eq!(trace_summary.get("kind").and_then(|value| value.as_str()), Some("summary"));
 		assert_eq!(
 			trace_summary

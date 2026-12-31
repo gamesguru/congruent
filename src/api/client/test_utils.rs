@@ -66,7 +66,7 @@ impl TestServices {
 	pub(crate) fn new() -> Self { Self::with_config("") }
 
 	pub(crate) fn with_config(extra: &str) -> Self {
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let path = std::env::temp_dir().join(format!(
 			"conduwuit-client-test-{}-{}",
 			std::process::id(),

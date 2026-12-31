@@ -212,8 +212,8 @@ impl super::Service {
 			.as_object_mut()
 			.ok_or_else(|| err!(Database("m.relations is not an object")))?;
 
-		if let JsonValue::Object(aggregations_map) = aggregations_json {
-			relations.extend(aggregations_map);
+		if let JsonValue::Object(aggregations_map) = &mut aggregations_json {
+			relations.extend(std::mem::take(aggregations_map));
 		}
 
 		pdu.unsigned = Some(RawJson::from_value(&unsigned));
