@@ -128,7 +128,7 @@ version = "0.1.0"
 dependencies = [
  "conduwuit_slipstream",
  "redb",
- "rezzy 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha)",
+ "rezzy",
  "rust-rocksdb",
 ]
 
@@ -361,13 +361,13 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "mtx-slipstream"
 version = "0.1.0"
-source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=dev#d00e14bc55b339ba3b0e4b7bfd6e827b0cb2093f"
+source = "git+https://gitlab.com/wombat-foundation/mtx-slipstream.git?branch=alpha#5610495301edbf1d50a4387cdb9cdc3c83222744"
 dependencies = [
  "base64",
  "bytes",
  "getrandom",
  "http",
- "rezzy 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev)",
+ "rezzy",
 ]
 
 [[package]]
@@ -495,44 +495,22 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#5e44fcb8f0d451d4c136ab4c8fa3a2609c30da32"
-dependencies = [
- "base64",
- "blake3",
- "hashbrown",
- "rezzy-json 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha)",
- "rezzy-log 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha)",
- "rezzy-recon 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha)",
- "sha2",
-]
-
-[[package]]
-name = "rezzy"
-version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#e7c48c2c6a1f8446c34c3b230c66a0d34bc0aa27"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#2fcb7d38ce5f577474f5a63a6ee2b46b68d282d6"
 dependencies = [
  "base64",
  "blake3",
  "ed25519-zebra",
  "hashbrown",
- "rezzy-json 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev)",
- "rezzy-log 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev)",
- "rezzy-recon 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev)",
+ "rezzy-json",
+ "rezzy-log",
+ "rezzy-recon",
  "sha2",
 ]
 
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#5e44fcb8f0d451d4c136ab4c8fa3a2609c30da32"
-dependencies = [
- "ryu",
-]
-
-[[package]]
-name = "rezzy-json"
-version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#e7c48c2c6a1f8446c34c3b230c66a0d34bc0aa27"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#2fcb7d38ce5f577474f5a63a6ee2b46b68d282d6"
 dependencies = [
  "ryu",
 ]
@@ -540,15 +518,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#5e44fcb8f0d451d4c136ab4c8fa3a2609c30da32"
-dependencies = [
- "tracing",
-]
-
-[[package]]
-name = "rezzy-log"
-version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#e7c48c2c6a1f8446c34c3b230c66a0d34bc0aa27"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#2fcb7d38ce5f577474f5a63a6ee2b46b68d282d6"
 dependencies = [
  "tracing",
 ]
@@ -556,22 +526,11 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#5e44fcb8f0d451d4c136ab4c8fa3a2609c30da32"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha#2fcb7d38ce5f577474f5a63a6ee2b46b68d282d6"
 dependencies = [
  "base64",
  "blake3",
- "rezzy-log 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=alpha)",
- "sha2",
-]
-
-[[package]]
-name = "rezzy-recon"
-version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#e7c48c2c6a1f8446c34c3b230c66a0d34bc0aa27"
-dependencies = [
- "base64",
- "blake3",
- "rezzy-log 0.6.0-rc.1 (git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev)",
+ "rezzy-log",
  "sha2",
 ]
 

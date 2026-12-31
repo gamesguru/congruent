@@ -2038,10 +2038,9 @@ fn audit_room(
 				let state_after_digest = node_after.digest;
 				state_after.insert(event_id.clone(), node_after);
 				if trace.is_some() {
-					for (digest, relation) in [
-						(state_before_digest, "before"),
-						(state_after_digest, "after"),
-					] {
+					for (digest, relation) in
+						[(state_before_digest, "before"), (state_after_digest, "after")]
+					{
 						trace_snapshots.push(TraceSnapshot {
 							digest,
 							event_id: event_id.clone(),
@@ -4041,10 +4040,7 @@ mod tests {
 			trace_reverse.get("kind").and_then(|value| value.as_str()),
 			Some("reverse_match")
 		);
-		assert_eq!(
-			trace_reverse.get("legacy_before"),
-			trace_mismatch.get("legacy_before")
-		);
+		assert_eq!(trace_reverse.get("legacy_before"), trace_mismatch.get("legacy_before"));
 		assert_eq!(
 			trace_reverse
 				.get("mismatch_count")
