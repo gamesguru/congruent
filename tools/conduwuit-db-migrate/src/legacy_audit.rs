@@ -9,24 +9,27 @@
 
 use std::{
 	collections::{BTreeSet, HashMap, HashSet},
-	fs::File,
-	io::{BufWriter, Write},
-	path::Path,
-	sync::Arc,
-	time::Instant,
+	fs::{File, OpenOptions},
+	io::{BufRead, BufReader, BufWriter, Write},
+	path::{Path, PathBuf},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+		mpsc,
+	},
+	time::{Duration, Instant},
 };
 
 use rezzy::{LeanEvent, SharedState, StateResVersion};
 use rust_rocksdb::{DB, IteratorMode, Options};
 
-use crate::{
-	SecondaryDb,
-	mtxdb_export::verdict_events,
-};
+use crate::{SecondaryDb, mtxdb_export::verdict_events};
 
 type AuditResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const DEFAULT_SAMPLES: usize = 20;
+const CHECKPOINT_VERSION: u64 = 1;
+const MULTI_GET_BATCH: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Category {
@@ -39,6 +42,15 @@ enum Category {
 }
 
 impl Category {
+	const ALL: [Self; 6] = [
+		Self::Verified,
+		Self::Mismatched,
+		Self::MissingAssociation,
+		Self::UnresolvedAssociation,
+		Self::Unauthorized,
+		Self::Unverifiable,
+	];
+
 	fn label(self) -> &'static str {
 		match self {
 			| Self::Verified => "verified",
@@ -50,14 +62,162 @@ impl Category {
 		}
 	}
 
+	fn from_label(label: &str) -> Option<Self> {
+		Self::ALL
+			.into_iter()
+			.find(|category| category.label() == label)
+	}
+
 	fn is_suspect(self) -> bool { self != Self::Verified }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Sample {
 	room_id: String,
 	event_id: String,
 	detail: String,
+}
+
+#[derive(Clone, Debug)]
+struct SuspectRecord {
+	category: Category,
+	event_id: String,
+	detail: String,
+}
+
+impl SuspectRecord {
+	fn write_jsonl(&self, room_id: &str, out: &mut impl Write) -> std::io::Result<()> {
+		writeln!(
+			out,
+			"{{\"category\":\"{}\",\"room_id\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+			self.category.label(),
+			json_escape(room_id),
+			json_escape(&self.event_id),
+			json_escape(&self.detail),
+		)
+	}
+}
+
+#[derive(Clone, Debug, Default)]
+struct RoomMetrics {
+	pdu_load: Duration,
+	pdu_parse: Duration,
+	topological_sort: Duration,
+	auth_check: Duration,
+	fork_resolution: Duration,
+	digest_rebuild: Duration,
+	legacy_digest: Duration,
+	forks_total: u64,
+	forks_identical: u64,
+	forks_divergent: u64,
+	forks_reused_parent: u64,
+	auth_context_cache_hits: u64,
+	auth_context_cache_misses: u64,
+	legacy_digest_cache_hits: u64,
+	legacy_digest_cache_misses: u64,
+	peak_live_replay_nodes: u64,
+}
+
+impl RoomMetrics {
+	fn merge(&mut self, other: &Self) {
+		self.pdu_load = self.pdu_load.saturating_add(other.pdu_load);
+		self.pdu_parse = self.pdu_parse.saturating_add(other.pdu_parse);
+		self.topological_sort = self.topological_sort.saturating_add(other.topological_sort);
+		self.auth_check = self.auth_check.saturating_add(other.auth_check);
+		self.fork_resolution = self.fork_resolution.saturating_add(other.fork_resolution);
+		self.digest_rebuild = self.digest_rebuild.saturating_add(other.digest_rebuild);
+		self.legacy_digest = self.legacy_digest.saturating_add(other.legacy_digest);
+		self.forks_total = self.forks_total.saturating_add(other.forks_total);
+		self.forks_identical = self.forks_identical.saturating_add(other.forks_identical);
+		self.forks_divergent = self.forks_divergent.saturating_add(other.forks_divergent);
+		self.forks_reused_parent = self
+			.forks_reused_parent
+			.saturating_add(other.forks_reused_parent);
+		self.auth_context_cache_hits = self
+			.auth_context_cache_hits
+			.saturating_add(other.auth_context_cache_hits);
+		self.auth_context_cache_misses = self
+			.auth_context_cache_misses
+			.saturating_add(other.auth_context_cache_misses);
+		self.legacy_digest_cache_hits = self
+			.legacy_digest_cache_hits
+			.saturating_add(other.legacy_digest_cache_hits);
+		self.legacy_digest_cache_misses = self
+			.legacy_digest_cache_misses
+			.saturating_add(other.legacy_digest_cache_misses);
+		self.peak_live_replay_nodes = self
+			.peak_live_replay_nodes
+			.max(other.peak_live_replay_nodes);
+	}
+}
+
+struct RoomResult {
+	short_room: u64,
+	stats: RoomStats,
+	inventory_errors: u64,
+	samples: HashMap<Category, Vec<Sample>>,
+	suspects: Vec<SuspectRecord>,
+	metrics: RoomMetrics,
+}
+
+impl RoomResult {
+	fn new(short_room: u64, room_id: String) -> Self {
+		Self {
+			short_room,
+			stats: RoomStats { room_id, ..Default::default() },
+			inventory_errors: 0,
+			samples: HashMap::new(),
+			suspects: Vec::new(),
+			metrics: RoomMetrics::default(),
+		}
+	}
+
+	fn record(
+		&mut self,
+		category: Category,
+		event_id: &str,
+		detail: String,
+		samples_limit: usize,
+	) {
+		self.stats.total = self.stats.total.saturating_add(1);
+		match category {
+			| Category::Verified => {
+				self.stats.verified = self.stats.verified.saturating_add(1);
+			},
+			| Category::Mismatched => {
+				self.stats.mismatched = self.stats.mismatched.saturating_add(1);
+			},
+			| Category::MissingAssociation => {
+				self.stats.missing_association = self.stats.missing_association.saturating_add(1);
+			},
+			| Category::UnresolvedAssociation => {
+				self.stats.unresolved_association =
+					self.stats.unresolved_association.saturating_add(1);
+			},
+			| Category::Unauthorized => {
+				self.stats.unauthorized = self.stats.unauthorized.saturating_add(1);
+			},
+			| Category::Unverifiable => {
+				self.stats.unverifiable = self.stats.unverifiable.saturating_add(1);
+			},
+		}
+
+		let samples = self.samples.entry(category).or_default();
+		if samples.len() < samples_limit {
+			samples.push(Sample {
+				room_id: self.stats.room_id.clone(),
+				event_id: event_id.to_owned(),
+				detail: detail.clone(),
+			});
+		}
+		if category.is_suspect() {
+			self.suspects.push(SuspectRecord {
+				category,
+				event_id: event_id.to_owned(),
+				detail,
+			});
+		}
+	}
 }
 
 struct Report {
@@ -76,10 +236,16 @@ struct Report {
 	samples: HashMap<Category, Vec<Sample>>,
 	suspects: Option<BufWriter<File>>,
 	suspects_error: Option<String>,
+	snapshot_index: Duration,
+	metrics: RoomMetrics,
 }
 
 impl Report {
-	fn new(samples_limit: usize, suspects: Option<BufWriter<File>>) -> Self {
+	fn new(
+		samples_limit: usize,
+		suspects: Option<BufWriter<File>>,
+		snapshot_index: Duration,
+	) -> Self {
 		Self {
 			samples_limit,
 			rooms: 0,
@@ -96,68 +262,58 @@ impl Report {
 			samples: HashMap::new(),
 			suspects,
 			suspects_error: None,
+			snapshot_index,
+			metrics: RoomMetrics::default(),
 		}
 	}
 
-	fn record(
-		&mut self,
-		room: &mut RoomStats,
-		category: Category,
-		event_id: &str,
-		detail: String,
-	) {
-		self.timeline_events = self.timeline_events.saturating_add(1);
-		room.total = room.total.saturating_add(1);
-
-		match category {
-			| Category::Verified => {
-				self.verified = self.verified.saturating_add(1);
-				room.verified = room.verified.saturating_add(1);
-			},
-			| Category::Mismatched => {
-				self.mismatched = self.mismatched.saturating_add(1);
-				room.mismatched = room.mismatched.saturating_add(1);
-			},
-			| Category::MissingAssociation => {
-				self.missing_association = self.missing_association.saturating_add(1);
-				room.missing_association = room.missing_association.saturating_add(1);
-			},
-			| Category::UnresolvedAssociation => {
-				self.unresolved_association = self.unresolved_association.saturating_add(1);
-				room.unresolved_association = room.unresolved_association.saturating_add(1);
-			},
-			| Category::Unauthorized => {
-				self.unauthorized = self.unauthorized.saturating_add(1);
-				room.unauthorized = room.unauthorized.saturating_add(1);
-			},
-			| Category::Unverifiable => {
-				self.unverifiable = self.unverifiable.saturating_add(1);
-				room.unverifiable = room.unverifiable.saturating_add(1);
-			},
+	fn merge_room(&mut self, room: RoomResult) {
+		self.rooms = self.rooms.saturating_add(1);
+		self.timeline_events = self.timeline_events.saturating_add(room.stats.total);
+		self.inventory_errors = self.inventory_errors.saturating_add(room.inventory_errors);
+		self.verified = self.verified.saturating_add(room.stats.verified);
+		self.mismatched = self.mismatched.saturating_add(room.stats.mismatched);
+		self.missing_association = self
+			.missing_association
+			.saturating_add(room.stats.missing_association);
+		self.unresolved_association = self
+			.unresolved_association
+			.saturating_add(room.stats.unresolved_association);
+		self.unauthorized = self.unauthorized.saturating_add(room.stats.unauthorized);
+		self.unverifiable = self.unverifiable.saturating_add(room.stats.unverifiable);
+		if room.stats.cycle {
+			self.cycle_rooms = self.cycle_rooms.saturating_add(1);
 		}
 
-		let samples = self.samples.entry(category).or_default();
-		if samples.len() < self.samples_limit {
-			samples.push(Sample {
-				room_id: room.room_id.clone(),
-				event_id: event_id.to_owned(),
-				detail: detail.clone(),
-			});
-		}
-		if category.is_suspect() {
-			if let Some(out) = &mut self.suspects {
-				if let Err(error) = writeln!(
-					out,
-					"{{\"category\":\"{}\",\"room_id\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
-					category.label(),
-					json_escape(&room.room_id),
-					json_escape(event_id),
-					json_escape(&detail),
-				) {
-					self.suspects_error = Some(format!("cannot write suspect output: {error}"));
+		for category in Category::ALL {
+			if let Some(samples) = room.samples.get(&category) {
+				let target = self.samples.entry(category).or_default();
+				for sample in samples {
+					if target.len() >= self.samples_limit {
+						break;
+					}
+					target.push(sample.clone());
 				}
 			}
 		}
+
+		let mut suspects_error = None;
+		if let Some(out) = &mut self.suspects {
+			for suspect in &room.suspects {
+				if let Err(error) = suspect.write_jsonl(&room.stats.room_id, out) {
+					suspects_error = Some(format!("cannot write suspect output: {error}"));
+					break;
+				}
+			}
+		}
+		if let Some(error) = suspects_error
+			&& self.suspects_error.is_none()
+		{
+			self.suspects_error = Some(error);
+		}
+
+		self.metrics.merge(&room.metrics);
+		self.room_rows.push(room.stats);
 	}
 
 	fn print(&self, elapsed: std::time::Duration) {
@@ -172,6 +328,33 @@ impl Report {
 		println!("  unverifiable events: {}", self.unverifiable);
 		println!("  inventory errors: {}", self.inventory_errors);
 		println!("  rooms with predecessor cycles: {}", self.cycle_rooms);
+
+		let metrics = &self.metrics;
+		println!("  profiling:");
+		println!("    snapshot_index_ms: {:.3}", self.snapshot_index.as_secs_f64() * 1_000.0);
+		println!("    pdu_load_ms: {:.3}", metrics.pdu_load.as_secs_f64() * 1_000.0);
+		println!("    pdu_parse_ms: {:.3}", metrics.pdu_parse.as_secs_f64() * 1_000.0);
+		println!(
+			"    topological_sort_ms: {:.3}",
+			metrics.topological_sort.as_secs_f64() * 1_000.0
+		);
+		println!("    auth_check_ms: {:.3}", metrics.auth_check.as_secs_f64() * 1_000.0);
+		println!(
+			"    fork_resolution_ms: {:.3}",
+			metrics.fork_resolution.as_secs_f64() * 1_000.0
+		);
+		println!("    digest_rebuild_ms: {:.3}", metrics.digest_rebuild.as_secs_f64() * 1_000.0);
+		println!("    legacy_digest_ms: {:.3}", metrics.legacy_digest.as_secs_f64() * 1_000.0);
+		println!("    events_total: {}", self.timeline_events);
+		println!("    forks_total: {}", metrics.forks_total);
+		println!("    forks_identical: {}", metrics.forks_identical);
+		println!("    forks_divergent: {}", metrics.forks_divergent);
+		println!("    forks_reused_parent: {}", metrics.forks_reused_parent);
+		println!("    auth_context_cache_hits: {}", metrics.auth_context_cache_hits);
+		println!("    auth_context_cache_misses: {}", metrics.auth_context_cache_misses);
+		println!("    legacy_digest_cache_hits: {}", metrics.legacy_digest_cache_hits);
+		println!("    legacy_digest_cache_misses: {}", metrics.legacy_digest_cache_misses);
+		println!("    peak_live_replay_nodes: {}", metrics.peak_live_replay_nodes);
 
 		let mut suspect_rooms: Vec<&RoomStats> = self
 			.room_rows
@@ -217,7 +400,7 @@ impl Report {
 	}
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RoomStats {
 	room_id: String,
 	total: u64,
@@ -284,11 +467,7 @@ fn hex(bytes: &[u8]) -> String {
 	out
 }
 
-fn scan_cf(
-	db: &DB,
-	name: &str,
-	mut each: impl FnMut(&[u8], &[u8]),
-) -> AuditResult<()> {
+fn scan_cf(db: &DB, name: &str, mut each: impl FnMut(&[u8], &[u8])) -> AuditResult<()> {
 	let Some(cf) = db.cf_handle(name) else { return Ok(()) };
 	for row in db.iterator_cf(cf, IteratorMode::Start) {
 		let (key, value) = row?;
@@ -491,19 +670,81 @@ fn get_cf(db: &DB, name: &str, key: &[u8]) -> AuditResult<Option<Vec<u8>>> {
 	Ok(db.get_cf(cf, key)?)
 }
 
-fn load_raw_pdu(db: &DB, event_id: &str) -> AuditResult<Option<Vec<u8>>> {
-	if let Some(raw) = get_cf(db, "eventid_pdu", event_id.as_bytes())? {
-		return Ok(Some(raw));
-	}
-	if let Some(pdu_id) = get_cf(db, "eventid_pduid", event_id.as_bytes())? {
-		if let Some(raw) = get_cf(db, "pduid_pdu", &pdu_id)? {
-			return Ok(Some(raw));
+fn batch_get_cf(db: &DB, cf_name: &str, keys: &[&[u8]]) -> AuditResult<Vec<Option<Vec<u8>>>> {
+	let Some(cf) = db.cf_handle(cf_name) else {
+		return Ok(vec![None; keys.len()]);
+	};
+	let mut out = Vec::with_capacity(keys.len());
+	for chunk in keys.chunks(MULTI_GET_BATCH) {
+		let rows = db.multi_get_cf(chunk.iter().map(|key| (cf, *key)));
+		for row in rows {
+			out.push(row?);
 		}
 	}
-	if let Some(raw) = get_cf(db, "eventid_outlierpdu", event_id.as_bytes())? {
-		return Ok(Some(raw));
+	Ok(out)
+}
+
+fn load_raw_pdus(db: &DB, event_ids: &[String]) -> AuditResult<Vec<Option<Vec<u8>>>> {
+	let mut raw = vec![None; event_ids.len()];
+	if event_ids.is_empty() {
+		return Ok(raw);
 	}
-	Ok(None)
+	let keys: Vec<&[u8]> = event_ids.iter().map(|id| id.as_bytes()).collect();
+	for (index, value) in batch_get_cf(db, "eventid_pdu", &keys)?
+		.into_iter()
+		.enumerate()
+	{
+		raw[index] = value;
+	}
+
+	let remaining: Vec<usize> = raw
+		.iter()
+		.enumerate()
+		.filter_map(|(index, value)| value.is_none().then_some(index))
+		.collect();
+	if remaining.is_empty() {
+		return Ok(raw);
+	}
+
+	let id_keys: Vec<&[u8]> = remaining
+		.iter()
+		.map(|&index| event_ids[index].as_bytes())
+		.collect();
+	let pdu_ids = batch_get_cf(db, "eventid_pduid", &id_keys)?;
+	let mut mapped_indices = Vec::new();
+	let mut pdu_keys = Vec::new();
+	for (position, &index) in remaining.iter().enumerate() {
+		if let Some(pdu_id) = &pdu_ids[position] {
+			mapped_indices.push(index);
+			pdu_keys.push(pdu_id.as_slice());
+		}
+	}
+	if !pdu_keys.is_empty() {
+		let bodies = batch_get_cf(db, "pduid_pdu", &pdu_keys)?;
+		for (position, body) in bodies.into_iter().enumerate() {
+			raw[mapped_indices[position]] = body;
+		}
+	}
+
+	let still_missing: Vec<usize> = raw
+		.iter()
+		.enumerate()
+		.filter_map(|(index, value)| value.is_none().then_some(index))
+		.collect();
+	if still_missing.is_empty() {
+		return Ok(raw);
+	}
+	let outlier_keys: Vec<&[u8]> = still_missing
+		.iter()
+		.map(|&index| event_ids[index].as_bytes())
+		.collect();
+	for (position, value) in batch_get_cf(db, "eventid_outlierpdu", &outlier_keys)?
+		.into_iter()
+		.enumerate()
+	{
+		raw[still_missing[position]] = value;
+	}
+	Ok(raw)
 }
 
 fn string_array(value: Option<&rezzy::JsonValue>) -> Vec<String> {
@@ -523,12 +764,16 @@ fn string_array(value: Option<&rezzy::JsonValue>) -> Vec<String> {
 		.unwrap_or_default()
 }
 
-fn parse_lean_event(raw: &[u8], event_id: &str, room_id: &str) -> Result<LeanEvent<String>, String> {
+fn parse_lean_event(
+	raw: &[u8],
+	event_id: &str,
+	room_id: &str,
+) -> Result<LeanEvent<String>, String> {
 	let value = rezzy::JsonValue::parse_bytes(raw).map_err(|error| error.to_string())?;
-	if let Some(stored) = value.get("event_id").and_then(|id| id.as_str()) {
-		if stored != event_id {
-			return Err(format!("stored event id {stored} differs from timeline key {event_id}"));
-		}
+	if let Some(stored) = value.get("event_id").and_then(|id| id.as_str())
+		&& stored != event_id
+	{
+		return Err(format!("stored event id {stored} differs from timeline key {event_id}"));
 	}
 	let event_type = value
 		.get("type")
@@ -540,10 +785,7 @@ fn parse_lean_event(raw: &[u8], event_id: &str, room_id: &str) -> Result<LeanEve
 		.and_then(|value| value.as_str())
 		.ok_or("missing sender")?
 		.to_owned();
-	let content = value
-		.get("content")
-		.cloned()
-		.ok_or("missing content")?;
+	let content = value.get("content").cloned().ok_or("missing content")?;
 	let state_key = value
 		.get("state_key")
 		.and_then(|value| value.as_str())
@@ -557,11 +799,19 @@ fn parse_lean_event(raw: &[u8], event_id: &str, room_id: &str) -> Result<LeanEve
 		.unwrap_or(0);
 	let depth = value
 		.get("depth")
-		.and_then(|value| value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok())))
+		.and_then(|value| {
+			value
+				.as_u64()
+				.or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+		})
 		.unwrap_or(0);
 	let origin_server_ts = value
 		.get("origin_server_ts")
-		.and_then(|value| value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok())))
+		.and_then(|value| {
+			value
+				.as_u64()
+				.or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+		})
 		.unwrap_or(0);
 	let prev_events = string_array(value.get("prev_events"));
 	let auth_events = string_array(value.get("auth_events"));
@@ -663,6 +913,8 @@ struct LegacyStateResolver<'a> {
 	short_state_key: &'a HashMap<u64, (String, String)>,
 	diff_cache: HashMap<u64, Arc<LegacyDiff>>,
 	digest_cache: HashMap<u64, Arc<LegacyDigest>>,
+	digest_cache_hits: u64,
+	digest_cache_misses: u64,
 }
 
 impl<'a> LegacyStateResolver<'a> {
@@ -673,6 +925,8 @@ impl<'a> LegacyStateResolver<'a> {
 			short_state_key: &maps.short_state_key,
 			diff_cache: HashMap::new(),
 			digest_cache: HashMap::new(),
+			digest_cache_hits: 0,
+			digest_cache_misses: 0,
 		}
 	}
 
@@ -705,14 +959,17 @@ impl<'a> LegacyStateResolver<'a> {
 
 	fn resolve_digest(&mut self, start: u64) -> Result<[u8; 32], String> {
 		if let Some(cached) = self.digest_cache.get(&start) {
+			self.digest_cache_hits = self.digest_cache_hits.saturating_add(1);
 			return Ok(cached.digest);
 		}
+		self.digest_cache_misses = self.digest_cache_misses.saturating_add(1);
 		let mut stack: Vec<(u64, Arc<LegacyDiff>)> = Vec::new();
 		let mut visiting = HashSet::new();
 		let mut current = Some(start);
 		let mut base: Option<Arc<LegacyDigest>> = None;
 		while let Some(hash) = current {
 			if let Some(cached) = self.digest_cache.get(&hash) {
+				self.digest_cache_hits = self.digest_cache_hits.saturating_add(1);
 				base = Some(Arc::clone(cached));
 				break;
 			}
@@ -726,7 +983,7 @@ impl<'a> LegacyStateResolver<'a> {
 
 		let mut current_digest = base.unwrap_or_else(|| Arc::new(LegacyDigest::default()));
 		while let Some((hash, diff)) = stack.pop() {
-			let mut lattice = current_digest.lattice.clone();
+			let mut lattice = current_digest.lattice;
 			for entry in &diff.removed {
 				let (event_type, state_key, event_id) = self.decode_entry(entry)?;
 				lattice.remove(&event_type, &state_key, &event_id);
@@ -778,13 +1035,10 @@ impl ReplayNode {
 	fn apply(&self, event_id: &str, event_type: &str, state_key: &str) -> Self {
 		let mut state = self.state.clone();
 		let old = state.insert(
-			(
-				rezzy::EventType::from(event_type.to_owned()),
-				state_key.to_owned(),
-			),
+			(rezzy::EventType::from(event_type.to_owned()), state_key.to_owned()),
 			event_id.to_owned(),
 		);
-		let mut lattice = (*self.lattice).clone();
+		let mut lattice = *self.lattice;
 		if let Some(old_event_id) = old {
 			lattice.remove(event_type, state_key, old_event_id.as_str());
 		}
@@ -847,32 +1101,103 @@ fn auth_check(
 		| Err(rezzy::auth::AuthError::InvalidSyntax(message))
 			if message.contains("resolver version is not admitted")
 				|| message.contains("missing m.room.create in room state") =>
-		{
-			AuthOutcome::Unverifiable
-		},
+			AuthOutcome::Unverifiable,
 		| Err(_) => AuthOutcome::Denied,
 	}
 }
 
-fn event_context_complete(
-	state: &SharedState<String>,
-	events: &HashMap<String, LeanEvent<String>>,
-) -> bool {
-	let mut stack: Vec<String> = state.values().cloned().collect();
-	let mut seen = HashSet::new();
-	while let Some(event_id) = stack.pop() {
-		if !seen.insert(event_id.clone()) {
-			continue;
-		}
-		let Some(event) = events.get(&event_id) else { return false };
-		if event.rejected {
-			return false;
-		}
-		for auth in &event.auth_events {
-			stack.push(auth.clone());
-		}
+#[derive(Default)]
+struct AuthContextCache {
+	complete: HashMap<String, bool>,
+	hits: u64,
+	misses: u64,
+}
+
+impl AuthContextCache {
+	fn states_complete(
+		&mut self,
+		states: &[SharedState<String>],
+		events: &HashMap<String, LeanEvent<String>>,
+	) -> bool {
+		states
+			.iter()
+			.all(|state| self.state_complete(state, events))
 	}
-	true
+
+	fn state_complete(
+		&mut self,
+		state: &SharedState<String>,
+		events: &HashMap<String, LeanEvent<String>>,
+	) -> bool {
+		for event_id in state.values() {
+			if !self.event_complete(event_id, events) {
+				return false;
+			}
+		}
+		true
+	}
+
+	fn event_complete(
+		&mut self,
+		root: &str,
+		events: &HashMap<String, LeanEvent<String>>,
+	) -> bool {
+		let cached = self.complete.get(root).copied();
+		if let Some(complete) = cached {
+			self.hits = self.hits.saturating_add(1);
+			return complete;
+		}
+		self.misses = self.misses.saturating_add(1);
+		let mut seen: HashSet<&str> = HashSet::new();
+		let mut stack: Vec<&str> = vec![root];
+		let mut complete = true;
+		while let Some(event_id) = stack.pop() {
+			let cached = self.complete.get(event_id).copied();
+			if let Some(cached) = cached {
+				self.hits = self.hits.saturating_add(1);
+				if !cached {
+					complete = false;
+					break;
+				}
+				continue;
+			}
+			if !seen.insert(event_id) {
+				continue;
+			}
+			let Some(event) = events.get(event_id) else {
+				complete = false;
+				break;
+			};
+			if event.rejected {
+				complete = false;
+				break;
+			}
+			for auth in &event.auth_events {
+				let auth_id = auth.as_str();
+				let cached = self.complete.get(auth_id).copied();
+				if let Some(cached) = cached {
+					self.hits = self.hits.saturating_add(1);
+					if !cached {
+						complete = false;
+						break;
+					}
+				} else if !seen.contains(auth_id) {
+					stack.push(auth_id);
+				}
+			}
+			if !complete {
+				break;
+			}
+		}
+		if complete {
+			for event_id in &seen {
+				self.complete.insert((*event_id).to_owned(), true);
+			}
+		} else {
+			self.complete.insert(root.to_owned(), false);
+		}
+		complete
+	}
 }
 
 fn resolve_fork(
@@ -880,6 +1205,7 @@ fn resolve_fork(
 	events: &HashMap<String, LeanEvent<String>>,
 	version: StateResVersion,
 	is_msc3389: bool,
+	auth_context: &mut AuthContextCache,
 ) -> Result<SharedState<String>, String> {
 	if states.iter().all(|state| state == &states[0]) {
 		return Ok(states[0].clone());
@@ -887,19 +1213,11 @@ fn resolve_fork(
 	if states.len() == 1 {
 		return Ok(states[0].clone());
 	}
-	if !states
-		.iter()
-		.all(|state| event_context_complete(state, events))
-	{
+	if !auth_context.states_complete(states, events) {
 		return Err("missing auth event context for fork resolution".to_owned());
 	}
 	let resolved = if is_msc3389 {
-		rezzy::resolve_state_maps_with(
-			rezzy::unstable::msc3389::Msc3389,
-			states,
-			events,
-			version,
-		)
+		rezzy::resolve_state_maps_with(rezzy::unstable::msc3389::Msc3389, states, events, version)
 	} else {
 		rezzy::resolve_state_maps(states, events, version)
 	};
@@ -931,9 +1249,7 @@ fn topological_order(
 		}
 	}
 	let key = |idx: usize| -> (u64, u64, String) {
-		let event = ids
-			.get(idx)
-			.and_then(|id| events.get(id));
+		let event = ids.get(idx).and_then(|id| events.get(id));
 		(
 			event.map_or(0, |event| event.origin_server_ts),
 			event.map_or(0, |event| event.depth),
@@ -982,47 +1298,60 @@ fn audit_room(
 	db: &DB,
 	maps: &SnapshotMaps,
 	short_room: u64,
-	report: &mut Report,
-) -> AuditResult<()> {
+	samples_limit: usize,
+) -> AuditResult<RoomResult> {
 	let room_id = maps
 		.short_room_to_room
 		.get(&short_room)
 		.cloned()
 		.unwrap_or_else(|| format!("!unknown-{short_room:016x}"));
-	let timeline_ids = maps
+	let mut result = RoomResult::new(short_room, room_id.clone());
+	let timeline_ids: Vec<String> = maps
 		.timeline
 		.get(&short_room)
-		.cloned()
+		.map(|ids| ids.iter().cloned().collect())
 		.unwrap_or_default();
 	if timeline_ids.is_empty() {
-		return Ok(());
+		return Ok(result);
 	}
-
-	let mut events: HashMap<String, LeanEvent<String>> =
-		HashMap::with_capacity(timeline_ids.len());
+	let mut timeline_ids = timeline_ids;
+	timeline_ids.sort();
 	let mut timeline_set: HashSet<String> = HashSet::with_capacity(timeline_ids.len());
-	let mut unreadable: HashMap<String, String> = HashMap::new();
 	for event_id in &timeline_ids {
 		timeline_set.insert(event_id.clone());
-		match load_raw_pdu(db, event_id)? {
+	}
+
+	let load_start = Instant::now();
+	let raw_pdus = load_raw_pdus(db, &timeline_ids)?;
+	result.metrics.pdu_load = result.metrics.pdu_load.saturating_add(load_start.elapsed());
+	let mut events: HashMap<String, LeanEvent<String>> =
+		HashMap::with_capacity(timeline_ids.len());
+	let mut unreadable: HashMap<String, String> = HashMap::new();
+	let parse_start = Instant::now();
+	for (event_id, raw) in timeline_ids.iter().zip(raw_pdus) {
+		match raw {
 			| Some(raw) => match parse_lean_event(&raw, event_id, &room_id) {
 				| Ok(mut event) => {
 					event.rejected = maps.rejected.contains(event_id);
 					events.insert(event_id.clone(), event);
 				},
 				| Err(error) => {
-					report.inventory_errors = report.inventory_errors.saturating_add(1);
+					result.inventory_errors = result.inventory_errors.saturating_add(1);
 					unreadable.insert(event_id.clone(), error);
 					events.insert(event_id.clone(), placeholder_event(event_id, &room_id));
 				},
 			},
 			| None => {
-				report.inventory_errors = report.inventory_errors.saturating_add(1);
+				result.inventory_errors = result.inventory_errors.saturating_add(1);
 				unreadable.insert(event_id.clone(), "missing PDU body".to_owned());
 				events.insert(event_id.clone(), placeholder_event(event_id, &room_id));
 			},
 		}
 	}
+	result.metrics.pdu_parse = result
+		.metrics
+		.pdu_parse
+		.saturating_add(parse_start.elapsed());
 
 	// Expand the auth-event closure so state resolution has the context it
 	// requires. Failures stay absent and make affected merges unverifiable.
@@ -1031,11 +1360,23 @@ fn audit_room(
 		.values()
 		.flat_map(|event| event.auth_events.iter().cloned())
 		.collect();
-	while let Some(event_id) = queue.pop() {
-		if events.contains_key(&event_id) || !checked_extra.insert(event_id.clone()) {
-			continue;
+	while !queue.is_empty() {
+		let mut wave = Vec::new();
+		for event_id in queue.drain(..) {
+			if events.contains_key(&event_id) || !checked_extra.insert(event_id.clone()) {
+				continue;
+			}
+			wave.push(event_id);
 		}
-		if let Some(raw) = load_raw_pdu(db, &event_id)? {
+		if wave.is_empty() {
+			break;
+		}
+		let load_start = Instant::now();
+		let raw_pdus = load_raw_pdus(db, &wave)?;
+		result.metrics.pdu_load = result.metrics.pdu_load.saturating_add(load_start.elapsed());
+		let parse_start = Instant::now();
+		for (event_id, raw) in wave.into_iter().zip(raw_pdus) {
+			let Some(raw) = raw else { continue };
 			if let Ok(mut event) = parse_lean_event(&raw, &event_id, &room_id) {
 				event.rejected = maps.rejected.contains(&event_id);
 				for auth in &event.auth_events {
@@ -1044,6 +1385,10 @@ fn audit_room(
 				events.insert(event_id, event);
 			}
 		}
+		result.metrics.pdu_parse = result
+			.metrics
+			.pdu_parse
+			.saturating_add(parse_start.elapsed());
 	}
 
 	let version_string = maps
@@ -1062,33 +1407,48 @@ fn audit_room(
 	let is_msc3389 = version_string == "org.matrix.msc3389.10";
 	let state_res_version = state_res_version(&version_string, is_msc3389);
 
-	let mut room = RoomStats {
-		room_id: room_id.clone(),
-		..Default::default()
-	};
-	report.rooms = report.rooms.saturating_add(1);
-
 	let Some(state_res_version) = state_res_version else {
-		report.inventory_errors = report.inventory_errors.saturating_add(1);
+		result.inventory_errors = result.inventory_errors.saturating_add(1);
 		for event_id in &timeline_ids {
-			report.record(
-				&mut room,
+			result.record(
 				Category::Unverifiable,
 				event_id,
 				format!("unsupported room version {version_string}"),
+				samples_limit,
 			);
 		}
-		report.room_rows.push(room);
-		return Ok(());
+		return Ok(result);
 	};
 
+	let sort_start = Instant::now();
 	let (order, cycle) = topological_order(&events, &timeline_set);
+	result.metrics.topological_sort = result
+		.metrics
+		.topological_sort
+		.saturating_add(sort_start.elapsed());
 	if cycle {
-		report.cycle_rooms = report.cycle_rooms.saturating_add(1);
-		room.cycle = true;
+		result.stats.cycle = true;
+	}
+
+	let mut remaining_consumers: HashMap<&str, usize> = HashMap::new();
+	if !cycle {
+		remaining_consumers.reserve(timeline_set.len());
+		for event_id in &timeline_set {
+			remaining_consumers.insert(event_id.as_str(), 0);
+		}
+		for event_id in &timeline_set {
+			if let Some(event) = events.get(event_id) {
+				for parent in &event.prev_events {
+					if let Some(count) = remaining_consumers.get_mut(parent.as_str()) {
+						*count = count.saturating_add(1);
+					}
+				}
+			}
+		}
 	}
 
 	let mut resolver = LegacyStateResolver::new(db, maps);
+	let mut auth_context = AuthContextCache::default();
 	let mut state_after: HashMap<String, ReplayNode> = HashMap::with_capacity(timeline_ids.len());
 	let mut tainted: HashMap<String, bool> = HashMap::with_capacity(timeline_ids.len());
 
@@ -1096,217 +1456,645 @@ fn audit_room(
 		let Some(event) = events.get(&event_id) else {
 			continue;
 		};
-		if let Some(reason) = unreadable.get(&event_id) {
-			let node = ReplayNode::empty();
-			state_after.insert(event_id.clone(), node);
-			tainted.insert(event_id.clone(), true);
-			report.record(
-				&mut room,
-				Category::Unverifiable,
-				&event_id,
-				format!("unreadable event: {reason}"),
-			);
-			continue;
-		}
-
-		let missing_parent = event
-			.prev_events
-			.iter()
-			.any(|parent| !state_after.contains_key(parent));
-		let prev_tainted = event
-			.prev_events
-			.iter()
-			.any(|parent| tainted.get(parent).copied().unwrap_or(true));
-
-		let node_before = if missing_parent || event.prev_events.is_empty() {
-			ReplayNode::empty()
-		} else if event.prev_events.len() == 1 {
-			state_after
-				.get(&event.prev_events[0])
-				.cloned()
-				.unwrap_or_else(ReplayNode::empty)
-		} else {
-			let states: Vec<SharedState<String>> = event
-				.prev_events
-				.iter()
-				.filter_map(|parent| state_after.get(parent))
-				.map(|node| node.state.clone())
-				.collect();
-			match resolve_fork(&states, &events, state_res_version, is_msc3389) {
-				| Ok(resolved) => ReplayNode::from_state(resolved),
-				| Err(error) => {
-					state_after.insert(event_id.clone(), ReplayNode::empty());
+		{
+			let mut process = || {
+				if let Some(reason) = unreadable.get(&event_id) {
+					let node = ReplayNode::empty();
+					state_after.insert(event_id.clone(), node);
 					tainted.insert(event_id.clone(), true);
-					report.record(
-						&mut room,
+					result.record(
 						Category::Unverifiable,
 						&event_id,
-						format!("fork replay failed: {error}"),
+						format!("unreadable event: {reason}"),
+						samples_limit,
 					);
-					continue;
-				},
-			}
-		};
+					return;
+				}
 
-		let soft_failed = maps.soft_failed.contains(&event_id);
-		let auth_result = if missing_parent {
-			None
-		} else if maps.rejected.contains(&event_id) {
-			Some(AuthOutcome::Denied)
-		} else {
-			let outcome = auth_check(
-				event,
-				&node_before.state,
-				&events,
-				state_res_version,
-				is_msc3389,
-			);
-			if soft_failed && !matches!(outcome, AuthOutcome::Denied) {
-				Some(AuthOutcome::Unverifiable)
-			} else {
-				Some(outcome)
-			}
-		};
-		let allowed = matches!(auth_result, Some(AuthOutcome::Allowed));
-		let node_after = if allowed {
-			if let Some(state_key) = &event.state_key {
-				node_before.apply(&event_id, &event.event_type, state_key)
-			} else {
-				node_before.clone()
-			}
-		} else {
-			node_before.clone()
-		};
-		let state_before_digest = node_before.digest;
-		state_after.insert(event_id.clone(), node_after);
+				let missing_parent = event
+					.prev_events
+					.iter()
+					.any(|parent| !state_after.contains_key(parent));
+				let prev_tainted = event
+					.prev_events
+					.iter()
+					.any(|parent| tainted.get(parent).copied().unwrap_or(true));
 
-		let event_tainted = missing_parent || prev_tainted || !allowed;
-		tainted.insert(event_id.clone(), event_tainted);
-
-		if missing_parent {
-			report.record(
-				&mut room,
-				Category::Unverifiable,
-				&event_id,
-				"missing predecessor".to_owned(),
-			);
-			continue;
-		}
-		if prev_tainted {
-			report.record(
-				&mut room,
-				Category::Unverifiable,
-				&event_id,
-				"unverifiable predecessor".to_owned(),
-			);
-			continue;
-		}
-		match auth_result {
-			| Some(AuthOutcome::Denied) => {
-				report.record(
-					&mut room,
-					Category::Unauthorized,
-					&event_id,
-					"event authorization failed".to_owned(),
-				);
-				continue;
-			},
-			| Some(AuthOutcome::Unverifiable) | None => {
-				let detail = if soft_failed {
-					"soft-failed event excluded from authorized history".to_owned()
+				let node_before = if missing_parent || event.prev_events.is_empty() {
+					ReplayNode::empty()
+				} else if event.prev_events.len() == 1 {
+					state_after
+						.get(&event.prev_events[0])
+						.cloned()
+						.unwrap_or_else(ReplayNode::empty)
 				} else {
-					"event authorization could not be verified".to_owned()
+					let parent_nodes: Vec<ReplayNode> = event
+						.prev_events
+						.iter()
+						.filter_map(|parent| state_after.get(parent).cloned())
+						.collect();
+					let states: Vec<SharedState<String>> =
+						parent_nodes.iter().map(|node| node.state.clone()).collect();
+					result.metrics.forks_total = result.metrics.forks_total.saturating_add(1);
+					if states.is_empty() {
+						ReplayNode::empty()
+					} else if states.iter().all(|state| state == &states[0]) {
+						result.metrics.forks_identical =
+							result.metrics.forks_identical.saturating_add(1);
+						result.metrics.forks_reused_parent =
+							result.metrics.forks_reused_parent.saturating_add(1);
+						parent_nodes[0].clone()
+					} else {
+						result.metrics.forks_divergent =
+							result.metrics.forks_divergent.saturating_add(1);
+						let start = Instant::now();
+						let resolved = resolve_fork(
+							&states,
+							&events,
+							state_res_version,
+							is_msc3389,
+							&mut auth_context,
+						);
+						result.metrics.fork_resolution = result
+							.metrics
+							.fork_resolution
+							.saturating_add(start.elapsed());
+						match resolved {
+							| Ok(resolved) => {
+								if let Some(parent) =
+									parent_nodes.iter().find(|node| node.state == resolved)
+								{
+									result.metrics.forks_reused_parent =
+										result.metrics.forks_reused_parent.saturating_add(1);
+									parent.clone()
+								} else {
+									let start = Instant::now();
+									let node = ReplayNode::from_state(resolved);
+									result.metrics.digest_rebuild = result
+										.metrics
+										.digest_rebuild
+										.saturating_add(start.elapsed());
+									node
+								}
+							},
+							| Err(error) => {
+								state_after.insert(event_id.clone(), ReplayNode::empty());
+								tainted.insert(event_id.clone(), true);
+								result.record(
+									Category::Unverifiable,
+									&event_id,
+									format!("fork replay failed: {error}"),
+									samples_limit,
+								);
+								return;
+							},
+						}
+					}
 				};
-				report.record(
-					&mut room,
-					Category::Unverifiable,
-					&event_id,
-					detail,
-				);
-				continue;
-			},
-			| Some(AuthOutcome::Allowed) => {},
-		}
 
-		let Some(&short_event) = maps.event_to_short.get(&event_id) else {
-			report.record(
-				&mut room,
-				Category::MissingAssociation,
-				&event_id,
-				"no short event id".to_owned(),
-			);
-			continue;
-		};
-		let Some(&state_hash) = maps.short_event_statehash.get(&short_event) else {
-			report.record(
-				&mut room,
-				Category::MissingAssociation,
-				&event_id,
-				"no stored legacy association".to_owned(),
-			);
-			continue;
-		};
-		match resolver.resolve_digest(state_hash) {
-			| Ok(legacy_digest) if legacy_digest == state_before_digest => {
-				report.record(&mut room, Category::Verified, &event_id, String::new());
-			},
-			| Ok(legacy_digest) => {
-				report.record(
-					&mut room,
-					Category::Mismatched,
-					&event_id,
-					format!(
-						"legacy_before={} replay_before={}",
-						hex(&legacy_digest),
-						hex(&state_before_digest)
-					),
-				);
-			},
-			| Err(error) => {
-				report.record(
-					&mut room,
-					Category::UnresolvedAssociation,
-					&event_id,
-					error,
-				);
-			},
+				let soft_failed = maps.soft_failed.contains(&event_id);
+				let auth_result = if missing_parent {
+					None
+				} else if maps.rejected.contains(&event_id) {
+					Some(AuthOutcome::Denied)
+				} else {
+					let start = Instant::now();
+					let outcome = auth_check(
+						event,
+						&node_before.state,
+						&events,
+						state_res_version,
+						is_msc3389,
+					);
+					result.metrics.auth_check =
+						result.metrics.auth_check.saturating_add(start.elapsed());
+					if soft_failed && !matches!(outcome, AuthOutcome::Denied) {
+						Some(AuthOutcome::Unverifiable)
+					} else {
+						Some(outcome)
+					}
+				};
+				let allowed = matches!(auth_result, Some(AuthOutcome::Allowed));
+				let node_after = if allowed {
+					if let Some(state_key) = &event.state_key {
+						node_before.apply(&event_id, &event.event_type, state_key)
+					} else {
+						node_before.clone()
+					}
+				} else {
+					node_before.clone()
+				};
+				let state_before_digest = node_before.digest;
+				state_after.insert(event_id.clone(), node_after);
+
+				let event_tainted = missing_parent || prev_tainted || !allowed;
+				tainted.insert(event_id.clone(), event_tainted);
+
+				if missing_parent {
+					result.record(
+						Category::Unverifiable,
+						&event_id,
+						"missing predecessor".to_owned(),
+						samples_limit,
+					);
+					return;
+				}
+				if prev_tainted {
+					result.record(
+						Category::Unverifiable,
+						&event_id,
+						"unverifiable predecessor".to_owned(),
+						samples_limit,
+					);
+					return;
+				}
+				match auth_result {
+					| Some(AuthOutcome::Denied) => {
+						result.record(
+							Category::Unauthorized,
+							&event_id,
+							"event authorization failed".to_owned(),
+							samples_limit,
+						);
+						return;
+					},
+					| Some(AuthOutcome::Unverifiable) | None => {
+						let detail = if soft_failed {
+							"soft-failed event excluded from authorized history".to_owned()
+						} else {
+							"event authorization could not be verified".to_owned()
+						};
+						result.record(Category::Unverifiable, &event_id, detail, samples_limit);
+						return;
+					},
+					| Some(AuthOutcome::Allowed) => {},
+				}
+
+				let Some(&short_event) = maps.event_to_short.get(&event_id) else {
+					result.record(
+						Category::MissingAssociation,
+						&event_id,
+						"no short event id".to_owned(),
+						samples_limit,
+					);
+					return;
+				};
+				let Some(&state_hash) = maps.short_event_statehash.get(&short_event) else {
+					result.record(
+						Category::MissingAssociation,
+						&event_id,
+						"no stored legacy association".to_owned(),
+						samples_limit,
+					);
+					return;
+				};
+				let start = Instant::now();
+				let resolved = resolver.resolve_digest(state_hash);
+				result.metrics.legacy_digest =
+					result.metrics.legacy_digest.saturating_add(start.elapsed());
+				match resolved {
+					| Ok(legacy_digest) if legacy_digest == state_before_digest => {
+						result.record(
+							Category::Verified,
+							&event_id,
+							String::new(),
+							samples_limit,
+						);
+					},
+					| Ok(legacy_digest) => {
+						result.record(
+							Category::Mismatched,
+							&event_id,
+							format!(
+								"legacy_before={} replay_before={}",
+								hex(&legacy_digest),
+								hex(&state_before_digest)
+							),
+							samples_limit,
+						);
+					},
+					| Err(error) => {
+						result.record(
+							Category::UnresolvedAssociation,
+							&event_id,
+							error,
+							samples_limit,
+						);
+					},
+				}
+			};
+			process();
+		}
+		result.metrics.peak_live_replay_nodes = result
+			.metrics
+			.peak_live_replay_nodes
+			.max(state_after.len() as u64);
+		if !cycle {
+			for parent in &event.prev_events {
+				if let Some(count) = remaining_consumers.get_mut(parent.as_str()) {
+					*count = count.saturating_sub(1);
+					if *count == 0 {
+						state_after.remove(parent);
+						tainted.remove(parent);
+					}
+				}
+			}
 		}
 	}
 
-	report.room_rows.push(room);
-	Ok(())
+	result.metrics.auth_context_cache_hits = auth_context.hits;
+	result.metrics.auth_context_cache_misses = auth_context.misses;
+	result.metrics.legacy_digest_cache_hits = resolver.digest_cache_hits;
+	result.metrics.legacy_digest_cache_misses = resolver.digest_cache_misses;
+	Ok(result)
+}
+
+fn duration_micros(duration: Duration) -> u64 {
+	u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn serialize_checkpoint_room(room: &RoomResult) -> String {
+	let stats = &room.stats;
+	let mut out = String::new();
+	out.push_str(&format!(
+		"{{\"version\":{CHECKPOINT_VERSION},\"short_room\":{},\"room_id\":\"{}\",\"stats\":{{\"\
+		 total\":{},\"verified\":{},\"mismatched\":{},\"missing_association\":{},\"\
+		 unresolved_association\":{},\"unauthorized\":{},\"unverifiable\":{},\"cycle\":{}}}",
+		room.short_room,
+		json_escape(&stats.room_id),
+		stats.total,
+		stats.verified,
+		stats.mismatched,
+		stats.missing_association,
+		stats.unresolved_association,
+		stats.unauthorized,
+		stats.unverifiable,
+		if stats.cycle { "true" } else { "false" },
+	));
+	out.push_str(&format!(",\"inventory_errors\":{}", room.inventory_errors));
+	out.push_str(",\"samples\":{");
+	let mut first_category = true;
+	for category in Category::ALL {
+		let Some(samples) = room.samples.get(&category) else {
+			continue;
+		};
+		if !first_category {
+			out.push(',');
+		}
+		first_category = false;
+		out.push_str(&format!("\"{}\":[", category.label()));
+		for (index, sample) in samples.iter().enumerate() {
+			if index > 0 {
+				out.push(',');
+			}
+			out.push_str(&format!(
+				"{{\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+				json_escape(&sample.event_id),
+				json_escape(&sample.detail),
+			));
+		}
+		out.push(']');
+	}
+	out.push_str("},\"suspects\":[");
+	for (index, suspect) in room.suspects.iter().enumerate() {
+		if index > 0 {
+			out.push(',');
+		}
+		out.push_str(&format!(
+			"{{\"category\":\"{}\",\"event_id\":\"{}\",\"detail\":\"{}\"}}",
+			suspect.category.label(),
+			json_escape(&suspect.event_id),
+			json_escape(&suspect.detail),
+		));
+	}
+	out.push_str("],\"metrics\":{");
+	let metrics = &room.metrics;
+	out.push_str(&format!(
+		"\"pdu_load_us\":{},\"pdu_parse_us\":{},\"topological_sort_us\":{},\"auth_check_us\":{},\
+		 \"fork_resolution_us\":{},\"digest_rebuild_us\":{},\"legacy_digest_us\":{},\"\
+		 forks_total\":{},\"forks_identical\":{},\"forks_divergent\":{},\"forks_reused_parent\":\
+		 {},\"auth_context_cache_hits\":{},\"auth_context_cache_misses\":{},\"\
+		 legacy_digest_cache_hits\":{},\"legacy_digest_cache_misses\":{},\"\
+		 peak_live_replay_nodes\":{}",
+		duration_micros(metrics.pdu_load),
+		duration_micros(metrics.pdu_parse),
+		duration_micros(metrics.topological_sort),
+		duration_micros(metrics.auth_check),
+		duration_micros(metrics.fork_resolution),
+		duration_micros(metrics.digest_rebuild),
+		duration_micros(metrics.legacy_digest),
+		metrics.forks_total,
+		metrics.forks_identical,
+		metrics.forks_divergent,
+		metrics.forks_reused_parent,
+		metrics.auth_context_cache_hits,
+		metrics.auth_context_cache_misses,
+		metrics.legacy_digest_cache_hits,
+		metrics.legacy_digest_cache_misses,
+		metrics.peak_live_replay_nodes,
+	));
+	out.push_str("}}");
+	out
+}
+
+fn checkpoint_field<'a>(
+	value: &'a rezzy::JsonValue,
+	name: &str,
+) -> AuditResult<&'a rezzy::JsonValue> {
+	match value.get(name) {
+		| Some(value) => Ok(value),
+		| None => Err(format!("checkpoint missing field {name}").into()),
+	}
+}
+
+fn checkpoint_str<'a>(value: &'a rezzy::JsonValue, name: &str) -> AuditResult<&'a str> {
+	match checkpoint_field(value, name)?.as_str() {
+		| Some(value) => Ok(value),
+		| None => Err(format!("checkpoint field {name} is not a string").into()),
+	}
+}
+
+fn checkpoint_u64(value: &rezzy::JsonValue, name: &str) -> AuditResult<u64> {
+	match checkpoint_field(value, name)?.as_u64() {
+		| Some(value) => Ok(value),
+		| None => Err(format!("checkpoint field {name} is not an unsigned integer").into()),
+	}
+}
+
+fn checkpoint_bool(value: &rezzy::JsonValue, name: &str) -> AuditResult<bool> {
+	match checkpoint_field(value, name)?.as_bool() {
+		| Some(value) => Ok(value),
+		| None => Err(format!("checkpoint field {name} is not a boolean").into()),
+	}
+}
+
+fn parse_checkpoint_room(line: &str) -> AuditResult<RoomResult> {
+	let value = rezzy::JsonValue::parse(line)
+		.map_err(|error| format!("invalid checkpoint JSON: {error}"))?;
+	let version = checkpoint_u64(&value, "version")?;
+	if version != CHECKPOINT_VERSION {
+		return Err(format!("unsupported checkpoint version {version}").into());
+	}
+	let short_room = checkpoint_u64(&value, "short_room")?;
+	let room_id = checkpoint_str(&value, "room_id")?.to_owned();
+	let stats_value = checkpoint_field(&value, "stats")?;
+	let stats = RoomStats {
+		room_id: room_id.clone(),
+		total: checkpoint_u64(stats_value, "total")?,
+		verified: checkpoint_u64(stats_value, "verified")?,
+		mismatched: checkpoint_u64(stats_value, "mismatched")?,
+		missing_association: checkpoint_u64(stats_value, "missing_association")?,
+		unresolved_association: checkpoint_u64(stats_value, "unresolved_association")?,
+		unauthorized: checkpoint_u64(stats_value, "unauthorized")?,
+		unverifiable: checkpoint_u64(stats_value, "unverifiable")?,
+		cycle: checkpoint_bool(stats_value, "cycle")?,
+	};
+	let inventory_errors = checkpoint_u64(&value, "inventory_errors")?;
+
+	let mut samples = HashMap::new();
+	if let Some(samples_value) = value.get("samples") {
+		let object = match samples_value.as_object() {
+			| Some(object) => object,
+			| None => return Err("checkpoint samples is not an object".into()),
+		};
+		for (label, values) in object {
+			let Some(category) = Category::from_label(label) else {
+				return Err(format!("unknown checkpoint sample category {label}").into());
+			};
+			let values = match values.as_array() {
+				| Some(values) => values,
+				| None => {
+					return Err(format!("checkpoint samples {label} is not an array").into());
+				},
+			};
+			let mut list = Vec::with_capacity(values.len());
+			for sample in values {
+				list.push(Sample {
+					room_id: room_id.clone(),
+					event_id: checkpoint_str(sample, "event_id")?.to_owned(),
+					detail: checkpoint_str(sample, "detail")?.to_owned(),
+				});
+			}
+			samples.insert(category, list);
+		}
+	}
+
+	let mut suspects = Vec::new();
+	if let Some(suspects_value) = value.get("suspects") {
+		let values = match suspects_value.as_array() {
+			| Some(values) => values,
+			| None => return Err("checkpoint suspects is not an array".into()),
+		};
+		for suspect in values {
+			let label = checkpoint_str(suspect, "category")?;
+			let Some(category) = Category::from_label(label) else {
+				return Err(format!("unknown checkpoint suspect category {label}").into());
+			};
+			suspects.push(SuspectRecord {
+				category,
+				event_id: checkpoint_str(suspect, "event_id")?.to_owned(),
+				detail: checkpoint_str(suspect, "detail")?.to_owned(),
+			});
+		}
+	}
+
+	let metrics_value = checkpoint_field(&value, "metrics")?;
+	let metrics = RoomMetrics {
+		pdu_load: Duration::from_micros(checkpoint_u64(metrics_value, "pdu_load_us")?),
+		pdu_parse: Duration::from_micros(checkpoint_u64(metrics_value, "pdu_parse_us")?),
+		topological_sort: Duration::from_micros(checkpoint_u64(
+			metrics_value,
+			"topological_sort_us",
+		)?),
+		auth_check: Duration::from_micros(checkpoint_u64(metrics_value, "auth_check_us")?),
+		fork_resolution: Duration::from_micros(checkpoint_u64(
+			metrics_value,
+			"fork_resolution_us",
+		)?),
+		digest_rebuild: Duration::from_micros(checkpoint_u64(
+			metrics_value,
+			"digest_rebuild_us",
+		)?),
+		legacy_digest: Duration::from_micros(checkpoint_u64(metrics_value, "legacy_digest_us")?),
+		forks_total: checkpoint_u64(metrics_value, "forks_total")?,
+		forks_identical: checkpoint_u64(metrics_value, "forks_identical")?,
+		forks_divergent: checkpoint_u64(metrics_value, "forks_divergent")?,
+		forks_reused_parent: checkpoint_u64(metrics_value, "forks_reused_parent")?,
+		auth_context_cache_hits: checkpoint_u64(metrics_value, "auth_context_cache_hits")?,
+		auth_context_cache_misses: checkpoint_u64(metrics_value, "auth_context_cache_misses")?,
+		legacy_digest_cache_hits: checkpoint_u64(metrics_value, "legacy_digest_cache_hits")?,
+		legacy_digest_cache_misses: checkpoint_u64(metrics_value, "legacy_digest_cache_misses")?,
+		peak_live_replay_nodes: checkpoint_u64(metrics_value, "peak_live_replay_nodes")?,
+	};
+
+	Ok(RoomResult {
+		short_room,
+		stats,
+		inventory_errors,
+		samples,
+		suspects,
+		metrics,
+	})
+}
+
+struct Checkpoint {
+	path: PathBuf,
+	file: File,
+}
+
+impl Checkpoint {
+	fn open(path: &Path, resume: bool) -> AuditResult<(Self, HashMap<u64, RoomResult>)> {
+		let mut loaded = HashMap::new();
+		if resume {
+			match File::open(path) {
+				| Ok(file) => {
+					let mut reader = BufReader::new(file);
+					let mut line = String::new();
+					let mut valid_offset = 0_u64;
+					let mut total_offset = 0_u64;
+					loop {
+						line.clear();
+						let read = reader.read_line(&mut line)?;
+						if read == 0 {
+							break;
+						}
+						total_offset = total_offset.saturating_add(read as u64);
+						if !line.ends_with('\n') {
+							break;
+						}
+						let trimmed = line.trim_end_matches(['\r', '\n']);
+						if trimmed.is_empty() {
+							valid_offset = total_offset;
+							continue;
+						}
+						let room = parse_checkpoint_room(trimmed)?;
+						loaded.insert(room.short_room, room);
+						valid_offset = total_offset;
+					}
+					drop(reader);
+					if valid_offset < total_offset {
+						let file = OpenOptions::new().write(true).open(path)?;
+						file.set_len(valid_offset)?;
+					}
+				},
+				| Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+				| Err(error) => {
+					return Err(
+						format!("cannot read checkpoint {}: {error}", path.display()).into()
+					);
+				},
+			}
+		} else {
+			File::create(path).map_err(|error| {
+				format!("cannot create checkpoint {}: {error}", path.display())
+			})?;
+		}
+		let file = OpenOptions::new()
+			.create(true)
+			.append(true)
+			.open(path)
+			.map_err(|error| format!("cannot open checkpoint {}: {error}", path.display()))?;
+		Ok((Self { path: path.to_owned(), file }, loaded))
+	}
+
+	fn append(&mut self, room: &RoomResult) -> AuditResult<()> {
+		let line = serialize_checkpoint_room(room);
+		self.file
+			.write_all(line.as_bytes())
+			.and_then(|_| self.file.write_all(b"\n"))
+			.and_then(|_| self.file.flush())
+			.and_then(|_| self.file.sync_data())
+			.map_err(|error| {
+				format!("cannot write checkpoint {}: {error}", self.path.display()).into()
+			})
+	}
+}
+
+struct AuditCliOptions {
+	room_filter: Option<String>,
+	rooms_file: Option<String>,
+	samples_limit: usize,
+	suspects_path: Option<String>,
+	jobs: usize,
+	checkpoint: Option<String>,
+	resume: bool,
+}
+
+impl Default for AuditCliOptions {
+	fn default() -> Self {
+		Self {
+			room_filter: None,
+			rooms_file: None,
+			samples_limit: DEFAULT_SAMPLES,
+			suspects_path: None,
+			jobs: 1,
+			checkpoint: None,
+			resume: false,
+		}
+	}
+}
+
+struct AuditConfig<'a> {
+	room_filter: Option<&'a str>,
+	selected_rooms: Option<&'a HashSet<String>>,
+	samples_limit: usize,
+	suspects_path: Option<&'a str>,
+	jobs: usize,
+	checkpoint: Option<&'a Path>,
+	resume: bool,
+}
+
+fn read_rooms_file(path: &Path) -> AuditResult<Vec<String>> {
+	let file = File::open(path)
+		.map_err(|error| format!("cannot open rooms file {}: {error}", path.display()))?;
+	let reader = BufReader::new(file);
+	let mut rooms = Vec::new();
+	for line in reader.lines() {
+		let line =
+			line.map_err(|error| format!("cannot read rooms file {}: {error}", path.display()))?;
+		let room = line.trim();
+		if room.is_empty() || room.starts_with('#') {
+			continue;
+		}
+		rooms.push(room.to_owned());
+	}
+	Ok(rooms)
 }
 
 fn usage() -> ! {
 	eprintln!(
-		"usage: conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--samples <n>] \
-		 [--suspects <jsonl>]"
+		"usage: conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
+		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--checkpoint <jsonl> \
+		 [--resume]]"
 	);
 	std::process::exit(2);
 }
 
 pub fn audit_cli(args: &[String]) -> AuditResult<()> {
-	let rocks = args.first().ok_or_else(|| "missing rocksdb path").map_err(|e| {
+	let rocks = args.first().ok_or("missing rocksdb path").map_err(|e| {
 		eprintln!("{e}");
 		usage();
 	})?;
-	let mut room_filter: Option<String> = None;
-	let mut samples_limit = DEFAULT_SAMPLES;
-	let mut suspects_path: Option<String> = None;
+	let mut options = AuditCliOptions::default();
 	let mut index = 1_usize;
 	while let Some(arg) = args.get(index) {
 		index += 1;
 		match arg.as_str() {
 			| "--room" => {
-				room_filter = Some(
+				options.room_filter =
+					Some(args.get(index).cloned().ok_or("--room needs a value")?);
+				index += 1;
+			},
+			| "--rooms-file" => {
+				options.rooms_file = Some(
 					args.get(index)
 						.cloned()
-						.ok_or("--room needs a value")?,
+						.ok_or("--rooms-file needs a value")?,
 				);
 				index += 1;
 			},
 			| "--samples" => {
-				samples_limit = args
+				options.samples_limit = args
 					.get(index)
 					.ok_or("--samples needs a value")?
 					.parse()
@@ -1314,12 +2102,28 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 				index += 1;
 			},
 			| "--suspects" => {
-				suspects_path = Some(
+				options.suspects_path =
+					Some(args.get(index).cloned().ok_or("--suspects needs a value")?);
+				index += 1;
+			},
+			| "--jobs" => {
+				options.jobs = args
+					.get(index)
+					.ok_or("--jobs needs a value")?
+					.parse()
+					.map_err(|_| "--jobs must be a positive integer")?;
+				index += 1;
+			},
+			| "--checkpoint" => {
+				options.checkpoint = Some(
 					args.get(index)
 						.cloned()
-						.ok_or("--suspects needs a value")?,
+						.ok_or("--checkpoint needs a value")?,
 				);
 				index += 1;
+			},
+			| "--resume" => {
+				options.resume = true;
 			},
 			| _ => {
 				eprintln!("unknown argument: {arg}");
@@ -1327,60 +2131,207 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 			},
 		}
 	}
-	audit(
-		Path::new(rocks),
-		room_filter.as_deref(),
-		samples_limit,
-		suspects_path.as_deref(),
-	)
+	if options.room_filter.is_some() && options.rooms_file.is_some() {
+		return Err("use either --room or --rooms-file, not both".into());
+	}
+	if options.resume && options.checkpoint.is_none() {
+		return Err("--resume requires --checkpoint".into());
+	}
+	if options.jobs == 0 {
+		return Err("--jobs must be a positive integer".into());
+	}
+	if options.samples_limit == 0 {
+		return Err("--samples must be a positive integer".into());
+	}
+	audit(Path::new(rocks), options)
 }
 
-pub fn audit(
-	rocks_path: &Path,
-	room_filter: Option<&str>,
-	samples_limit: usize,
-	suspects_path: Option<&str>,
-) -> AuditResult<()> {
+fn audit(rocks_path: &Path, options: AuditCliOptions) -> AuditResult<()> {
 	let started = Instant::now();
-	let mut options = Options::default();
-	options.create_if_missing(false);
-	options.set_track_and_verify_wals_in_manifest(true);
-	let names = DB::list_cf(&options, rocks_path)?;
-	let db = SecondaryDb::open(&options, rocks_path, &names)?;
-	let report = audit_database(&db, room_filter, samples_limit, suspects_path)?;
+	let selected_rooms: Option<HashSet<String>> = match &options.rooms_file {
+		| Some(path) => Some(read_rooms_file(Path::new(path))?.into_iter().collect()),
+		| None => None,
+	};
+	let mut db_options = Options::default();
+	db_options.create_if_missing(false);
+	db_options.set_track_and_verify_wals_in_manifest(true);
+	let names = DB::list_cf(&db_options, rocks_path)?;
+	let db = SecondaryDb::open(&db_options, rocks_path, &names)?;
+	let checkpoint = options.checkpoint.as_deref().map(Path::new);
+	let config = AuditConfig {
+		room_filter: options.room_filter.as_deref(),
+		selected_rooms: selected_rooms.as_ref(),
+		samples_limit: options.samples_limit,
+		suspects_path: options.suspects_path.as_deref(),
+		jobs: options.jobs,
+		checkpoint,
+		resume: options.resume,
+	};
+	let report = audit_database_config(&db, &config)?;
 	report.print(started.elapsed());
 	Ok(())
 }
 
+#[cfg(test)]
 fn audit_database(
 	db: &DB,
 	room_filter: Option<&str>,
 	samples_limit: usize,
 	suspects_path: Option<&str>,
 ) -> AuditResult<Report> {
+	audit_database_config(db, &AuditConfig {
+		room_filter,
+		selected_rooms: None,
+		samples_limit,
+		suspects_path,
+		jobs: 1,
+		checkpoint: None,
+		resume: false,
+	})
+}
+
+fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Report> {
+	if config.jobs == 0 {
+		return Err("--jobs must be a positive integer".into());
+	}
+	if config.resume && config.checkpoint.is_none() {
+		return Err("--resume requires --checkpoint".into());
+	}
+	let index_start = Instant::now();
 	let maps = load_snapshot_maps(db)?;
-	let suspects = match suspects_path {
-		| Some(path) =>
-			Some(BufWriter::new(File::create(path).map_err(|error| {
-				format!("cannot create suspect output {path}: {error}")
-			})?)),
+	let snapshot_index = index_start.elapsed();
+	let suspects = match config.suspects_path {
+		| Some(path) => Some(BufWriter::new(
+			File::create(path)
+				.map_err(|error| format!("cannot create suspect output {path}: {error}"))?,
+		)),
 		| None => None,
 	};
-	let mut report = Report::new(samples_limit, suspects);
+	let mut report = Report::new(config.samples_limit, suspects, snapshot_index);
 	report.inventory_errors = maps.inventory_errors;
 
-	let mut short_rooms: Vec<u64> = maps.timeline.keys().copied().collect();
+	let mut short_rooms: Vec<u64> = maps
+		.timeline
+		.iter()
+		.filter(|(_, ids)| !ids.is_empty())
+		.map(|(short_room, _)| *short_room)
+		.collect();
 	short_rooms.sort_unstable();
-	for short_room in short_rooms {
-		let room_id = maps
-			.short_room_to_room
-			.get(&short_room)
-			.cloned()
-			.unwrap_or_else(|| format!("!unknown-{short_room:016x}"));
-		if room_filter.is_some_and(|wanted| wanted != room_id) {
-			continue;
+	short_rooms.retain(|&short_room| {
+		let room_id_owned;
+		let room_id = match maps.short_room_to_room.get(&short_room) {
+			| Some(room_id) => room_id.as_str(),
+			| None => {
+				room_id_owned = format!("!unknown-{short_room:016x}");
+				room_id_owned.as_str()
+			},
+		};
+		config.room_filter.is_none_or(|wanted| wanted == room_id)
+			&& config
+				.selected_rooms
+				.is_none_or(|selected| selected.contains(room_id))
+	});
+
+	let mut results: HashMap<u64, RoomResult> = HashMap::new();
+	let mut checkpoint = match config.checkpoint {
+		| Some(path) => {
+			let (checkpoint, loaded) = Checkpoint::open(path, config.resume)?;
+			for (short_room, room) in loaded {
+				if !short_rooms.contains(&short_room) {
+					continue;
+				}
+				if let Some(expected) = maps.short_room_to_room.get(&short_room)
+					&& expected != &room.stats.room_id
+				{
+					return Err(format!(
+						"checkpoint room {} does not match snapshot room {expected} for \
+						 {short_room:016x}",
+						room.stats.room_id
+					)
+					.into());
+				}
+				results.insert(short_room, room);
+			}
+			Some(checkpoint)
+		},
+		| None => None,
+	};
+
+	let mut schedule: Vec<(u64, usize)> = short_rooms
+		.iter()
+		.filter(|short_room| !results.contains_key(short_room))
+		.map(|&short_room| (short_room, maps.timeline.get(&short_room).map_or(0, HashSet::len)))
+		.collect();
+	schedule.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+	let mut first_error: Option<String> = None;
+	if !schedule.is_empty() {
+		let worker_count = config.jobs.min(schedule.len()).max(1);
+		let next = AtomicUsize::new(0);
+		let stop = AtomicBool::new(false);
+		let (sender, receiver) = mpsc::channel();
+		let maps = &maps;
+		std::thread::scope(|scope| {
+			for _ in 0..worker_count {
+				let sender = sender.clone();
+				let next = &next;
+				let stop = &stop;
+				let schedule = &schedule;
+				scope.spawn(move || {
+					loop {
+						if stop.load(Ordering::Relaxed) {
+							break;
+						}
+						let index = next.fetch_add(1, Ordering::Relaxed);
+						let Some(&(short_room, _)) = schedule.get(index) else {
+							break;
+						};
+						let outcome = audit_room(db, maps, short_room, config.samples_limit)
+							.map_err(|error| {
+								format!("room audit failed for {short_room:016x}: {error}")
+							});
+						if outcome.is_err() {
+							stop.store(true, Ordering::Relaxed);
+						}
+						if sender.send((short_room, outcome)).is_err() {
+							break;
+						}
+					}
+				});
+			}
+			drop(sender);
+			for (short_room, outcome) in receiver {
+				match outcome {
+					| Ok(room) => {
+						if first_error.is_none()
+							&& let Some(checkpoint) = &mut checkpoint
+							&& let Err(error) = checkpoint.append(&room)
+						{
+							first_error = Some(error.to_string());
+							stop.store(true, Ordering::Relaxed);
+						}
+						results.insert(short_room, room);
+					},
+					| Err(error) => {
+						if first_error.is_none() {
+							first_error = Some(error);
+						}
+						stop.store(true, Ordering::Relaxed);
+					},
+				}
+			}
+		});
+	}
+	if let Some(error) = first_error {
+		return Err(error.into());
+	}
+
+	let mut ordered_rooms: Vec<u64> = results.keys().copied().collect();
+	ordered_rooms.sort_unstable();
+	for short_room in ordered_rooms {
+		if let Some(room) = results.remove(&short_room) {
+			report.merge_room(room);
 		}
-		audit_room(db, &maps, short_room, &mut report)?;
 	}
 	if let Some(error) = report.suspects_error.take() {
 		return Err(error.into());
@@ -1395,7 +2346,10 @@ fn audit_database(
 mod tests {
 	use rust_rocksdb::{DB, Options};
 
-	use super::{Category, audit_database};
+	use super::{
+		AuditConfig, Category, Report, audit_database, audit_database_config, load_raw_pdus,
+		parse_checkpoint_room, read_rooms_file,
+	};
 
 	fn state_diff(parent: u64, added: &[(u64, u64)], removed: &[(u64, u64)]) -> Vec<u8> {
 		let mut out = parent.to_be_bytes().to_vec();
@@ -1413,6 +2367,16 @@ mod tests {
 		out
 	}
 
+	struct TestPdu<'a> {
+		id: &'a str,
+		kind: &'a str,
+		state_key: Option<&'a str>,
+		content: &'a str,
+		prev: &'a [&'a str],
+		auth: &'a [&'a str],
+		depth: u64,
+	}
+
 	fn pdu(
 		id: &str,
 		kind: &str,
@@ -1422,28 +2386,50 @@ mod tests {
 		auth: &[&str],
 		depth: u64,
 	) -> String {
-		let state_key = state_key
+		pdu_in_room(
+			"!room:test",
+			&TestPdu {
+				id,
+				kind,
+				state_key,
+				content,
+				prev,
+				auth,
+				depth,
+			},
+		)
+	}
+
+	fn pdu_in_room(room_id: &str, pdu: &TestPdu<'_>) -> String {
+		let state_key = pdu
+			.state_key
 			.map(|key| format!(r#","state_key":"{key}""#))
 			.unwrap_or_default();
-		let prev = prev
+		let prev = pdu
+			.prev
 			.iter()
 			.map(|id| format!("\"{id}\""))
 			.collect::<Vec<_>>()
 			.join(",");
-		let auth = auth
+		let auth = pdu
+			.auth
 			.iter()
 			.map(|id| format!("\"{id}\""))
 			.collect::<Vec<_>>()
 			.join(",");
+		let id = pdu.id;
+		let kind = pdu.kind;
+		let content = pdu.content;
+		let depth = pdu.depth;
 		format!(
-			r#"{{"room_id":"!room:test","event_id":"{id}","sender":"@alice:test","type":"{kind}"{state_key},"content":{content},"prev_events":[{prev}],"auth_events":[{auth}],"depth":{depth},"origin_server_ts":100}}"#
+			r#"{{"room_id":"{room_id}","event_id":"{id}","sender":"@alice:test","type":"{kind}"{state_key},"content":{content},"prev_events":[{prev}],"auth_events":[{auth}],"depth":{depth},"origin_server_ts":100}}"#
 		)
 	}
 
 	#[test]
 	fn compares_legacy_state_before_event_and_classifies_associations() {
-		let dir = std::env::temp_dir()
-			.join(format!("conduwuit-legacy-audit-{}", std::process::id()));
+		let dir =
+			std::env::temp_dir().join(format!("conduwuit-legacy-audit-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		let cfs = [
@@ -1466,40 +2452,107 @@ mod tests {
 
 		let room = "!room:test";
 		let short_room = 1_u64.to_be_bytes();
-		db.put_cf(cf("roomid_shortroomid"), room, short_room).unwrap();
+		db.put_cf(cf("roomid_shortroomid"), room, short_room)
+			.unwrap();
 		db.put_cf(cf("roomid_roomversion"), room, b"11").unwrap();
 
 		let events = [
-			("$create:test", "m.room.create", Some(""), r#"{"creator":"@alice:test","room_version":"11"}"#, vec![], vec![], 1_u64, 1_u64),
-			("$join:test", "m.room.member", Some("@alice:test"), r#"{"membership":"join"}"#, vec!["$create:test"], vec!["$create:test"], 2, 2),
-			("$pl:test", "m.room.power_levels", Some(""), r#"{"users":{"@alice:test":100}}"#, vec!["$join:test"], vec!["$create:test","$join:test"], 3, 3),
-			("$msg:test", "m.room.message", None, r#"{"body":"hi"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test"], 4, 4),
-			("$topic:test", "m.room.topic", Some(""), r#"{"topic":"x"}"#, vec!["$msg:test"], vec!["$create:test","$pl:test"], 5, 5),
-			("$after:test", "m.room.message", None, r#"{"body":"bye"}"#, vec!["$topic:test"], vec!["$create:test","$pl:test"], 6, 6),
-			("$topic2:test", "m.room.topic", Some(""), r#"{"topic":"y"}"#, vec!["$after:test"], vec!["$create:test","$pl:test"], 7, 7),
-			("$after2:test", "m.room.message", None, r#"{"body":"last"}"#, vec!["$topic2:test"], vec!["$create:test","$pl:test"], 8, 8),
+			(
+				"$create:test",
+				"m.room.create",
+				Some(""),
+				r#"{"creator":"@alice:test","room_version":"11"}"#,
+				vec![],
+				vec![],
+				1_u64,
+				1_u64,
+			),
+			(
+				"$join:test",
+				"m.room.member",
+				Some("@alice:test"),
+				r#"{"membership":"join"}"#,
+				vec!["$create:test"],
+				vec!["$create:test"],
+				2,
+				2,
+			),
+			(
+				"$pl:test",
+				"m.room.power_levels",
+				Some(""),
+				r#"{"users":{"@alice:test":100}}"#,
+				vec!["$join:test"],
+				vec!["$create:test", "$join:test"],
+				3,
+				3,
+			),
+			(
+				"$msg:test",
+				"m.room.message",
+				None,
+				r#"{"body":"hi"}"#,
+				vec!["$pl:test"],
+				vec!["$create:test", "$pl:test"],
+				4,
+				4,
+			),
+			(
+				"$topic:test",
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"x"}"#,
+				vec!["$msg:test"],
+				vec!["$create:test", "$pl:test"],
+				5,
+				5,
+			),
+			(
+				"$after:test",
+				"m.room.message",
+				None,
+				r#"{"body":"bye"}"#,
+				vec!["$topic:test"],
+				vec!["$create:test", "$pl:test"],
+				6,
+				6,
+			),
+			(
+				"$topic2:test",
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"y"}"#,
+				vec!["$after:test"],
+				vec!["$create:test", "$pl:test"],
+				7,
+				7,
+			),
+			(
+				"$after2:test",
+				"m.room.message",
+				None,
+				r#"{"body":"last"}"#,
+				vec!["$topic2:test"],
+				vec!["$create:test", "$pl:test"],
+				8,
+				8,
+			),
 		];
 		for (index, (id, kind, state_key, content, prev, auth, depth, short_event)) in
 			events.iter().enumerate()
 		{
 			let json = pdu(id, kind, *state_key, content, prev, auth, *depth);
-			db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes()).unwrap();
-			db.put_cf(
-				cf("shorteventid_eventid"),
-				short_event.to_be_bytes(),
-				id.as_bytes(),
-			)
-			.unwrap();
-			db.put_cf(
-				cf("eventid_shorteventid"),
-				id.as_bytes(),
-				short_event.to_be_bytes(),
-			)
-			.unwrap();
+			db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes())
+				.unwrap();
+			db.put_cf(cf("shorteventid_eventid"), short_event.to_be_bytes(), id.as_bytes())
+				.unwrap();
+			db.put_cf(cf("eventid_shorteventid"), id.as_bytes(), short_event.to_be_bytes())
+				.unwrap();
 			let mut key = [0_u8; 16];
 			key[..8].copy_from_slice(&short_room);
 			key[8..].copy_from_slice(&(u64::try_from(index + 1).unwrap()).to_be_bytes());
-			db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes()).unwrap();
+			db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes())
+				.unwrap();
 		}
 
 		// Short state-key mappings: create=10, join=20, power_levels=30, topic=40.
@@ -1524,26 +2577,16 @@ mod tests {
 			(50, state_diff(40, &[(40, 7)], &[(40, 5)])),
 		];
 		for (hash, value) in diffs {
-			db.put_cf(
-				cf("shortstatehash_statediff"),
-				hash.to_be_bytes(),
-				value,
-			)
-			.unwrap();
+			db.put_cf(cf("shortstatehash_statediff"), hash.to_be_bytes(), value)
+				.unwrap();
 		}
 
 		// Associations store the state *before* each event. create has none;
 		// power_levels deliberately points at the wrong pre-state; msg points
 		// at a missing diff; topic and after point at their true pre-states.
-		for (short_event, state_hash) in [
-			(2_u64, 10_u64),
-			(3, 10),
-			(4, 999),
-			(5, 30),
-			(6, 40),
-			(7, 40),
-			(8, 50),
-		] {
+		for (short_event, state_hash) in
+			[(2_u64, 10_u64), (3, 10), (4, 999), (5, 30), (6, 40), (7, 40), (8, 50)]
+		{
 			db.put_cf(
 				cf("shorteventid_shortstatehash"),
 				short_event.to_be_bytes(),
@@ -1555,7 +2598,10 @@ mod tests {
 		let report = audit_database(&db, None, 10, None).unwrap();
 		assert_eq!(report.rooms, 1);
 		assert_eq!(report.timeline_events, 8);
-		assert_eq!(report.verified, 5, "join, topic, after, topic2, after2 use the true pre-state");
+		assert_eq!(
+			report.verified, 5,
+			"join, topic, after, topic2, after2 use the true pre-state"
+		);
 		assert_eq!(report.mismatched, 1);
 		assert_eq!(report.missing_association, 1);
 		assert_eq!(report.unresolved_association, 1);
@@ -1575,8 +2621,22 @@ mod tests {
 		let merge = "$merge:test";
 		for (id, kind, key, prev, auth, depth) in [
 			(rejected, "m.room.power_levels", Some(""), vec![], vec!["$create:test"], 4),
-			(fork, "m.room.topic", Some(""), vec!["$msg:test"], vec!["$create:test", rejected], 5),
-			(merge, "m.room.message", None, vec!["$topic:test", fork], vec!["$create:test", "$pl:test"], 6),
+			(
+				fork,
+				"m.room.topic",
+				Some(""),
+				vec!["$msg:test"],
+				vec!["$create:test", rejected],
+				5,
+			),
+			(
+				merge,
+				"m.room.message",
+				None,
+				vec!["$topic:test", fork],
+				vec!["$create:test", "$pl:test"],
+				6,
+			),
 		] {
 			let json = pdu(id, kind, key, "{}", &prev, &auth, depth);
 			db.put_cf(cf("eventid_pdu"), id, json).unwrap();
@@ -1585,16 +2645,20 @@ mod tests {
 			let key = [short_room, count.to_be_bytes()].concat();
 			db.put_cf(cf("room_pducount_eventid"), key, id).unwrap();
 		}
-		db.put_cf(cf("eventid_rejections"), rejected, b"auth_check_failed").unwrap();
+		db.put_cf(cf("eventid_rejections"), rejected, b"auth_check_failed")
+			.unwrap();
 		let report = audit_database(&db, None, 10, None).unwrap();
-		assert!(report.samples[&Category::Unverifiable].iter().any(|sample| {
-			sample.event_id == merge && sample.detail.contains("fork replay failed")
-		}));
+		assert!(
+			report.samples[&Category::Unverifiable]
+				.iter()
+				.any(|sample| {
+					sample.event_id == merge && sample.detail.contains("fork replay failed")
+				})
+		);
 
 		drop(db);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
-
 
 	#[test]
 	fn rejected_auth_chain_event_prevents_verifying_fork_merge() {
@@ -1622,7 +2686,8 @@ mod tests {
 
 		let room = "!room:test";
 		let short_room = 1_u64.to_be_bytes();
-		db.put_cf(cf("roomid_shortroomid"), room, short_room).unwrap();
+		db.put_cf(cf("roomid_shortroomid"), room, short_room)
+			.unwrap();
 		db.put_cf(cf("roomid_roomversion"), room, b"11").unwrap();
 		for (short, value) in [
 			(10_u64, b"m.room.create\xff".as_slice()),
@@ -1635,19 +2700,83 @@ mod tests {
 		}
 
 		let events = [
-			("$create:test", "m.room.create", Some(""), r#"{"creator":"@alice:test","room_version":"11"}"#, vec![], vec![], 1_u64, 1_u64),
-			("$join:test", "m.room.member", Some("@alice:test"), r#"{"membership":"join"}"#, vec!["$create:test"], vec!["$create:test"], 2, 2),
-			("$pl:test", "m.room.power_levels", Some(""), r#"{"users":{"@alice:test":100}}"#, vec!["$join:test"], vec!["$create:test","$join:test"], 3, 3),
-			("$rejected:test", "m.room.message", None, r#"{"body":"bad"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test"], 4, 4),
-			("$branch1:test", "m.room.topic", Some(""), r#"{"topic":"one"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test","$rejected:test"], 5, 5),
-			("$branch2:test", "m.room.topic", Some(""), r#"{"topic":"two"}"#, vec!["$pl:test"], vec!["$create:test","$pl:test"], 5, 6),
-			("$merge:test", "m.room.message", None, r#"{"body":"merge"}"#, vec!["$branch1:test","$branch2:test"], vec!["$create:test","$pl:test"], 6, 7),
+			(
+				"$create:test",
+				"m.room.create",
+				Some(""),
+				r#"{"creator":"@alice:test","room_version":"11"}"#,
+				vec![],
+				vec![],
+				1_u64,
+				1_u64,
+			),
+			(
+				"$join:test",
+				"m.room.member",
+				Some("@alice:test"),
+				r#"{"membership":"join"}"#,
+				vec!["$create:test"],
+				vec!["$create:test"],
+				2,
+				2,
+			),
+			(
+				"$pl:test",
+				"m.room.power_levels",
+				Some(""),
+				r#"{"users":{"@alice:test":100}}"#,
+				vec!["$join:test"],
+				vec!["$create:test", "$join:test"],
+				3,
+				3,
+			),
+			(
+				"$rejected:test",
+				"m.room.message",
+				None,
+				r#"{"body":"bad"}"#,
+				vec!["$pl:test"],
+				vec!["$create:test", "$pl:test"],
+				4,
+				4,
+			),
+			(
+				"$branch1:test",
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"one"}"#,
+				vec!["$pl:test"],
+				vec!["$create:test", "$pl:test", "$rejected:test"],
+				5,
+				5,
+			),
+			(
+				"$branch2:test",
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"two"}"#,
+				vec!["$pl:test"],
+				vec!["$create:test", "$pl:test"],
+				5,
+				6,
+			),
+			(
+				"$merge:test",
+				"m.room.message",
+				None,
+				r#"{"body":"merge"}"#,
+				vec!["$branch1:test", "$branch2:test"],
+				vec!["$create:test", "$pl:test"],
+				6,
+				7,
+			),
 		];
 		for (index, (id, kind, state_key, content, prev, auth, depth, short_event)) in
 			events.iter().enumerate()
 		{
 			let json = pdu(id, kind, *state_key, content, prev, auth, *depth);
-			db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes()).unwrap();
+			db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes())
+				.unwrap();
 			db.put_cf(cf("shorteventid_eventid"), short_event.to_be_bytes(), id.as_bytes())
 				.unwrap();
 			db.put_cf(cf("eventid_shorteventid"), id.as_bytes(), short_event.to_be_bytes())
@@ -1655,9 +2784,11 @@ mod tests {
 			let mut key = [0_u8; 16];
 			key[..8].copy_from_slice(&short_room);
 			key[8..].copy_from_slice(&(u64::try_from(index + 1).unwrap()).to_be_bytes());
-			db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes()).unwrap();
+			db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes())
+				.unwrap();
 		}
-		db.put_cf(cf("eventid_rejections"), b"$rejected:test", b"auth").unwrap();
+		db.put_cf(cf("eventid_rejections"), b"$rejected:test", b"auth")
+			.unwrap();
 		db.put_cf(
 			cf("shortstatehash_statediff"),
 			10_u64.to_be_bytes(),
@@ -1669,11 +2800,392 @@ mod tests {
 		assert_eq!(report.unauthorized, 1);
 		let unverifiable = &report.samples[&Category::Unverifiable];
 		assert!(
-			unverifiable.iter().any(|sample| sample.event_id == "$merge:test"),
+			unverifiable
+				.iter()
+				.any(|sample| sample.event_id == "$merge:test"),
 			"merge depending on rejected auth-chain event must be unverifiable"
 		);
 
 		drop(db);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	fn assert_reports_match(left: &Report, right: &Report) {
+		assert_eq!(left.rooms, right.rooms);
+		assert_eq!(left.timeline_events, right.timeline_events);
+		assert_eq!(left.inventory_errors, right.inventory_errors);
+		assert_eq!(left.verified, right.verified);
+		assert_eq!(left.mismatched, right.mismatched);
+		assert_eq!(left.missing_association, right.missing_association);
+		assert_eq!(left.unresolved_association, right.unresolved_association);
+		assert_eq!(left.unauthorized, right.unauthorized);
+		assert_eq!(left.unverifiable, right.unverifiable);
+		assert_eq!(left.cycle_rooms, right.cycle_rooms);
+		assert_eq!(left.room_rows, right.room_rows);
+		assert_eq!(left.samples, right.samples);
+		assert_eq!(left.metrics.forks_total, right.metrics.forks_total);
+		assert_eq!(left.metrics.forks_identical, right.metrics.forks_identical);
+		assert_eq!(left.metrics.forks_divergent, right.metrics.forks_divergent);
+		assert_eq!(left.metrics.forks_reused_parent, right.metrics.forks_reused_parent);
+		assert_eq!(left.metrics.auth_context_cache_hits, right.metrics.auth_context_cache_hits);
+		assert_eq!(
+			left.metrics.auth_context_cache_misses,
+			right.metrics.auth_context_cache_misses
+		);
+		assert_eq!(left.metrics.legacy_digest_cache_hits, right.metrics.legacy_digest_cache_hits);
+		assert_eq!(
+			left.metrics.legacy_digest_cache_misses,
+			right.metrics.legacy_digest_cache_misses
+		);
+		assert_eq!(left.metrics.peak_live_replay_nodes, right.metrics.peak_live_replay_nodes);
+	}
+
+	#[test]
+	fn batched_parallel_and_resumed_audit_match_serial_classifications() {
+		use std::{collections::HashSet, fs::OpenOptions, io::Write as _};
+
+		let base = std::env::temp_dir()
+			.join(format!("conduwuit-legacy-audit-batch-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&base);
+		let dir = base.join("db");
+		std::fs::create_dir_all(&dir).unwrap();
+		let cfs = [
+			"roomid_shortroomid",
+			"roomid_roomversion",
+			"room_pducount_eventid",
+			"eventid_pdu",
+			"eventid_shorteventid",
+			"shorteventid_eventid",
+			"shortstatekey_statekey",
+			"shorteventid_shortstatehash",
+			"shortstatehash_statediff",
+			"eventid_rejections",
+		];
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &dir, cfs).unwrap();
+		let cf = |name: &str| db.cf_handle(name).unwrap();
+
+		for (short, value) in [
+			(10_u64, b"m.room.create\xff".as_slice()),
+			(20, b"m.room.member\xff@alice:test".as_slice()),
+			(30, b"m.room.power_levels\xff".as_slice()),
+			(40, b"m.room.topic\xff".as_slice()),
+		] {
+			db.put_cf(cf("shortstatekey_statekey"), short.to_be_bytes(), value)
+				.unwrap();
+		}
+
+		let add_room = |room_id: &str,
+		                short_room: u64,
+		                prefix: &str,
+		                base_hash: u64,
+		                short_base: u64| {
+			db.put_cf(cf("roomid_shortroomid"), room_id, short_room.to_be_bytes())
+				.unwrap();
+			db.put_cf(cf("roomid_roomversion"), room_id, b"11").unwrap();
+			let id = |suffix: &str| format!("${prefix}_{suffix}:test");
+			let create = id("create");
+			let join = id("join");
+			let power = id("power");
+			let message1 = id("message1");
+			let message2 = id("message2");
+			let merge = id("merge");
+			let topic = id("topic");
+			let events = [
+				(
+					create.as_str(),
+					"m.room.create",
+					Some(""),
+					r#"{"creator":"@alice:test","room_version":"11"}"#,
+					vec![],
+					vec![],
+					1_u64,
+					short_base,
+				),
+				(
+					join.as_str(),
+					"m.room.member",
+					Some("@alice:test"),
+					r#"{"membership":"join"}"#,
+					vec![create.as_str()],
+					vec![create.as_str()],
+					2,
+					short_base + 1,
+				),
+				(
+					power.as_str(),
+					"m.room.power_levels",
+					Some(""),
+					r#"{"users":{"@alice:test":100}}"#,
+					vec![join.as_str()],
+					vec![create.as_str(), join.as_str()],
+					3,
+					short_base + 2,
+				),
+				(
+					message1.as_str(),
+					"m.room.message",
+					None,
+					r#"{"body":"one"}"#,
+					vec![power.as_str()],
+					vec![create.as_str(), power.as_str()],
+					4,
+					short_base + 3,
+				),
+				(
+					message2.as_str(),
+					"m.room.message",
+					None,
+					r#"{"body":"two"}"#,
+					vec![power.as_str()],
+					vec![create.as_str(), power.as_str()],
+					4,
+					short_base + 4,
+				),
+				(
+					merge.as_str(),
+					"m.room.message",
+					None,
+					r#"{"body":"merge"}"#,
+					vec![message1.as_str(), message2.as_str()],
+					vec![create.as_str(), power.as_str()],
+					5,
+					short_base + 5,
+				),
+				(
+					topic.as_str(),
+					"m.room.topic",
+					Some(""),
+					r#"{"topic":"x"}"#,
+					vec![merge.as_str()],
+					vec![create.as_str(), power.as_str()],
+					6,
+					short_base + 6,
+				),
+			];
+			for (index, (id, kind, state_key, content, prev, auth, depth, short_event)) in
+				events.iter().enumerate()
+			{
+				let json = pdu_in_room(
+					room_id,
+					&TestPdu {
+						id,
+						kind,
+						state_key: *state_key,
+						content,
+						prev,
+						auth,
+						depth: *depth,
+					},
+				);
+				db.put_cf(cf("eventid_pdu"), id.as_bytes(), json.as_bytes())
+					.unwrap();
+				db.put_cf(cf("shorteventid_eventid"), short_event.to_be_bytes(), id.as_bytes())
+					.unwrap();
+				db.put_cf(cf("eventid_shorteventid"), id.as_bytes(), short_event.to_be_bytes())
+					.unwrap();
+				let mut key = [0_u8; 16];
+				key[..8].copy_from_slice(&short_room.to_be_bytes());
+				key[8..].copy_from_slice(&(u64::try_from(index + 1).unwrap()).to_be_bytes());
+				db.put_cf(cf("room_pducount_eventid"), key, id.as_bytes())
+					.unwrap();
+			}
+			let diffs = [
+				(base_hash + 1, state_diff(0, &[(10, short_base)], &[])),
+				(base_hash + 2, state_diff(base_hash + 1, &[(20, short_base + 1)], &[])),
+				(base_hash + 3, state_diff(base_hash + 2, &[(30, short_base + 2)], &[])),
+				(base_hash + 4, state_diff(base_hash + 3, &[(40, short_base + 6)], &[])),
+			];
+			for (hash, value) in diffs {
+				db.put_cf(cf("shortstatehash_statediff"), hash.to_be_bytes(), value)
+					.unwrap();
+			}
+			for (short_event, state_hash) in [
+				(short_base + 1, base_hash + 1),
+				(short_base + 2, base_hash + 2),
+				(short_base + 3, base_hash + 3),
+				(short_base + 4, base_hash + 3),
+				(short_base + 5, base_hash + 3),
+				(short_base + 6, base_hash + 2),
+			] {
+				db.put_cf(
+					cf("shorteventid_shortstatehash"),
+					short_event.to_be_bytes(),
+					state_hash.to_be_bytes(),
+				)
+				.unwrap();
+			}
+		};
+		add_room("!room-a:test", 1, "a", 1000, 100);
+		add_room("!room-b:test", 2, "b", 2000, 200);
+
+		let serial_suspects = base.join("serial-suspects.jsonl");
+		let parallel_suspects = base.join("parallel-suspects.jsonl");
+		let resume_suspects = base.join("resume-suspects.jsonl");
+		let resume_again_suspects = base.join("resume-again-suspects.jsonl");
+		let first_suspects = base.join("first-suspects.jsonl");
+		let checkpoint = base.join("progress.jsonl");
+
+		let serial = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: Some(serial_suspects.to_str().unwrap()),
+			jobs: 1,
+			checkpoint: None,
+			resume: false,
+		})
+		.unwrap();
+		assert_eq!(serial.rooms, 2);
+		assert_eq!(serial.timeline_events, 14);
+		assert_eq!(serial.verified, 10);
+		assert_eq!(serial.mismatched, 2);
+		assert_eq!(serial.missing_association, 2);
+		assert_eq!(serial.metrics.forks_total, 2);
+		assert_eq!(serial.metrics.forks_identical, 2);
+		assert_eq!(serial.metrics.forks_reused_parent, 2);
+		assert!(serial.metrics.peak_live_replay_nodes < serial.timeline_events);
+
+		let parallel = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: Some(parallel_suspects.to_str().unwrap()),
+			jobs: 4,
+			checkpoint: None,
+			resume: false,
+		})
+		.unwrap();
+		assert_reports_match(&serial, &parallel);
+		assert_eq!(
+			std::fs::read(&serial_suspects).unwrap(),
+			std::fs::read(&parallel_suspects).unwrap()
+		);
+
+		let selected: HashSet<String> = ["!room-a:test".to_owned()].into_iter().collect();
+		let partial = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: Some(&selected),
+			samples_limit: 10,
+			suspects_path: Some(first_suspects.to_str().unwrap()),
+			jobs: 2,
+			checkpoint: Some(&checkpoint),
+			resume: false,
+		})
+		.unwrap();
+		assert_eq!(partial.rooms, 1);
+		let mut file = OpenOptions::new().append(true).open(&checkpoint).unwrap();
+		file.write_all(b"{\"version\":1,\"short_room\":").unwrap();
+		drop(file);
+
+		let resumed = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: Some(resume_suspects.to_str().unwrap()),
+			jobs: 4,
+			checkpoint: Some(&checkpoint),
+			resume: true,
+		})
+		.unwrap();
+		assert_reports_match(&serial, &resumed);
+		assert_eq!(
+			std::fs::read(&serial_suspects).unwrap(),
+			std::fs::read(&resume_suspects).unwrap()
+		);
+		let lines = std::fs::read_to_string(&checkpoint)
+			.unwrap()
+			.lines()
+			.map(str::to_owned)
+			.collect::<Vec<_>>();
+		assert_eq!(lines.len(), 2);
+		for line in &lines {
+			parse_checkpoint_room(line).unwrap();
+		}
+
+		let resumed_again = audit_database_config(&db, &AuditConfig {
+			room_filter: None,
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: Some(resume_again_suspects.to_str().unwrap()),
+			jobs: 3,
+			checkpoint: Some(&checkpoint),
+			resume: true,
+		})
+		.unwrap();
+		assert_reports_match(&serial, &resumed_again);
+		assert_eq!(
+			std::fs::read(&serial_suspects).unwrap(),
+			std::fs::read(&resume_again_suspects).unwrap()
+		);
+		assert_eq!(
+			std::fs::read_to_string(&checkpoint)
+				.unwrap()
+				.lines()
+				.count(),
+			2
+		);
+
+		drop(db);
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn batched_pdu_load_preserves_fallback_precedence() {
+		let dir = std::env::temp_dir()
+			.join(format!("conduwuit-legacy-audit-pdu-batch-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let cfs = ["eventid_pdu", "eventid_pduid", "pduid_pdu", "eventid_outlierpdu"];
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &dir, cfs).unwrap();
+		let cf = |name: &str| db.cf_handle(name).unwrap();
+		db.put_cf(cf("eventid_pdu"), b"$primary", b"primary-body")
+			.unwrap();
+		db.put_cf(cf("eventid_outlierpdu"), b"$primary", b"outlier")
+			.unwrap();
+		db.put_cf(cf("eventid_pduid"), b"$mapped", b"pdu1").unwrap();
+		db.put_cf(cf("pduid_pdu"), b"pdu1", b"mapped-body").unwrap();
+		db.put_cf(cf("eventid_outlierpdu"), b"$mapped", b"outlier")
+			.unwrap();
+		db.put_cf(cf("eventid_pduid"), b"$fallback", b"missing-pdu")
+			.unwrap();
+		db.put_cf(cf("eventid_outlierpdu"), b"$fallback", b"outlier-body")
+			.unwrap();
+		db.put_cf(cf("eventid_outlierpdu"), b"$outlier", b"outlier-only")
+			.unwrap();
+
+		let ids = [
+			"$primary".to_owned(),
+			"$mapped".to_owned(),
+			"$fallback".to_owned(),
+			"$outlier".to_owned(),
+			"$missing".to_owned(),
+		];
+		let loaded = load_raw_pdus(&db, &ids).unwrap();
+		assert_eq!(loaded, vec![
+			Some(b"primary-body".to_vec()),
+			Some(b"mapped-body".to_vec()),
+			Some(b"outlier-body".to_vec()),
+			Some(b"outlier-only".to_vec()),
+			None,
+		]);
+
+		drop(db);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn rooms_file_skips_blank_and_comment_lines() {
+		let path = std::env::temp_dir()
+			.join(format!("conduwuit-legacy-audit-rooms-{}.txt", std::process::id()));
+		std::fs::write(&path, "# audit rooms\n\n!a:test\n  !b:test  \n").unwrap();
+		let rooms = read_rooms_file(&path).unwrap();
+		assert_eq!(rooms, vec!["!a:test".to_owned(), "!b:test".to_owned()]);
+		let _ = std::fs::remove_file(&path);
 	}
 }

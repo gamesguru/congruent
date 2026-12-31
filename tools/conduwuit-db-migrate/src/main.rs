@@ -96,7 +96,11 @@ fn usage() -> ! {
 	eprintln!("       conduwuit-db-migrate compact <metadata.redb>");
 	eprintln!("       conduwuit-db-migrate list <rocksdb>");
 	eprintln!("       conduwuit-db-migrate stats <rocksdb>");
-	eprintln!("       conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--samples <n>] [--suspects <jsonl>]");
+	eprintln!(
+		"       conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
+		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--checkpoint <jsonl> \
+		 [--resume]]"
+	);
 	std::process::exit(2);
 }
 

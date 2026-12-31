@@ -64,14 +64,22 @@ event, so the reader resolves each `shortstatehash_statediff` parent chain,
 replays authorized state from the event DAG (including state resolution at
 merges), and compares the replay's pre-event state with the stored association.
 It reports verified, mismatched, missing, unresolved, unauthorized and
-unverifiable events separately, supports `--room <room_id>`, `--samples <n>`,
-and can write every non-verified event to JSONL with `--suspects <path>`.
+unverifiable events separately, supports `--room <room_id>`, `--rooms-file
+<path>` (one room per line, ignoring blank lines and `#` comments),
+`--samples <n>`, and can write every non-verified event to JSONL with
+`--suspects <path>`. `--jobs <n>` runs rooms with bounded parallelism while
+sharing one snapshot index, `--checkpoint <jsonl>` records completed rooms,
+and `--resume` skips them (discarding only a truncated trailing checkpoint
+line). Output and suspect order remain deterministic by short room id.
 Unreadable timeline rows or event bodies are counted as inventory errors and
-do not abort the scan.
+do not abort the scan. The report includes phase timings and fork/cache
+counters for profiling.
 
 ```text
 cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
   audit-state /run/media/shane/shane4tb-ent/vps/wombatx/var/lib/conduwuit \
+  --rooms-file /tmp/wombatx-rooms.txt --jobs 4 \
+  --checkpoint /tmp/wombatx-state-progress.jsonl --resume \
   --samples 20 --suspects /tmp/wombatx-state-suspects.jsonl
 ```
 
