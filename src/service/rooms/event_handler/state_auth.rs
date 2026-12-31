@@ -943,6 +943,49 @@ mod tests {
 		PduEvent::from_id_val(&event_id, json, Some(&room_id)).unwrap()
 	}
 
+	fn with_auth_events(event: &PduEvent, auth_events: &[&str]) -> PduEvent {
+		let room_id = room_id!("!room:test.conduwuit.local");
+		let mut json = event.to_canonical_object();
+		let auth_events = auth_events
+			.iter()
+			.map(|event_id| format!(r#""{event_id}""#))
+			.collect::<Vec<_>>()
+			.join(",");
+		json.insert(
+			"auth_events".to_owned(),
+			codec::from_str(&format!("[{auth_events}]")).unwrap(),
+		);
+		PduEvent::from_id_val(&event.event_id, json, Some(&room_id)).unwrap()
+	}
+
+	fn merge_event(
+		template: &PduEvent,
+		prev_events: &[&PduEvent],
+		auth_events: &[&str],
+	) -> PduEvent {
+		let room_id = room_id!("!room:test.conduwuit.local");
+		let mut json = template.to_canonical_object();
+		let prev_events = prev_events
+			.iter()
+			.map(|event| format!(r#""{}""#, event.event_id))
+			.collect::<Vec<_>>()
+			.join(",");
+		let auth_events = auth_events
+			.iter()
+			.map(|event_id| format!(r#""{event_id}""#))
+			.collect::<Vec<_>>()
+			.join(",");
+		json.insert(
+			"prev_events".to_owned(),
+			codec::from_str(&format!("[{prev_events}]")).unwrap(),
+		);
+		json.insert(
+			"auth_events".to_owned(),
+			codec::from_str(&format!("[{auth_events}]")).unwrap(),
+		);
+		PduEvent::from_id_val(&template.event_id, json, Some(&room_id)).unwrap()
+	}
+
 	fn power(user: &str, more: &str) -> String {
 		format!(r#"{{"users":{{"{user}":100}}{more}}}"#)
 	}
@@ -2392,12 +2435,43 @@ mod tests {
 		let alice_user = slipstream::OwnedUserId::parse(ALICE).unwrap();
 		let local_server = slipstream::OwnedServerName::parse("test.conduwuit.local").unwrap();
 
+		let timeline = &services.rooms.timeline;
+		let c_count = timeline.get_pdu_count(&c.event_id).await.unwrap();
+		let alice_count = timeline.get_pdu_count(&alice.event_id).await.unwrap();
+		timeline
+			.prev_root_handle(&room, alice_count.saturating_add(1))
+			.await
+			.expect("timeline prev root is readable without a repair block");
+		timeline
+			.next_root_handle(&room, c_count)
+			.await
+			.expect("timeline next root is readable without a repair block");
+		timeline
+			.get_root_handle(&room, alice_count)
+			.await
+			.expect("timeline exact root is readable without a repair block");
+
 		services.rooms.state.mark_state_repair_blocked(&room);
 		assert!(
 			!services
 				.rooms
 				.state
 				.is_state_association_quarantined(&alice.event_id)
+		);
+		assert!(
+			timeline
+				.prev_root_handle(&room, alice_count.saturating_add(1))
+				.await
+				.is_err(),
+			"timeline prev root read must fail closed before event markers exist"
+		);
+		assert!(
+			timeline.next_root_handle(&room, c_count).await.is_err(),
+			"timeline next root read must fail closed before event markers exist"
+		);
+		assert!(
+			timeline.get_root_handle(&room, alice_count).await.is_err(),
+			"timeline root read must fail closed before event markers exist"
 		);
 		assert!(
 			!services
@@ -2457,6 +2531,18 @@ mod tests {
 				.user_can_see_event(&alice_user, &room, &alice.event_id)
 				.await
 		);
+		timeline
+			.prev_root_handle(&room, alice_count.saturating_add(1))
+			.await
+			.expect("timeline prev root is readable without a repair block");
+		timeline
+			.next_root_handle(&room, c_count)
+			.await
+			.expect("timeline next root is readable without a repair block");
+		timeline
+			.get_root_handle(&room, alice_count)
+			.await
+			.expect("timeline exact root is readable without a repair block");
 	}
 
 	/// An incomplete inventory fails closed and keeps the room block; only a
@@ -2516,5 +2602,294 @@ mod tests {
 			.ensure_room_state_rebuilt(&room)
 			.await
 			.expect("a complete pass clears the room block");
+	}
+
+	/// A merge whose branch state depends on an incomplete auth chain, and its
+	/// descendants, must be quarantined rather than certified or repaired.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_marks_incomplete_auth_chain_merges_unverifiable() {
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		for cycle in [false, true] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob =
+				&event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+
+			let branch1 = if cycle {
+				let branch2_id = "$branch2:test.conduwuit.local";
+				with_auth_events(
+					&event(
+						"branch1",
+						ALICE,
+						topic,
+						r#"{"topic":"one"}"#,
+						&[c, alice, first, rules],
+						Some(bob),
+					),
+					&[
+						c.event_id.as_str(),
+						alice.event_id.as_str(),
+						first.event_id.as_str(),
+						rules.event_id.as_str(),
+						branch2_id,
+					],
+				)
+			} else {
+				with_auth_events(
+					&event(
+						"branch1",
+						ALICE,
+						topic,
+						r#"{"topic":"one"}"#,
+						&[c, alice, first, rules],
+						Some(bob),
+					),
+					&[
+						c.event_id.as_str(),
+						alice.event_id.as_str(),
+						first.event_id.as_str(),
+						rules.event_id.as_str(),
+						"$missing:remote.conduwuit.local",
+					],
+				)
+			};
+			let branch2 = if cycle {
+				with_auth_events(
+					&event(
+						"branch2",
+						ALICE,
+						topic,
+						r#"{"topic":"two"}"#,
+						&[c, alice, first, rules],
+						Some(bob),
+					),
+					&[
+						c.event_id.as_str(),
+						alice.event_id.as_str(),
+						first.event_id.as_str(),
+						rules.event_id.as_str(),
+						branch1.event_id.as_str(),
+					],
+				)
+			} else {
+				event(
+					"branch2",
+					ALICE,
+					topic,
+					r#"{"topic":"two"}"#,
+					&[c, alice, first, rules],
+					Some(bob),
+				)
+			};
+			let merge_auth = [
+				c.event_id.as_str(),
+				alice.event_id.as_str(),
+				first.event_id.as_str(),
+				rules.event_id.as_str(),
+			];
+			let merge = merge_event(
+				&event(
+					"merge",
+					ALICE,
+					MESSAGE,
+					r#"{"body":"merge"}"#,
+					&[c, alice, first, rules],
+					Some(&branch1),
+				),
+				&[&branch1, &branch2],
+				&merge_auth,
+			);
+			let after = event(
+				"after_merge",
+				ALICE,
+				MESSAGE,
+				r#"{"body":"after"}"#,
+				&[c, alice, first, rules],
+				Some(&merge),
+			);
+			let all = [c, alice, first, rules, bob, &branch1, &branch2, &merge, &after];
+			store(&services, &all, Some(first)).await;
+			let stale = &[c, alice, first, rules, bob];
+			put_state(&services, &merge, stale).await;
+			put_state(&services, &after, stale).await;
+
+			let report = services
+				.rooms
+				.timeline
+				.repair_state_associations(&room)
+				.await
+				.unwrap();
+			assert_eq!(report.repaired, 0, "cycle={cycle}");
+			assert!(
+				services
+					.rooms
+					.state
+					.is_state_association_quarantined(&merge.event_id),
+				"cycle={cycle}: merge must be quarantined"
+			);
+			assert!(
+				services
+					.rooms
+					.state
+					.is_state_association_quarantined(&after.event_id),
+				"cycle={cycle}: merge descendant must be quarantined"
+			);
+			assert!(
+				report.audit.unverifiable_samples.contains(&merge.event_id),
+				"cycle={cycle}: merge must be unverifiable"
+			);
+			assert!(
+				report.audit.unverifiable_samples.contains(&after.event_id),
+				"cycle={cycle}: descendant must be unverifiable"
+			);
+		}
+	}
+
+	/// Rejected and soft-failed records used by fork resolution must make the
+	/// merge and its descendants unverifiable instead of trusting raw records.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_marks_merges_with_untrusted_records_unverifiable() {
+		use crate::rooms::pdu_metadata::{RejectionCode, SoftFailCode};
+
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		for soft_fail in [false, true] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob =
+				&event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+			let rejected_record = event(
+				"rejected_record",
+				ALICE,
+				topic,
+				r#"{"topic":"bad"}"#,
+				&[c, alice, first, rules],
+				Some(bob),
+			);
+			let branch1 = with_auth_events(
+				&event(
+					"branch1",
+					ALICE,
+					topic,
+					r#"{"topic":"one"}"#,
+					&[c, alice, first, rules],
+					Some(bob),
+				),
+				&[
+					c.event_id.as_str(),
+					alice.event_id.as_str(),
+					first.event_id.as_str(),
+					rules.event_id.as_str(),
+					rejected_record.event_id.as_str(),
+				],
+			);
+			let branch2 = event(
+				"branch2",
+				ALICE,
+				topic,
+				r#"{"topic":"two"}"#,
+				&[c, alice, first, rules],
+				Some(bob),
+			);
+			let merge_auth = [
+				c.event_id.as_str(),
+				alice.event_id.as_str(),
+				first.event_id.as_str(),
+				rules.event_id.as_str(),
+			];
+			let merge = merge_event(
+				&event(
+					"merge",
+					ALICE,
+					MESSAGE,
+					r#"{"body":"merge"}"#,
+					&[c, alice, first, rules],
+					Some(&branch1),
+				),
+				&[&branch1, &branch2],
+				&merge_auth,
+			);
+			let after = event(
+				"after_merge",
+				ALICE,
+				MESSAGE,
+				r#"{"body":"after"}"#,
+				&[c, alice, first, rules],
+				Some(&merge),
+			);
+			let all = [
+				c,
+				alice,
+				first,
+				rules,
+				bob,
+				&rejected_record,
+				&branch1,
+				&branch2,
+				&merge,
+				&after,
+			];
+			store(&services, &all, Some(first)).await;
+			if soft_fail {
+				services
+					.rooms
+					.pdu_metadata
+					.mark_event_soft_failed(&rejected_record.event_id, SoftFailCode::Manual)
+					.unwrap();
+			} else {
+				services
+					.rooms
+					.pdu_metadata
+					.mark_event_rejected(
+						&rejected_record.event_id,
+						RejectionCode::MissingAuthEvent.tag(),
+					)
+					.unwrap();
+			}
+			let stale = &[c, alice, first, rules, bob];
+			put_state(&services, &merge, stale).await;
+			put_state(&services, &after, stale).await;
+
+			let report = services
+				.rooms
+				.timeline
+				.repair_state_associations(&room)
+				.await
+				.unwrap();
+			assert_eq!(report.repaired, 0, "soft_fail={soft_fail}");
+			assert!(
+				services
+					.rooms
+					.state
+					.is_state_association_quarantined(&merge.event_id),
+				"soft_fail={soft_fail}: merge must be quarantined"
+			);
+			assert!(
+				services
+					.rooms
+					.state
+					.is_state_association_quarantined(&after.event_id),
+				"soft_fail={soft_fail}: merge descendant must be quarantined"
+			);
+			assert!(
+				report.audit.unverifiable_samples.contains(&merge.event_id),
+				"soft_fail={soft_fail}: merge must be unverifiable"
+			);
+			assert!(
+				report.audit.unverifiable_samples.contains(&after.event_id),
+				"soft_fail={soft_fail}: descendant must be unverifiable"
+			);
+		}
 	}
 }

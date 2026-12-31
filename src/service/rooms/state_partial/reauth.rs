@@ -478,6 +478,9 @@ impl Service {
 
 	/// The full state stored for `event_id`, if it has a snapshot.
 	async fn stored_state(&self, room_id: &RoomId, event_id: &EventId) -> Option<StateMap> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return None;
+		}
 		let shorteventid = self.services.short.get_shorteventid(event_id).await.ok()?;
 		let root = self
 			.services

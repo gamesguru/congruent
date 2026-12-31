@@ -807,6 +807,11 @@ impl Service {
 		room_id: &RoomId,
 		after: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short
@@ -834,6 +839,11 @@ impl Service {
 		room_id: &RoomId,
 		before: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short
@@ -857,6 +867,11 @@ impl Service {
 		room_id: &RoomId,
 		count: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short

@@ -288,9 +288,65 @@ struct RebuildCtx {
 	eid_to_idx: HashMap<OwnedEventId, u32>,
 	idx_to_eid: Vec<OwnedEventId>,
 	auth_chain_bitmaps: Vec<Bitmap>,
+	/// Whether an event's auth chain is incomplete because it references a
+	/// missing event or a cycle. Fork resolution must not certify a merge whose
+	/// auth context is incomplete or contains untrusted records.
+	auth_chain_incomplete: Vec<bool>,
 	/// State event PDUs indexed by the same u32 as eid_to_idx.
 	/// `None` for message events (never needed for resolution).
 	state_pdus: Vec<Option<rezzy::LeanEvent>>,
+}
+
+impl RebuildCtx {
+	fn auth_chain_contains_untrusted(&self, idx: u32, untrusted: &HashSet<OwnedEventId>) -> bool {
+		for auth_idx in &self.auth_chain_bitmaps[to_usize(idx)] {
+			let auth_usize = to_usize(auth_idx);
+			if self
+				.auth_chain_incomplete
+				.get(auth_usize)
+				.copied()
+				.unwrap_or(true)
+				|| untrusted.contains(&self.idx_to_eid[auth_usize])
+			{
+				return true;
+			}
+		}
+		false
+	}
+
+	/// Whether fork resolution for a merge depends on an incomplete auth chain
+	/// or on event records whose rejected/soft-failed status replay tracks
+	/// separately. Such a merge and its descendants must be unverifiable.
+	fn fork_resolution_untrusted(
+		&self,
+		merge_event_id: &OwnedEventId,
+		fork_states: &[&StateMap<OwnedEventId>],
+		untrusted: &HashSet<OwnedEventId>,
+	) -> bool {
+		let Some(&merge_idx) = self.eid_to_idx.get(merge_event_id) else {
+			return true;
+		};
+		if self.auth_chain_incomplete[to_usize(merge_idx)]
+			|| self.auth_chain_contains_untrusted(merge_idx, untrusted)
+		{
+			return true;
+		}
+
+		for map in fork_states {
+			for event_id in map.values() {
+				let Some(&idx) = self.eid_to_idx.get(event_id) else {
+					return true;
+				};
+				if self.auth_chain_incomplete[to_usize(idx)]
+					|| untrusted.contains(event_id)
+					|| self.auth_chain_contains_untrusted(idx, untrusted)
+				{
+					return true;
+				}
+			}
+		}
+		false
+	}
 }
 
 fn pdu_to_lean(pdu: &conduwuit::PduEvent, room_id: &RoomId) -> rezzy::LeanEvent {
@@ -336,7 +392,7 @@ impl super::Service {
 
 		// Phase 2b: Pre-compute auth chains bottom-up (iterative DFS)
 		eprintln!("[rebuild_state] Phase 2b: computing auth chains...");
-		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
 			Self::rebuild_auth_chains(&events_meta);
 		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
 
@@ -348,6 +404,7 @@ impl super::Service {
 			eid_to_idx,
 			idx_to_eid,
 			auth_chain_bitmaps,
+			auth_chain_incomplete,
 			state_pdus,
 		};
 
@@ -614,11 +671,33 @@ impl super::Service {
 		room_id: &RoomId,
 		collect_repair: bool,
 	) -> Result<ReplayData> {
-		let (events_meta, room_version, state_pdus, diagnostics) =
+		let (events_meta, room_version, mut state_pdus, diagnostics) =
 			self.rebuild_stream_events(room_id, true).await?;
+
+		// Replay tracks rejected and soft-failed events separately from the raw
+		// event records. Reflect those flags in the records used for fork
+		// resolution too, and keep the affected event IDs so a merge whose auth
+		// context uses one is treated as unverifiable.
+		let mut rejected_ids = HashSet::new();
+		let mut soft_failed_ids = HashSet::new();
+		for (i, (eid, ..)) in events_meta.iter().enumerate() {
+			let rejected = self.services.pdu_metadata.is_event_rejected(eid)?;
+			let soft_failed = self.services.pdu_metadata.is_event_soft_failed(eid)?;
+			if rejected {
+				rejected_ids.insert(eid.clone());
+			}
+			if soft_failed {
+				soft_failed_ids.insert(eid.clone());
+			}
+			if let Some(Some(lean)) = state_pdus.get_mut(i) {
+				lean.rejected = rejected;
+				lean.soft_fail = soft_failed;
+			}
+		}
+
 		let event_set: HashSet<OwnedEventId> =
 			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
-		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
 			Self::rebuild_auth_chains(&events_meta);
 
 		let ctx = RebuildCtx {
@@ -629,13 +708,14 @@ impl super::Service {
 			eid_to_idx,
 			idx_to_eid,
 			auth_chain_bitmaps,
+			auth_chain_incomplete,
 			state_pdus,
 		};
 
 		let mut lean_events: HashMap<String, rezzy::LeanEvent> =
 			HashMap::with_capacity(ctx.events_meta.len());
 		for (i, (eid, prev, auth, _state_key, depth)) in ctx.events_meta.iter().enumerate() {
-			let lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
+			let mut lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
 				lean_ev.clone()
 			} else {
 				rezzy::LeanEvent {
@@ -649,17 +729,13 @@ impl super::Service {
 					..Default::default()
 				}
 			};
+			lean.rejected = rejected_ids.contains(eid);
+			lean.soft_fail = soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
 
-		let mut rejected = HashSet::new();
-		for (eid, ..) in &ctx.events_meta {
-			if self.services.pdu_metadata.is_event_rejected(eid)?
-				|| self.services.pdu_metadata.is_event_soft_failed(eid)?
-			{
-				rejected.insert(eid.to_string());
-			}
-		}
+		let mut untrusted_fork_events: HashSet<OwnedEventId> =
+			rejected_ids.union(&soft_failed_ids).cloned().collect();
 
 		let empty_hash = rezzy::incremental::LtHash::default().digest();
 		let mut state_after: HashMap<OwnedEventId, rezzy::SharedState<String>> =
@@ -697,10 +773,10 @@ impl super::Service {
 				.iter()
 				.any(|parent| tainted.get(parent).copied().unwrap_or(true));
 
-			let state_before = if missing_parent || prev.is_empty() {
-				rezzy::SharedState::new()
+			let (state_before, untrusted_fork) = if missing_parent || prev.is_empty() {
+				(rezzy::SharedState::new(), false)
 			} else if prev.len() == 1 {
-				state_after.get(&prev[0]).cloned().unwrap_or_default()
+				(state_after.get(&prev[0]).cloned().unwrap_or_default(), false)
 			} else {
 				let fork_states: Vec<StateMap<OwnedEventId>> = prev
 					.iter()
@@ -708,8 +784,16 @@ impl super::Service {
 					.map(shared_to_state_map)
 					.collect();
 				let refs: Vec<&StateMap<OwnedEventId>> = fork_states.iter().collect();
-				let resolved = Self::resolve_fork_with_states(&ctx, &refs);
-				state_map_to_shared(resolved)
+				let untrusted = ctx.fork_resolution_untrusted(eid, &refs, &untrusted_fork_events);
+				// A merge whose fork resolution depends on an incomplete auth chain
+				// or rejected/soft-failed records is not trusted; do not let its
+				// output feed any later state association either.
+				let resolved = if untrusted {
+					StateMap::new()
+				} else {
+					Self::resolve_fork_with_states(&ctx, &refs)
+				};
+				(state_map_to_shared(resolved), untrusted)
 			};
 
 			let base_digest = if missing_parent || prev.is_empty() {
@@ -720,13 +804,13 @@ impl super::Service {
 				shared_state_digest(&state_before)
 			};
 
-			let auth_result = if missing_parent {
+			let auth_result = if missing_parent || untrusted_fork {
 				None
 			} else {
 				let event = lean_events
 					.get(eid.as_str())
 					.expect("every event has a LeanEvent");
-				if rejected.contains(eid.as_str()) {
+				if rejected_ids.contains(eid) || soft_failed_ids.contains(eid) {
 					Some(AuditAuthOutcome::Denied)
 				} else {
 					Some(audit_auth_check(event, &state_before, &lean_events, &ctx.room_version))
@@ -749,10 +833,13 @@ impl super::Service {
 			state_after.insert(eid.clone(), state_after_event);
 			digests.insert(eid.clone(), digest_after);
 
-			let event_tainted = missing_parent || prev_tainted || !allowed;
+			let event_tainted = missing_parent || prev_tainted || untrusted_fork || !allowed;
 			tainted.insert(eid.clone(), event_tainted);
+			if event_tainted {
+				untrusted_fork_events.insert(eid.clone());
+			}
 
-			if missing_parent || prev_tainted {
+			if missing_parent || prev_tainted || untrusted_fork {
 				report.unverifiable = report.unverifiable.saturating_add(1);
 				StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
 				outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
@@ -996,7 +1083,7 @@ impl super::Service {
 
 	fn rebuild_auth_chains(
 		events_meta: &[EventMeta],
-	) -> (HashMap<OwnedEventId, u32>, Vec<OwnedEventId>, Vec<Bitmap>) {
+	) -> (HashMap<OwnedEventId, u32>, Vec<OwnedEventId>, Vec<Bitmap>, Vec<bool>) {
 		let start = Instant::now();
 
 		// Pass 1: Index all events
@@ -1014,6 +1101,7 @@ impl super::Service {
 		// Uses an explicit stack instead of recursion (Rust has no TCO).
 		let n = events_meta.len();
 		let mut bitmaps: Vec<Option<Bitmap>> = vec![None; n];
+		let mut incomplete = vec![false; n];
 		let mut visiting = vec![false; n]; // Cycle detection
 
 		for i in 0..n {
@@ -1029,6 +1117,7 @@ impl super::Service {
 				// Read auth_events from metadata (index 2 in the tuple)
 				let auth_events = &events_meta[curr].2;
 				let mut all_resolved = true;
+				let mut cycle = false;
 				for auth_id in auth_events {
 					if let Some(&auth_idx) = eid_to_idx.get(auth_id) {
 						let auth_usize = to_usize(auth_idx);
@@ -1038,6 +1127,7 @@ impl super::Service {
 									"rebuild_state: auth chain cycle at {} -> {}",
 									idx_to_eid[curr], auth_id,
 								);
+								cycle = true;
 							} else {
 								stack.push(auth_usize);
 								all_resolved = false;
@@ -1048,16 +1138,24 @@ impl super::Service {
 
 				if all_resolved {
 					let mut chain = Bitmap::new();
+					let mut chain_incomplete = cycle;
 					for auth_id in auth_events {
-						if let Some(&auth_idx) = eid_to_idx.get(auth_id) {
-							let auth_usize = to_usize(auth_idx);
-							if let Some(resolved_chain) = &bitmaps[auth_usize] {
-								chain.insert(auth_idx);
-								chain |= resolved_chain;
-							}
+						match eid_to_idx.get(auth_id) {
+							| Some(&auth_idx) => {
+								let auth_usize = to_usize(auth_idx);
+								if let Some(resolved_chain) = &bitmaps[auth_usize] {
+									chain.insert(auth_idx);
+									chain |= resolved_chain;
+								} else {
+									chain_incomplete = true;
+								}
+								chain_incomplete |= incomplete[auth_usize];
+							},
+							| None => chain_incomplete = true,
 						}
 					}
 					bitmaps[curr] = Some(chain);
+					incomplete[curr] = chain_incomplete;
 					visiting[curr] = false;
 					stack.pop();
 				}
@@ -1069,11 +1167,12 @@ impl super::Service {
 			bitmaps.into_iter().map(Option::unwrap_or_default).collect();
 
 		debug!(
-			"rebuild_state: pre-computed {} auth chains in {:?}",
+			"rebuild_state: pre-computed {} auth chains ({} incomplete) in {:?}",
 			final_bitmaps.len(),
+			incomplete.iter().filter(|incomplete| **incomplete).count(),
 			start.elapsed(),
 		);
-		(eid_to_idx, idx_to_eid, final_bitmaps)
+		(eid_to_idx, idx_to_eid, final_bitmaps, incomplete)
 	}
 }
 
@@ -1963,7 +2062,7 @@ mod tests {
 					)
 				})
 				.collect();
-			let (eid_to_idx, idx_to_eid, auth_chain_bitmaps) =
+			let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
 				super::super::Service::rebuild_auth_chains(&events_meta);
 			let room_version = RoomVersionId::try_from(id).unwrap();
 			let ctx = RebuildCtx {
@@ -1974,6 +2073,7 @@ mod tests {
 				eid_to_idx,
 				idx_to_eid,
 				auth_chain_bitmaps,
+				auth_chain_incomplete,
 				state_pdus: events.into_iter().map(Some).collect(),
 			};
 			let states: Vec<StateMap<OwnedEventId>> =

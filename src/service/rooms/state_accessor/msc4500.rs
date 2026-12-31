@@ -476,6 +476,9 @@ pub async fn msc4500_resolution_inputs_digest(
 	cache: &mut InputCache,
 ) -> Option<String> {
 	let room_id = pdu.room_id_or_hash()?;
+	if self.services.state.is_state_repair_blocked(&room_id) {
+		return None;
+	}
 	let mut frontier: VecDeque<OwnedEventId> = VecDeque::new();
 	let mut seen: HashSet<OwnedEventId> = HashSet::new();
 
