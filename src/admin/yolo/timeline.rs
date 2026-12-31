@@ -128,6 +128,13 @@ pub(super) async fn audit_state(&self, room_id: OwnedRoomId, verbose: bool) -> R
 		report.unauthorized,
 		report.unverifiable,
 	);
+	if report.index_errors > 0 || report.malformed_entries > 0 {
+		let _ = writeln!(
+			output,
+			"Timeline inventory incomplete: {} index errors, {} malformed rows.",
+			report.index_errors, report.malformed_entries,
+		);
+	}
 	if let Some(error) = &report.replay_error {
 		let _ = writeln!(output, "Replay error: {error}");
 	}
@@ -143,6 +150,12 @@ pub(super) async fn audit_state(&self, room_id: OwnedRoomId, verbose: bool) -> R
 				for event_id in events {
 					let _ = writeln!(output, "  {event_id}");
 				}
+			}
+		}
+		if !report.reader_samples.is_empty() {
+			let _ = writeln!(output, "timeline reader (sample):");
+			for sample in &report.reader_samples {
+				let _ = writeln!(output, "  {sample}");
 			}
 		}
 	}

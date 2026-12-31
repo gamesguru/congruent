@@ -407,6 +407,46 @@ pub fn load_full_state_hamt(
 }
 
 #[implement(super::Service)]
+/// Materializes all state entries stored beneath a HAMT root without
+/// persisting any fallback room-version metadata.
+pub fn load_full_state_hamt_read_only(
+	&self,
+	room_id: &RoomId,
+	root_handle: &rezzy::hamt::RootHandle,
+) -> Result<StateMap<OwnedEventId>> {
+	let leaves = self.load_state_hamt_leaves(room_id, root_handle)?;
+	Ok(self
+		.parse_state_hamt_leaves_read_only(room_id, &leaves)?
+		.into_iter()
+		.collect())
+}
+
+#[implement(super::Service)]
+/// Parses raw leaves into typed `((event_type, state_key), event_id)` entries
+/// without writing fallback room-version metadata.
+pub fn parse_state_hamt_leaves_read_only(
+	&self,
+	room_id: &RoomId,
+	leaves: &[(StateHamtKey, StateHamtValue)],
+) -> Result<Vec<((StateEventType, StateKey), OwnedEventId)>> {
+	if leaves.is_empty() {
+		return Ok(Vec::new());
+	}
+	let room_version = self
+		.services
+		.short
+		.get_room_version_blocking_read_only(room_id)?;
+	leaves
+		.iter()
+		.map(|(key, value)| {
+			self.services
+				.state_hamt
+				.parse_entry_in(&room_version, key, value)
+		})
+		.collect()
+}
+
+#[implement(super::Service)]
 /// Parses raw leaves into typed `((event_type, state_key), event_id)` entries,
 /// in order.
 pub fn parse_state_hamt_leaves(

@@ -16,6 +16,7 @@ use slipstream::{
 	events::{StateEventType, TimelineEventType},
 };
 
+use super::data::TimelineReadDiagnostics;
 use crate::rooms::{
 	self,
 	state_hamt::{StateHamtKey, StateHamtValue, hamt_key},
@@ -48,10 +49,13 @@ pub struct StateAuditReport {
 	pub missing_roots: usize,
 	pub unauthorized: usize,
 	pub unverifiable: usize,
+	pub index_errors: usize,
+	pub malformed_entries: usize,
 	pub mismatched_samples: Vec<OwnedEventId>,
 	pub missing_root_samples: Vec<OwnedEventId>,
 	pub unauthorized_samples: Vec<OwnedEventId>,
 	pub unverifiable_samples: Vec<OwnedEventId>,
+	pub reader_samples: Vec<String>,
 	pub replay_error: Option<String>,
 }
 
@@ -81,21 +85,46 @@ impl rezzy::auth::StateProvider<String> for AuditStateProvider<'_> {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuditAuthOutcome {
+	Allowed,
+	Denied,
+	Unverifiable,
+}
+
 fn audit_auth_check(
 	event: &rezzy::LeanEvent<String>,
 	state: &rezzy::SharedState<String>,
 	events: &HashMap<String, rezzy::LeanEvent>,
 	room_version: &RoomVersionId,
-) -> bool {
+) -> AuditAuthOutcome {
+	if event.event_type != "m.room.create" {
+		let create_key = (rezzy::EventType::from("m.room.create".to_owned()), String::new());
+		if state.get(&create_key).is_none() {
+			return AuditAuthOutcome::Unverifiable;
+		}
+	}
 	let provider = AuditStateProvider { state, events };
 	let version = rooms::auth_adapter::to_state_res_version(room_version);
-	if is_msc3389(room_version) {
+	let result = if is_msc3389(room_version) {
 		rezzy::auth::check_auth_with_rules::<rezzy::unstable::msc3389::Msc3389, _>(
 			event, &provider, version, None,
 		)
-		.is_ok()
 	} else {
-		rezzy::auth::check_auth(event, &provider, version, None).is_ok()
+		rezzy::auth::check_auth(event, &provider, version, None)
+	};
+	match result {
+		| Ok(()) => AuditAuthOutcome::Allowed,
+		| Err(
+			rezzy::auth::AuthError::MissingAuthEvent(_)
+			| rezzy::auth::AuthError::MissingCreate
+			| rezzy::auth::AuthError::UnsupportedOverlays { .. },
+		) => AuditAuthOutcome::Unverifiable,
+		| Err(rezzy::auth::AuthError::InvalidSyntax(message))
+			if message.contains("resolver version is not admitted")
+				|| message.contains("missing m.room.create in room state") =>
+			AuditAuthOutcome::Unverifiable,
+		| Err(_) => AuditAuthOutcome::Denied,
 	}
 }
 
@@ -189,7 +218,7 @@ struct RebuildCtx {
 	state_pdus: Vec<Option<rezzy::LeanEvent>>,
 }
 
-fn pdu_to_lean(pdu: &conduwuit::PduEvent) -> rezzy::LeanEvent {
+fn pdu_to_lean(pdu: &conduwuit::PduEvent, room_id: &RoomId) -> rezzy::LeanEvent {
 	let content_val =
 		rezzy::JsonValue::parse(pdu.content.get()).expect("PDU content must be valid JSON");
 	let power_level = content_val
@@ -210,6 +239,7 @@ fn pdu_to_lean(pdu: &conduwuit::PduEvent) -> rezzy::LeanEvent {
 		prev_events: pdu.prev_events.iter().map(|id| format!("{id}")).collect(),
 		auth_events: pdu.auth_events.iter().map(|id| format!("{id}")).collect(),
 		depth: pdu.depth,
+		room_id: Some(rezzy::RoomId::new(room_id.as_str())),
 		..Default::default()
 	}
 }
@@ -222,7 +252,7 @@ impl super::Service {
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
-		let (events_meta, room_version, state_pdus) =
+		let (events_meta, room_version, state_pdus, _diagnostics) =
 			self.rebuild_stream_events(room_id, false).await?;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
@@ -282,7 +312,7 @@ impl super::Service {
 	/// replayed from the event's predecessors. This does not write room state,
 	/// roots, metadata, or relationship indexes.
 	pub async fn audit_state_associations(&self, room_id: &RoomId) -> Result<StateAuditReport> {
-		let (events_meta, room_version, state_pdus) =
+		let (events_meta, room_version, state_pdus, diagnostics) =
 			self.rebuild_stream_events(room_id, true).await?;
 		let event_set: HashSet<OwnedEventId> =
 			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
@@ -311,6 +341,7 @@ impl super::Service {
 					prev_events: prev.iter().map(|id| format!("{id}")).collect(),
 					auth_events: auth.iter().map(|id| format!("{id}")).collect(),
 					depth: *depth,
+					room_id: Some(rezzy::RoomId::new(room_id.as_str())),
 					rejected: false,
 					soft_fail: false,
 					..Default::default()
@@ -343,10 +374,13 @@ impl super::Service {
 			missing_roots: 0,
 			unauthorized: 0,
 			unverifiable: 0,
+			index_errors: diagnostics.index_errors,
+			malformed_entries: diagnostics.malformed_entries,
 			mismatched_samples: Vec::new(),
 			missing_root_samples: Vec::new(),
 			unauthorized_samples: Vec::new(),
 			unverifiable_samples: Vec::new(),
+			reader_samples: diagnostics.samples,
 			replay_error: timeline_has_cycle(&ctx.events_meta, &ctx.event_set)
 				.then(|| "predecessor graph contains a cycle".to_owned()),
 		};
@@ -387,13 +421,14 @@ impl super::Service {
 					.get(eid.as_str())
 					.expect("every event has a LeanEvent");
 				if rejected.contains(eid.as_str()) {
-					Some(false)
+					Some(AuditAuthOutcome::Denied)
 				} else {
 					Some(audit_auth_check(event, &state_before, &lean_events, &ctx.room_version))
 				}
 			};
 
-			let (state_after_event, digest_after) = if auth_result == Some(true)
+			let allowed = matches!(auth_result, Some(AuditAuthOutcome::Allowed));
+			let (state_after_event, digest_after) = if allowed
 				&& let Some((kind, key)) = state_key
 			{
 				let mut next = state_before;
@@ -406,7 +441,7 @@ impl super::Service {
 			state_after.insert(eid.clone(), state_after_event);
 			digests.insert(eid.clone(), digest_after);
 
-			let event_tainted = missing_parent || prev_tainted || auth_result != Some(true);
+			let event_tainted = missing_parent || prev_tainted || !allowed;
 			tainted.insert(eid.clone(), event_tainted);
 
 			if missing_parent || prev_tainted {
@@ -415,17 +450,17 @@ impl super::Service {
 				continue;
 			}
 			match auth_result {
-				| Some(false) => {
+				| Some(AuditAuthOutcome::Denied) => {
 					report.unauthorized = report.unauthorized.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.unauthorized_samples, eid);
 					continue;
 				},
-				| None => {
+				| Some(AuditAuthOutcome::Unverifiable) | None => {
 					report.unverifiable = report.unverifiable.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
 					continue;
 				},
-				| Some(true) => {},
+				| Some(AuditAuthOutcome::Allowed) => {},
 			}
 
 			let stored_root = match self
@@ -448,7 +483,7 @@ impl super::Service {
 			let Ok(stored_state) = self
 				.services
 				.state_accessor
-				.load_full_state_hamt(room_id, &stored_root)
+				.load_full_state_hamt_read_only(room_id, &stored_root)
 			else {
 				typed_unverifiable(&mut report, eid);
 				continue;
@@ -476,21 +511,46 @@ impl super::Service {
 		&self,
 		room_id: &RoomId,
 		read_only: bool,
-	) -> Result<(Vec<EventMeta>, RoomVersionId, Vec<Option<rezzy::LeanEvent>>)> {
+	) -> Result<(
+		Vec<EventMeta>,
+		RoomVersionId,
+		Vec<Option<rezzy::LeanEvent>>,
+		TimelineReadDiagnostics,
+	)> {
 		info!("rebuild_state: streaming events in topological order...");
 		let start = Instant::now();
 
-		let (entries, graph, _metadata_cache) = self.db.collect_reorder_entries(room_id).await?;
+		let (entries, graph, _metadata_cache, mut diagnostics) = if read_only {
+			self.db.collect_reorder_entries_read_only(room_id).await?
+		} else {
+			let (entries, graph, metadata_cache) =
+				self.db.collect_reorder_entries(room_id).await?;
+			(entries, graph, metadata_cache, TimelineReadDiagnostics::default())
+		};
 		let sorted = sort_timeline_events(&entries, &graph);
+		if sorted.len() != entries.len() {
+			diagnostics.record_index_error(&format!(
+				"timeline sorter returned {} of {} entries",
+				sorted.len(),
+				entries.len()
+			));
+		}
 
 		let mut events_meta: Vec<EventMeta> = Vec::new();
 		let mut state_pdus: Vec<Option<rezzy::LeanEvent>> = Vec::new();
-		let mut room_version = self
-			.services
-			.state
-			.get_room_version(room_id)
-			.await
-			.unwrap_or(RoomVersionId::V1);
+		let mut room_version = if read_only {
+			self.services
+				.short
+				.get_room_version_read_only(room_id)
+				.await
+				.unwrap_or(RoomVersionId::V1)
+		} else {
+			self.services
+				.state
+				.get_room_version(room_id)
+				.await
+				.unwrap_or(RoomVersionId::V1)
+		};
 
 		for eid in sorted {
 			let count = entries.get(&eid).map(|entry| entry.0);
@@ -576,7 +636,7 @@ impl super::Service {
 			// Keep state event PDUs for fork resolution; the read-only audit
 			// also needs full events to recheck authorization.
 			state_pdus.push(if is_state || read_only {
-				Some(pdu_to_lean(&pdu))
+				Some(pdu_to_lean(&pdu, room_id))
 			} else {
 				None
 			});
@@ -590,7 +650,7 @@ impl super::Service {
 			start.elapsed(),
 			room_version,
 		);
-		Ok((events_meta, room_version, state_pdus))
+		Ok((events_meta, room_version, state_pdus, diagnostics))
 	}
 
 	// ── Phase 2b: Pre-compute auth chains bottom-up ──
@@ -883,6 +943,7 @@ impl super::Service {
 					prev_events: prev.iter().map(|id| format!("{id}")).collect(),
 					auth_events: auth.iter().map(|id| format!("{id}")).collect(),
 					depth: *depth,
+					room_id: Some(rezzy::RoomId::new(room_id.as_str())),
 					rejected: false,
 					soft_fail: false,
 					..Default::default()

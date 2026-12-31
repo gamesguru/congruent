@@ -949,11 +949,21 @@ mod tests {
 
 	/// Stores events of a room, with `levels` as its power levels.
 	async fn store(services: &Services, events: &[&PduEvent], levels: Option<&PduEvent>) {
+		store_with_version(services, events, levels, &RoomVersionId::V6).await;
+	}
+
+	/// Stores events of a room with an explicit room version.
+	async fn store_with_version(
+		services: &Services,
+		events: &[&PduEvent],
+		levels: Option<&PduEvent>,
+		version: &RoomVersionId,
+	) {
 		let room = room_id!("!room:test.conduwuit.local");
 		services
 			.rooms
 			.short
-			.set_room_version(&room, &RoomVersionId::V6)
+			.set_room_version(&room, version)
 			.unwrap();
 		for event in events {
 			services
@@ -1060,6 +1070,19 @@ mod tests {
 	fn create() -> PduEvent {
 		let content = format!(r#"{{"creator":"{ALICE}","room_version":"6"}}"#);
 		event("create", ALICE, ("m.room.create", Some("")), &content, &[], None)
+	}
+
+	/// A non-create event with no predecessors, for testing missing auth context.
+	fn root_message(name: &str, sender: &str) -> PduEvent {
+		let room = room_id!("!room:test.conduwuit.local");
+		let event_id = EventId::parse(format!("${name}:test.conduwuit.local")).unwrap();
+		let json: CanonicalJsonObject = codec::from_str(&format!(
+			r#"{{"room_id":"{room}","sender":"{sender}","type":"m.room.message",
+			"content":{{"body":""}},"origin_server_ts":1,"depth":1,"prev_events":[],
+			"auth_events":[],"hashes":{{"sha256":""}},"signatures":{{}}}}"#
+		))
+		.unwrap();
+		PduEvent::from_id_val(&event_id, json, Some(&room)).unwrap()
 	}
 
 	/// The events before a hidden branch are unknown, so whoever hid it gets to tell
@@ -1827,5 +1850,139 @@ mod tests {
 			.unwrap();
 		assert_eq!(report.unverifiable, 1);
 		assert_eq!(report.unverifiable_samples, vec![gap.event_id.clone()]);
+	}
+	/// A valid room-version-11 room is authorized with the trusted audit room
+	/// context and is not downgraded to unauthorized.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_accepts_room_version_11() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let create_content = format!(r#"{{"creator":"{ALICE}","room_version":"11"}}"#);
+		let c = &event("create", ALICE, ("m.room.create", Some("")), &create_content, &[], None);
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let says = &event(
+			"says",
+			ALICE,
+			MESSAGE,
+			r#"{"body":""}"#,
+			&[c, alice, first, rules],
+			Some(rules),
+		);
+		store_with_version(
+			&services,
+			&[c, alice, first, rules, says],
+			Some(first),
+			&RoomVersionId::V11,
+		)
+		.await;
+		put_state(&services, c, &[c]).await;
+		put_state(&services, alice, &[c, alice]).await;
+		put_state(&services, first, &[c, alice, first]).await;
+		put_state(&services, rules, &[c, alice, first, rules]).await;
+		put_state(&services, says, &[c, alice, first, rules]).await;
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, 5);
+		assert_eq!(report.verified, 5);
+		assert_eq!(report.mismatched, 0);
+		assert_eq!(report.missing_roots, 0);
+		assert_eq!(report.unauthorized, 0);
+		assert_eq!(report.unverifiable, 0);
+		assert_eq!(report.index_errors, 0);
+		assert_eq!(report.malformed_entries, 0);
+	}
+
+	/// The audit must not allocate or rewrite short-ID mirrors or predecessor
+	/// cache entries while reading a room.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_does_not_write_short_id_or_predecessor_cache() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		let gap = &event("gap", ALICE, MESSAGE, r#"{"body":""}"#, &[c], None);
+		store(&services, &[c, gap], None).await;
+
+		let legacy_rooms = services.db.deprecated("roomid_shortroomid").unwrap();
+		legacy_rooms.remove(&room);
+		legacy_rooms.get(&room).await.unwrap_err();
+
+		let gap_short = services
+			.rooms
+			.short
+			.get_shorteventid(&gap.event_id)
+			.await
+			.unwrap();
+		let prev_map = &services.db["shorteventid_shortprevevents"];
+		prev_map.remove(&gap_short.to_be_bytes());
+		prev_map.get(&gap_short.to_be_bytes()).await.unwrap_err();
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, 2);
+		assert_eq!(report.unverifiable, 1);
+		assert_eq!(report.unverifiable_samples, vec![gap.event_id.clone()]);
+		legacy_rooms.get(&room).await.unwrap_err();
+		prev_map.get(&gap_short.to_be_bytes()).await.unwrap_err();
+	}
+
+	/// A missing authorization context is unverifiable, not a definite denial.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_reports_missing_auth_context_as_unverifiable() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let lonely = &root_message("lonely", ALICE);
+		store(&services, &[lonely], None).await;
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, 1);
+		assert_eq!(report.unauthorized, 0);
+		assert_eq!(report.unverifiable, 1);
+		assert_eq!(report.unverifiable_samples, vec![lonely.event_id.clone()]);
+	}
+
+	/// Malformed timeline rows are counted and reported instead of silently
+	/// omitted from the inventory.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_reports_malformed_timeline_rows() {
+		use conduwuit::matrix::pdu::{PduCount, PduId, RawPduId};
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		store(&services, &[c], None).await;
+		let shortroomid = services.rooms.short.get_or_create_shortroomid(&room).await;
+		let pdu_id: RawPduId = PduId {
+			shortroomid,
+			shorteventid: PduCount::Normal(123_456),
+		}
+		.into();
+		services.db["room_pducount_eventid"].insert(&pdu_id, b"not-an-event-id");
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, 1);
+		assert_eq!(report.malformed_entries, 1);
+		assert!(!report.reader_samples.is_empty());
 	}
 }

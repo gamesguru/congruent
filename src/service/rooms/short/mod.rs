@@ -716,6 +716,30 @@ pub async fn get_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
 	Ok(short)
 }
 
+/// Resolve a room short ID without allocating, migrating, or writing its
+/// legacy compatibility mirror.
+#[implement(Service)]
+pub async fn get_shortroomid_read_only(&self, room_id: &RoomId) -> Result<ShortRoomId> {
+	if let Some(short) = self
+		.shortids
+		.get_room(room_id.as_bytes())
+		.map_err(|e| short_error("room lookup", e))?
+	{
+		return Ok(short);
+	}
+	let legacy = self
+		.db
+		.legacy_roomid_shortroomid
+		.get(room_id)
+		.await
+		.ok()
+		.and_then(|v| v.deserialized().ok());
+	match legacy {
+		| Some(short) if short != 0 => Ok(short),
+		| _ => Err(not_found("short room id")),
+	}
+}
+
 /// Resolve or allocate a room short ID and update its legacy mirror.
 /// A readable legacy mapping is preserved when mtxdb has none. Legacy read or
 /// decoding failures are ignored.
@@ -857,6 +881,89 @@ pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> 
 		.await
 		.deserialized()?;
 	self.set_room_version(room_id, &version)?;
+	self.roomid_roomversion_cache
+		.insert(room_id.to_owned(), version.clone());
+	Ok(version)
+}
+
+/// Resolve the room version without persisting fallback values into mtxdb or
+/// the legacy map. Only the in-memory cache may be populated.
+#[implement(Service)]
+pub async fn get_room_version_read_only(&self, room_id: &RoomId) -> Result<RoomVersionId> {
+	if let Some(version) = self.roomid_roomversion_cache.get(&room_id.to_owned()) {
+		return Ok(version);
+	}
+
+	if let Some(version) =
+		conduwuit_mtxdb::room_metadata::get_room_version(&self.db.mtxdb, room_id.as_bytes())
+			.map_err(|error| err!(Database("mtxdb room-version lookup failed: {error}")))?
+			.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	if let Some(version) = conduwuit_mtxdb::room_metadata::room_version_from_collection(
+		&self.db.mtxdb,
+		room_id.as_bytes(),
+	)
+	.map_err(|error| err!(Database("mtxdb room-version metadata lookup failed: {error}")))?
+	.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	let version: RoomVersionId = self
+		.db
+		.roomid_roomversion
+		.get(room_id)
+		.await
+		.deserialized()?;
+	self.roomid_roomversion_cache
+		.insert(room_id.to_owned(), version.clone());
+	Ok(version)
+}
+
+/// Synchronously resolve the room version from cache or mtxdb, falling back to
+/// imported collection metadata and then the legacy map. Fallback values are
+/// not persisted into mtxdb or the legacy map; only the in-memory cache may be
+/// populated.
+#[implement(Service)]
+pub fn get_room_version_blocking_read_only(&self, room_id: &RoomId) -> Result<RoomVersionId> {
+	if let Some(version) = self.roomid_roomversion_cache.get(&room_id.to_owned()) {
+		return Ok(version);
+	}
+
+	if let Some(version) =
+		conduwuit_mtxdb::room_metadata::get_room_version(&self.db.mtxdb, room_id.as_bytes())
+			.map_err(|error| err!(Database("mtxdb room-version lookup failed: {error}")))?
+			.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	if let Some(version) = conduwuit_mtxdb::room_metadata::room_version_from_collection(
+		&self.db.mtxdb,
+		room_id.as_bytes(),
+	)
+	.map_err(|error| err!(Database("mtxdb room-version metadata lookup failed: {error}")))?
+	.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	let version: RoomVersionId = self
+		.db
+		.roomid_roomversion
+		.get_blocking(room_id)
+		.deserialized()?;
 	self.roomid_roomversion_cache
 		.insert(room_id.to_owned(), version.clone());
 	Ok(version)
