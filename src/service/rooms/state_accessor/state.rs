@@ -505,14 +505,14 @@ pub async fn pdu_roothandle_after_event(
 	{
 		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
 	}
-	if let Ok(pdu) = self.services.timeline.get_pdu(event_id) {
-		if let Some(room_id) = pdu.room_id() {
-			if self.services.state.is_state_repair_blocked(room_id) {
-				return Err(err!(Request(Forbidden(
-					"Room state is blocked by an incomplete historical state repair"
-				))));
-			}
-		}
+	let pdu = self.services.timeline.get_pdu(event_id)?;
+	let room_id = pdu.room_id_or_hash().ok_or_else(|| {
+		err!(Request(Forbidden("Cannot establish room identity for event state lookup")))
+	})?;
+	if self.services.state.is_state_repair_blocked(&room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		))));
 	}
 	let shorteventid = self.services.short.get_shorteventid(event_id).await?;
 	self.services.state.get_roothandle(shorteventid).await
@@ -555,12 +555,13 @@ pub async fn pdu_roothandle_before_event(
 		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
 	}
 	let pdu = self.services.timeline.get_pdu(event_id)?;
-	if let Some(room_id) = pdu.room_id() {
-		if self.services.state.is_state_repair_blocked(room_id) {
-			return Err(err!(Request(Forbidden(
-				"Room state is blocked by an incomplete historical state repair"
-			))));
-		}
+	let room_id = pdu.room_id_or_hash().ok_or_else(|| {
+		err!(Request(Forbidden("Cannot establish room identity for event state lookup")))
+	})?;
+	if self.services.state.is_state_repair_blocked(&room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		))));
 	}
 
 	// A non-state event doesn't change state, so its stored root *is* the state
@@ -574,21 +575,19 @@ pub async fn pdu_roothandle_before_event(
 	// the empty state; returning its own post-event root would leak the event's
 	// state change into the "before" view.
 	if pdu.prev_events().next().is_none() {
-		if let Some(room_id) = pdu.room_id() {
-			let structural_key = room_structural_key(room_id);
-			let (empty_root, empty_node) = crate::rooms::state_hamt::build_root(
-				&structural_key,
-				&rezzy::incremental::LtHash::default(),
-				Vec::new(),
-			)
-			.map_err(|e| err!(error!("Failed to build empty HAMT root: {e:?}")))?;
-			self.services
-				.state_hamt
-				.store
-				.persist_node_recursive(room_id.as_bytes(), empty_node)?;
+		let structural_key = room_structural_key(&room_id);
+		let (empty_root, empty_node) = crate::rooms::state_hamt::build_root(
+			&structural_key,
+			&rezzy::incremental::LtHash::default(),
+			Vec::new(),
+		)
+		.map_err(|e| err!(error!("Failed to build empty HAMT root: {e:?}")))?;
+		self.services
+			.state_hamt
+			.store
+			.persist_node_recursive(room_id.as_bytes(), empty_node)?;
 
-			return Ok(empty_root);
-		}
+		return Ok(empty_root);
 	}
 
 	if pdu.prev_events().count() == 1 {

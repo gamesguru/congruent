@@ -486,6 +486,12 @@ impl super::Service {
 				self.services
 					.state
 					.quarantine_state_association(room_id, event_id, &reason)?;
+				info!(
+					%room_id,
+					%event_id,
+					reason = %reason,
+					"Quarantined historical state association",
+				);
 				report.quarantined = report.quarantined.saturating_add(1);
 				if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 					report
@@ -504,9 +510,21 @@ impl super::Service {
 		for (event_id, outcome) in replay.outcomes {
 			match outcome {
 				| ReplayOutcome::Verified => {
-					self.services
+					if self
+						.services
 						.state
-						.clear_state_association_quarantine(&event_id)?;
+						.is_state_association_quarantined(&event_id)
+					{
+						self.services
+							.state
+							.clear_state_association_quarantine(&event_id)?;
+						info!(
+							%room_id,
+							%event_id,
+							reason = "verified",
+							"Cleared historical state association quarantine",
+						);
+					}
 				},
 				| ReplayOutcome::MissingRoot => {},
 				| ReplayOutcome::Unauthorized => {
@@ -514,6 +532,12 @@ impl super::Service {
 					self.services
 						.state
 						.quarantine_state_association(room_id, &event_id, &reason)?;
+					info!(
+						%room_id,
+						%event_id,
+						reason = %reason,
+						"Quarantined historical state association",
+					);
 					report.quarantined = report.quarantined.saturating_add(1);
 					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 						report.quarantined_samples.push((event_id.clone(), reason));
@@ -532,6 +556,12 @@ impl super::Service {
 					self.services
 						.state
 						.quarantine_state_association(room_id, &event_id, &reason)?;
+					info!(
+						%room_id,
+						%event_id,
+						reason = %reason,
+						"Quarantined historical state association",
+					);
 					report.quarantined = report.quarantined.saturating_add(1);
 					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 						report.quarantined_samples.push((event_id.clone(), reason));
@@ -557,9 +587,21 @@ impl super::Service {
 						.repair_event_root(room_id, &event_id, detail, &corrected_roots)
 						.await?;
 					let new_digest = new_root.state_group_id;
-					self.services
+					if self
+						.services
 						.state
-						.clear_state_association_quarantine(&event_id)?;
+						.is_state_association_quarantined(&event_id)
+					{
+						self.services
+							.state
+							.clear_state_association_quarantine(&event_id)?;
+						info!(
+							%room_id,
+							%event_id,
+							reason = "repaired",
+							"Cleared historical state association quarantine",
+						);
+					}
 					info!(
 						%room_id,
 						%event_id,

@@ -2106,21 +2106,20 @@ mod tests {
 			&[c, first, rules, bob, promote],
 			Some(secret),
 		);
-		assert!(
-			services
-				.rooms
-				.event_handler
-				.verified_state_before(
-					&before_topic.sender.server_name(),
-					c,
-					&room,
-					&RoomVersionId::V6,
-					&before_topic,
-				)
-				.await
-				.is_err(),
-			"pre-repair root lacks Bob's promotion, so Bob's state change must fail auth"
-		);
+		services
+			.rooms
+			.event_handler
+			.verified_state_before(
+				&before_topic.sender.server_name(),
+				c,
+				&room,
+				&RoomVersionId::V6,
+				&before_topic,
+			)
+			.await
+			.expect_err(
+				"pre-repair root lacks Bob's promotion, so Bob's state change must fail auth",
+			);
 
 		let report = services
 			.rooms
@@ -2361,15 +2360,12 @@ mod tests {
 				.is_state_association_quarantined(&alice.event_id)
 		);
 		assert!(reopened.rooms.state.is_state_repair_blocked(&room));
-		assert!(
-			reopened
-				.rooms
-				.state
-				.ensure_room_state_rebuilt(&room)
-				.await
-				.is_err(),
-			"an interrupted repair must keep room state writes blocked"
-		);
+		reopened
+			.rooms
+			.state
+			.ensure_room_state_rebuilt(&room)
+			.await
+			.expect_err("an interrupted repair must keep room state writes blocked");
 		let short = reopened
 			.rooms
 			.short
@@ -2545,6 +2541,94 @@ mod tests {
 			.expect("timeline exact root is readable without a repair block");
 	}
 
+	/// Event-root lookups fail closed when the event body is missing or its
+	/// room identity cannot be established, even if a stored root exists.
+	#[conduwuit_macros::async_test]
+	async fn pdu_roothandle_after_event_fails_closed_without_room_identity() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		put_state(&services, c, &[c]).await;
+		put_state(&services, alice, &[c, alice]).await;
+
+		// A stored root whose event body is absent must not be returned.
+		let orphan = event(
+			"orphan_root",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"orphan"}"#,
+			&[c, alice],
+			Some(alice),
+		);
+		put_state(&services, &orphan, &[c, alice]).await;
+		let _ = services
+			.rooms
+			.timeline
+			.get_pdu(&orphan.event_id)
+			.unwrap_err();
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&orphan.event_id)
+				.await
+				.is_err(),
+			"a missing event body must fail closed even with a stored root"
+		);
+		services.rooms.state.mark_state_repair_blocked(&room);
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&orphan.event_id)
+				.await
+				.is_err(),
+			"a blocked room must fail closed when the event body is missing"
+		);
+
+		// A stored event whose JSON lacks a room_id and is not a v12 create
+		// cannot identify its room, so it must fail closed too.
+		let roomless =
+			event("roomless", ALICE, MESSAGE, r#"{"body":"roomless"}"#, &[c, alice], Some(alice));
+		put_state(&services, &roomless, &[c, alice]).await;
+		let mut json = roomless.to_canonical_object();
+		json.remove("room_id");
+		let bytes = codec::to_string(&json);
+		let adapter = conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone());
+		adapter
+			.write_event_with_edges(
+				room.as_bytes(),
+				roomless.event_id.as_bytes(),
+				bytes.as_bytes(),
+				&[],
+				&[],
+			)
+			.unwrap();
+		assert!(
+			services
+				.rooms
+				.timeline
+				.get_pdu(&roomless.event_id)
+				.unwrap()
+				.room_id_or_hash()
+				.is_none()
+		);
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&roomless.event_id)
+				.await
+				.is_err(),
+			"an event without room identity must fail closed"
+		);
+
+		services.rooms.state.clear_state_repair_block(&room);
+	}
+
 	/// An incomplete inventory fails closed and keeps the room block; only a
 	/// later complete pass may clear it.
 	#[conduwuit_macros::async_test]
@@ -2572,14 +2656,12 @@ mod tests {
 			.unwrap();
 		assert!(report.fail_closed.is_some());
 		assert!(services.rooms.state.is_state_repair_blocked(&room));
-		assert!(
-			services
-				.rooms
-				.state
-				.ensure_room_state_rebuilt(&room)
-				.await
-				.is_err()
-		);
+		services
+			.rooms
+			.state
+			.ensure_room_state_rebuilt(&room)
+			.await
+			.unwrap_err();
 
 		services.db["room_pducount_eventid"].remove(&pdu_id);
 		let complete = services
