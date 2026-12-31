@@ -328,7 +328,7 @@ fn metadata_outlier_ids(db: &DB) -> ExportResult<HashSet<String>> {
 
 /// The verdict an `eventid_metadata` row carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RowVerdict {
+pub(crate) struct RowVerdict {
 	rejected: bool,
 	soft_failed: bool,
 	/// Only v20 rows record a reason code.
@@ -493,7 +493,7 @@ fn row_verdict(value: &[u8]) -> Result<RowVerdict, &'static str> {
 }
 
 /// Events whose `eventid_metadata` row marks them rejected or soft-failed.
-fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
+pub(crate) fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
 	let mut verdicts = HashMap::new();
 	for (event_id, value) in rows(db, "eventid_metadata")? {
 		let verdict = row_verdict(&value).map_err(|error| {
@@ -510,6 +510,24 @@ fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
 		}
 	}
 	Ok(verdicts)
+}
+
+/// Events carrying a legacy rejection or soft-fail marker, from either the
+/// per-event metadata row or the older code maps.
+pub(crate) fn flagged_events(db: &DB) -> ExportResult<HashSet<String>> {
+	let mut flagged: HashSet<String> = metadata_verdicts(db)?
+		.into_iter()
+		.filter(|(_, verdict)| verdict.rejected || verdict.soft_failed)
+		.map(|(event_id, _)| event_id)
+		.collect();
+	for map in ["eventid_rejections", "eventid_softfailed"] {
+		for (event_id, _) in rows(db, map)? {
+			if let Ok(event_id) = String::from_utf8(event_id) {
+				flagged.insert(event_id);
+			}
+		}
+	}
+	Ok(flagged)
 }
 
 /// `eventid_pdu` carries every body, including events the source kept only as

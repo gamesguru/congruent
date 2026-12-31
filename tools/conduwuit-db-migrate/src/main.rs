@@ -9,6 +9,7 @@ use std::{
 use redb::{Database, TableDefinition};
 use rust_rocksdb::{DB, IteratorMode, Options};
 
+mod legacy_audit;
 mod mtxdb_export;
 
 const FORMAT: &str = "conduwuit-metadata/v1";
@@ -95,6 +96,7 @@ fn usage() -> ! {
 	eprintln!("       conduwuit-db-migrate compact <metadata.redb>");
 	eprintln!("       conduwuit-db-migrate list <rocksdb>");
 	eprintln!("       conduwuit-db-migrate stats <rocksdb>");
+	eprintln!("       conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--samples <n>] [--suspects <jsonl>]");
 	std::process::exit(2);
 }
 
@@ -669,6 +671,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				usage();
 			}
 			stats(Path::new(&rocks))
+		},
+		| Some("audit-state") => {
+			let args: Vec<String> = args.collect();
+			crate::legacy_audit::audit_cli(&args)
 		},
 		| _ => usage(),
 	}

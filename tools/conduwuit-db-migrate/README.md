@@ -57,6 +57,24 @@ rewrites the file and can temporarily grow to roughly twice the database's size,
 so ensure about one database-size of free space is available. Do not run it
 while the server is using that database.
 
+`audit-state` opens an original RocksDB snapshot read-only (secondary instance)
+and audits its legacy per-event state associations without converting it. The
+legacy `shorteventid_shortstatehash` association is the state **before** each
+event, so the reader resolves each `shortstatehash_statediff` parent chain,
+replays authorized state from the event DAG (including state resolution at
+merges), and compares the replay's pre-event state with the stored association.
+It reports verified, mismatched, missing, unresolved, unauthorized and
+unverifiable events separately, supports `--room <room_id>`, `--samples <n>`,
+and can write every non-verified event to JSONL with `--suspects <path>`.
+Unreadable timeline rows or event bodies are counted as inventory errors and
+do not abort the scan.
+
+```text
+cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
+  audit-state /run/media/shane/shane4tb-ent/vps/wombatx/var/lib/conduwuit \
+  --samples 20 --suspects /tmp/wombatx-state-suspects.jsonl
+```
+
 `export-mtxdb` writes one `room-<hex room id>.jsonl` per room plus
 `server-keys.jsonl`. It understands both the legacy `pduid_pdu` /
 `eventid_outlierpdu` layout and the newer `eventid_pdu` layout. It infers the
