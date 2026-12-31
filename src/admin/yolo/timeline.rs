@@ -163,6 +163,93 @@ pub(super) async fn audit_state(&self, room_id: OwnedRoomId, verbose: bool) -> R
 }
 
 #[admin_command]
+pub(super) async fn repair_state(&self, room_id: OwnedRoomId, verbose: bool) -> Result {
+	self.bail_restricted()?;
+
+	self.write_str(&format!("Repairing historical state associations for {room_id}..."))
+		.await?;
+	let report = Box::pin(
+		self.services
+			.rooms
+			.timeline
+			.repair_state_associations(&room_id),
+	)
+	.await?;
+	let audit = &report.audit;
+	let mut output = format!(
+		"State repair for {}: audited {} events — {} verified, {} mismatched, {} missing roots, \
+		 {} unauthorized, {} unverifiable. Repaired {} root(s), quarantined {} event(s).\n",
+		report.room_id,
+		audit.total,
+		audit.verified,
+		audit.mismatched,
+		audit.missing_roots,
+		audit.unauthorized,
+		audit.unverifiable,
+		report.repaired,
+		report.quarantined,
+	);
+	if let Some(reason) = &report.fail_closed {
+		let _ = writeln!(
+			output,
+			"Room failed closed: {reason}. No roots were replaced; all observed events were \
+			 quarantined."
+		);
+	}
+	if !report.repaired_samples.is_empty() {
+		let _ = writeln!(output, "repaired associations:");
+		for change in &report.repaired_samples {
+			let _ = writeln!(
+				output,
+				"  {} before_root={} before_digest={} after_root={} after_digest={}",
+				change.event_id,
+				hex(&change.before_root),
+				hex(&change.before_digest),
+				hex(&change.after_root),
+				hex(&change.after_digest),
+			);
+		}
+	}
+	if verbose {
+		if !report.quarantined_samples.is_empty() {
+			let _ = writeln!(output, "quarantined (sample):");
+			for (event_id, reason) in &report.quarantined_samples {
+				let _ = writeln!(output, "  {event_id} ({reason})");
+			}
+		}
+		for (label, events) in [
+			("mismatched", &audit.mismatched_samples),
+			("missing root", &audit.missing_root_samples),
+			("unauthorized", &audit.unauthorized_samples),
+			("unverifiable", &audit.unverifiable_samples),
+		] {
+			if !events.is_empty() {
+				let _ = writeln!(output, "{label} (sample):");
+				for event_id in events {
+					let _ = writeln!(output, "  {event_id}");
+				}
+			}
+		}
+		if !audit.reader_samples.is_empty() {
+			let _ = writeln!(output, "timeline reader (sample):");
+			for sample in &audit.reader_samples {
+				let _ = writeln!(output, "  {sample}");
+			}
+		}
+	}
+	self.write_str(&output).await
+}
+
+fn hex(bytes: &[u8]) -> String {
+	let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+	for byte in bytes {
+		use std::fmt::Write as _;
+		let _ = write!(out, "{byte:02x}");
+	}
+	out
+}
+
+#[admin_command]
 pub(super) async fn purge_timeline_pdu(&self, event_id: OwnedEventId) -> Result {
 	self.bail_restricted()?;
 

@@ -1985,4 +1985,536 @@ mod tests {
 		assert_eq!(report.malformed_entries, 1);
 		assert!(!report.reader_samples.is_empty());
 	}
+
+	/// Repairing a verified mismatch fixes the historical root used for
+	/// visibility and authorization, and a second run is a no-op.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_fixes_visibility_auth_and_is_idempotent() {
+		const LATE: &str = "@late:remote.conduwuit.local";
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let both = format!(r#"{{"users":{{"{ALICE}":100,"{BOB}":100}}}}"#);
+		let promote = &event("promote", ALICE, LEVELS, &both, &[c, alice, first], Some(bob));
+		let hide = &event(
+			"hide",
+			ALICE,
+			VISIBILITY,
+			r#"{"history_visibility":"joined"}"#,
+			&[c, alice, first, rules],
+			Some(promote),
+		);
+		let secret = &event(
+			"secret",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"secret"}"#,
+			&[c, alice, first, rules],
+			Some(hide),
+		);
+		let late =
+			&event("late", LATE, (member, Some(LATE)), JOIN, &[c, first, rules], Some(secret));
+		store(
+			&services,
+			&[c, alice, first, rules, bob, promote, hide, secret, late],
+			Some(first),
+		)
+		.await;
+
+		// Correct roots for all but the three events written with the state
+		// from before the promotion/visibility change.
+		put_state(&services, c, &[c]).await;
+		put_state(&services, alice, &[c, alice]).await;
+		put_state(&services, first, &[c, alice, first]).await;
+		put_state(&services, rules, &[c, alice, first, rules]).await;
+		put_state(&services, bob, &[c, alice, first, rules, bob]).await;
+		let pre_change = &[c, alice, first, rules, bob];
+		put_state(&services, promote, pre_change).await;
+		put_state(&services, hide, pre_change).await;
+		put_state(&services, secret, pre_change).await;
+		put_state(&services, late, &[c, alice, first, rules, bob, promote, hide, late]).await;
+
+		let late_user = slipstream::OwnedUserId::parse(LATE).unwrap();
+		services
+			.rooms
+			.state_cache
+			.mark_as_joined(&late_user, &room)
+			.await;
+		// The stale root lacks the visibility change, so it looks shared today.
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.user_can_see_event(&late_user, &room, &secret.event_id)
+				.await,
+			"pre-repair stale root should expose the shared-history leak"
+		);
+
+		let before_topic = event(
+			"topic_before",
+			BOB,
+			("m.room.topic", Some("")),
+			r#"{"topic":"before"}"#,
+			&[c, first, rules, bob, promote],
+			Some(secret),
+		);
+		assert!(
+			services
+				.rooms
+				.event_handler
+				.verified_state_before(
+					&before_topic.sender.server_name(),
+					c,
+					&room,
+					&RoomVersionId::V6,
+					&before_topic,
+				)
+				.await
+				.is_err(),
+			"pre-repair root lacks Bob's promotion, so Bob's state change must fail auth"
+		);
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.audit.mismatched, 3);
+		assert_eq!(report.repaired, 3);
+		assert_eq!(report.quarantined, 0);
+		assert!(report.fail_closed.is_none());
+		assert!(!services.rooms.state.is_state_repair_blocked(&room));
+
+		let hide_root = services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&hide.event_id)
+			.await
+			.unwrap();
+		let secret_root = services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&secret.event_id)
+			.await
+			.unwrap();
+		assert!(
+			hide_root == secret_root,
+			"repairing a non-state event should reuse the corrected parent root"
+		);
+		let hide_lattice = services
+			.rooms
+			.state_hamt
+			.store
+			.root_lattice(&hide_root.structural_hash)
+			.unwrap()
+			.expect("repaired root lattice is published");
+		assert!(
+			hide_lattice.len() < 2048,
+			"a sequential state repair should delta-chain against the verified parent"
+		);
+		let state = services
+			.rooms
+			.state_accessor
+			.load_full_state_hamt_read_only(&room, &hide_root)
+			.unwrap();
+		assert!(state.values().any(|id| id == &promote.event_id));
+		assert!(state.values().any(|id| id == &hide.event_id));
+
+		assert!(
+			!services
+				.rooms
+				.state_accessor
+				.user_can_see_event(&late_user, &room, &secret.event_id)
+				.await,
+			"the repaired joined-visibility root must deny a later joiner"
+		);
+
+		let after_topic = event(
+			"topic_after",
+			BOB,
+			("m.room.topic", Some("")),
+			r#"{"topic":"after"}"#,
+			&[c, first, rules, bob, promote],
+			Some(secret),
+		);
+		services
+			.rooms
+			.event_handler
+			.verified_state_before(
+				&after_topic.sender.server_name(),
+				c,
+				&room,
+				&RoomVersionId::V6,
+				&after_topic,
+			)
+			.await
+			.expect("the repaired root grants Bob the power to change the topic");
+
+		let audit = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(audit.mismatched, 0);
+		assert_eq!(audit.verified, 9);
+		let second = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(second.repaired, 0);
+		assert_eq!(second.quarantined, 0);
+		assert!(second.fail_closed.is_none());
+	}
+
+	/// Unauthorized and tainted events are quarantined fail-closed, and repair
+	/// never clears an existing rejection flag.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_quarantines_bad_associations_without_clearing_flags() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let forged = &event("forged", BOB, LEVELS, &power(BOB, ""), &[c, bob], Some(bob));
+		let after = &event("after", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob], Some(forged));
+		store(&services, &[c, alice, first, rules, bob, forged, after], Some(first)).await;
+		services
+			.rooms
+			.pdu_metadata
+			.mark_event_rejected(
+				&after.event_id,
+				crate::rooms::pdu_metadata::RejectionCode::MissingAuthEvent.tag(),
+			)
+			.unwrap();
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.repaired, 0);
+		assert_eq!(report.quarantined, 2);
+		assert!(
+			services
+				.rooms
+				.state
+				.is_state_association_quarantined(&forged.event_id)
+		);
+		assert!(
+			services
+				.rooms
+				.state
+				.is_state_association_quarantined(&after.event_id)
+		);
+		assert!(
+			services
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&forged.event_id)
+				.unwrap()
+		);
+		assert_eq!(
+			services
+				.rooms
+				.pdu_metadata
+				.get_rejection_reason(&after.event_id)
+				.unwrap()
+				.as_deref(),
+			Some("missing_auth_event")
+		);
+		let bob_user = slipstream::OwnedUserId::parse(BOB).unwrap();
+		assert!(
+			!services
+				.rooms
+				.state_accessor
+				.user_can_see_event(&bob_user, &room, &forged.event_id)
+				.await,
+			"quarantine must deny even the sender"
+		);
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&forged.event_id)
+				.await
+				.is_err()
+		);
+		assert!(!services.rooms.state.is_state_repair_blocked(&room));
+
+		let second = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(second.repaired, 0);
+		assert_eq!(second.quarantined, 2);
+		assert_eq!(
+			services
+				.rooms
+				.pdu_metadata
+				.get_rejection_reason(&after.event_id)
+				.unwrap()
+				.as_deref(),
+			Some("missing_auth_event")
+		);
+	}
+
+	/// A restart between the two quarantine marker writes stays fail-closed and
+	/// the room stays blocked until a rerun reconciles markers and roots.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_restart_between_markers_reconciles() {
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		put_state(&services, c, &[c]).await;
+		put_state(&services, alice, &[c, alice]).await;
+
+		// Simulate an interrupted quarantine: only the event marker and room
+		// block landed; the short-ID marker never did.
+		services.rooms.state.mark_state_repair_blocked(&room);
+		let event_key = [b"state_assoc_quarantine_v1:event:", alice.event_id.as_bytes()].concat();
+		services.db["global"].insert(&event_key, b"interrupted");
+		let short = services
+			.rooms
+			.short
+			.get_shorteventid(&alice.event_id)
+			.await
+			.unwrap();
+		let short_key =
+			[b"state_assoc_quarantine_v1:short:".as_slice(), &short.to_be_bytes()].concat();
+		let _ = services.db["global"].get(&short_key).await.unwrap_err();
+		assert!(
+			services
+				.rooms
+				.state
+				.is_short_event_association_quarantined(short)
+		);
+
+		drop(services);
+		drop(server);
+		let (reopened_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert!(
+			reopened
+				.rooms
+				.state
+				.is_state_association_quarantined(&alice.event_id)
+		);
+		assert!(reopened.rooms.state.is_state_repair_blocked(&room));
+		assert!(
+			reopened
+				.rooms
+				.state
+				.ensure_room_state_rebuilt(&room)
+				.await
+				.is_err(),
+			"an interrupted repair must keep room state writes blocked"
+		);
+		let short = reopened
+			.rooms
+			.short
+			.get_shorteventid(&alice.event_id)
+			.await
+			.unwrap();
+		assert!(
+			reopened.rooms.state.get_roothandle(short).await.is_err(),
+			"short-ID root reads must also fail closed from the event marker"
+		);
+		assert!(
+			reopened
+				.rooms
+				.state_accessor
+				.pdu_roothandle_after_event(&alice.event_id)
+				.await
+				.is_err()
+		);
+
+		let report = reopened
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.repaired, 0);
+		assert_eq!(report.quarantined, 0);
+		assert!(
+			!reopened
+				.rooms
+				.state
+				.is_state_association_quarantined(&alice.event_id)
+		);
+		assert!(!reopened.rooms.state.is_state_repair_blocked(&room));
+		reopened
+			.rooms
+			.state
+			.ensure_room_state_rebuilt(&room)
+			.await
+			.expect("reconciled repair clears the block");
+		reopened
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&alice.event_id)
+			.await
+			.expect("verified root is readable after reconciliation");
+		drop(reopened);
+		drop(reopened_server);
+	}
+
+	/// A room block set before any event marker is enough to deny visibility
+	/// and historical state reads until a complete repair pass succeeds.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_block_fails_closed_before_markers() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		put_state(&services, c, &[c]).await;
+		put_state(&services, alice, &[c, alice]).await;
+		let alice_user = slipstream::OwnedUserId::parse(ALICE).unwrap();
+		let local_server = slipstream::OwnedServerName::parse("test.conduwuit.local").unwrap();
+
+		services.rooms.state.mark_state_repair_blocked(&room);
+		assert!(
+			!services
+				.rooms
+				.state
+				.is_state_association_quarantined(&alice.event_id)
+		);
+		assert!(
+			!services
+				.rooms
+				.state_accessor
+				.user_can_see_event(&alice_user, &room, &alice.event_id)
+				.await,
+			"room block must deny client visibility before any marker is written"
+		);
+		assert!(
+			!services
+				.rooms
+				.state_accessor
+				.server_can_see_event(local_server, room.clone(), alice.event_id.clone())
+				.await,
+			"room block must deny federation visibility before any marker is written"
+		);
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.pdu_roothandle_before_event(&alice.event_id)
+				.await
+				.is_err()
+		);
+		let _ = services
+			.rooms
+			.state_accessor
+			.state_get_id_hamt(
+				&room,
+				&services
+					.rooms
+					.state_accessor
+					.pdu_roothandle_after_event_raw(&alice.event_id)
+					.await
+					.unwrap(),
+				&slipstream::events::StateEventType::RoomMember,
+				ALICE,
+			)
+			.await
+			.unwrap_err();
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert!(report.fail_closed.is_none());
+		assert_eq!(report.repaired, 0);
+		assert_eq!(report.quarantined, 0);
+		assert!(!services.rooms.state.is_state_repair_blocked(&room));
+		assert!(
+			services
+				.rooms
+				.state_accessor
+				.user_can_see_event(&alice_user, &room, &alice.event_id)
+				.await
+		);
+	}
+
+	/// An incomplete inventory fails closed and keeps the room block; only a
+	/// later complete pass may clear it.
+	#[conduwuit_macros::async_test]
+	async fn state_repair_incomplete_inventory_keeps_room_blocked() {
+		use conduwuit::matrix::pdu::{PduCount, PduId, RawPduId};
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		store(&services, &[c], None).await;
+		put_state(&services, c, &[c]).await;
+		let shortroomid = services.rooms.short.get_or_create_shortroomid(&room).await;
+		let pdu_id: RawPduId = PduId {
+			shortroomid,
+			shorteventid: PduCount::Normal(654_321),
+		}
+		.into();
+		services.db["room_pducount_eventid"].insert(&pdu_id, b"not-an-event-id");
+
+		let report = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert!(report.fail_closed.is_some());
+		assert!(services.rooms.state.is_state_repair_blocked(&room));
+		assert!(
+			services
+				.rooms
+				.state
+				.ensure_room_state_rebuilt(&room)
+				.await
+				.is_err()
+		);
+
+		services.db["room_pducount_eventid"].remove(&pdu_id);
+		let complete = services
+			.rooms
+			.timeline
+			.repair_state_associations(&room)
+			.await
+			.unwrap();
+		assert!(complete.fail_closed.is_none());
+		assert!(!services.rooms.state.is_state_repair_blocked(&room));
+		assert!(
+			!services
+				.rooms
+				.state
+				.is_state_association_quarantined(&c.event_id)
+		);
+		services
+			.rooms
+			.state
+			.ensure_room_state_rebuilt(&room)
+			.await
+			.expect("a complete pass clears the room block");
+	}
 }

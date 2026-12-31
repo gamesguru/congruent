@@ -35,6 +35,15 @@ pub async fn server_can_see_event(
 		return false;
 	};
 
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(&event_id)
+		|| self.services.state.is_state_repair_blocked(&room_id)
+	{
+		return false;
+	}
+
 	if is_from(&event, &origin) || event.kind == TimelineEventType::RoomCreate {
 		return true;
 	}

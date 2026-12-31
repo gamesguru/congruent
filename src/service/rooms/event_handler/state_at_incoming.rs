@@ -36,6 +36,13 @@ where
 	if prev_pdu.room_id() != Some(room_id) {
 		return Err(err!(Database("prev_event is not in the same room")));
 	}
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(prev_event)
+	{
+		return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+	}
 
 	// A rejected predecessor changes no state, so the state after it is the
 	// state before it. It keeps no snapshot of its own, so walk back through
@@ -70,6 +77,13 @@ where
 		let Ok(parent_pdu) = self.services.timeline.get_pdu_in_room(room_id, &parent) else {
 			return Ok(None);
 		};
+		if self
+			.services
+			.state
+			.is_state_association_quarantined(&parent)
+		{
+			return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+		}
 		prev_event = parent;
 		prev_pdu = parent_pdu;
 	};
@@ -126,6 +140,15 @@ where
 					.map_err(|e| err!(Database("blocking prev_event lookup failed: {e}")))??;
 				if prev_event.room_id() != Some(room_id) {
 					return Err(err!(Database("prev_event is not in the same room")));
+				}
+				if self
+					.services
+					.state
+					.is_state_association_quarantined(prev_eventid)
+				{
+					return Err(err!(Request(Forbidden(
+						"predecessor state association is quarantined"
+					))));
 				}
 				Ok((prev_eventid, prev_event))
 			}
@@ -226,6 +249,13 @@ async fn state_at_incoming_fork<Pdu>(
 where
 	Pdu: Event,
 {
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(prev_event.event_id())
+	{
+		return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+	}
 	let mut leaf_state: HashMap<_, _> = self
 		.services
 		.state_accessor
@@ -380,6 +410,9 @@ where
 {
 	let mut forks: Vec<StateMap<OwnedEventId>> = Vec::new();
 	for prev in incoming_pdu.prev_events() {
+		if self.services.state.is_state_association_quarantined(prev) {
+			return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+		}
 		if prev == fetched_prev {
 			let fork: StateMap<OwnedEventId> = fetched_state
 				.iter()

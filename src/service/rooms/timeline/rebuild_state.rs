@@ -10,6 +10,7 @@ use conduwuit_core::{
 	matrix::{StateKey, event::Event, state_res::StateMap},
 	warn,
 };
+use conduwuit_mtxdb::lattice::LatticeDelta;
 use rezzy::bitmap::Bitmap;
 use slipstream::{
 	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
@@ -65,6 +66,54 @@ impl StateAuditReport {
 			samples.push(event_id.clone());
 		}
 	}
+}
+
+#[derive(Debug, Clone)]
+pub struct StateRepairChange {
+	pub event_id: OwnedEventId,
+	pub before_digest: [u8; 32],
+	pub after_digest: [u8; 32],
+	pub before_root: [u8; 32],
+	pub after_root: [u8; 32],
+}
+
+/// Result of repairing stored historical state associations in one room.
+#[derive(Debug, Clone)]
+pub struct StateRepairReport {
+	pub room_id: OwnedRoomId,
+	pub audit: StateAuditReport,
+	pub repaired: usize,
+	pub quarantined: usize,
+	pub repaired_samples: Vec<StateRepairChange>,
+	pub quarantined_samples: Vec<(OwnedEventId, String)>,
+	pub fail_closed: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOutcome {
+	Verified,
+	Mismatched,
+	MissingRoot,
+	Unauthorized,
+	Unverifiable,
+}
+
+#[derive(Clone)]
+struct MismatchReplay {
+	before: rezzy::SharedState<String>,
+	after: rezzy::SharedState<String>,
+	prev: Vec<OwnedEventId>,
+	state_key: Option<(String, String)>,
+	stored_root: rezzy::hamt::RootHandle,
+	stored_digest: [u8; 32],
+	digest_after: [u8; 32],
+}
+
+struct ReplayData {
+	report: StateAuditReport,
+	outcomes: Vec<(OwnedEventId, ReplayOutcome)>,
+	verified_roots: HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
+	mismatches: HashMap<OwnedEventId, MismatchReplay>,
 }
 
 fn typed_unverifiable(report: &mut StateAuditReport, event_id: &OwnedEventId) {
@@ -128,12 +177,38 @@ fn audit_auth_check(
 	}
 }
 
-fn shared_state_digest(state: &rezzy::SharedState<String>) -> [u8; 32] {
+fn shared_state_lattice(state: &rezzy::SharedState<String>) -> rezzy::incremental::LtHash {
 	let mut lattice = rezzy::incremental::LtHash::default();
 	for ((kind, key), event_id) in state {
 		lattice.insert(kind.as_str(), key.as_str(), event_id.as_str());
 	}
-	lattice.digest()
+	lattice
+}
+
+fn shared_state_digest(state: &rezzy::SharedState<String>) -> [u8; 32] {
+	shared_state_lattice(state).digest()
+}
+
+fn shared_state_entries(
+	state: &rezzy::SharedState<String>,
+) -> Vec<(StateHamtKey, StateHamtValue)> {
+	state
+		.iter()
+		.map(|((kind, key), event_id)| {
+			let event_type = StateEventType::from(kind.as_str().to_owned());
+			let state_key = StateKey::from(key.clone());
+			(hamt_key(&event_type, &state_key), event_id.clone())
+		})
+		.collect()
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+	let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+	for byte in bytes {
+		use std::fmt::Write as _;
+		let _ = write!(out, "{byte:02x}");
+	}
+	out
 }
 
 fn shared_to_state_map(state: &rezzy::SharedState<String>) -> StateMap<OwnedEventId> {
@@ -312,6 +387,233 @@ impl super::Service {
 	/// replayed from the event's predecessors. This does not write room state,
 	/// roots, metadata, or relationship indexes.
 	pub async fn audit_state_associations(&self, room_id: &RoomId) -> Result<StateAuditReport> {
+		Ok(self.replay_state_associations(room_id, false).await?.report)
+	}
+
+	/// Repair verified per-event state association mismatches and quarantine
+	/// events whose replay is unauthorized or incomplete. The room state mutex
+	/// is held for the whole pass so timeline writes cannot race the replay.
+	/// Each repaired root is published atomically before the next event is
+	/// considered, so an interrupted pass can be resumed by rerunning it and a
+	/// second pass is a no-op. Rejection/soft-fail flags are never cleared.
+	pub async fn repair_state_associations(&self, room_id: &RoomId) -> Result<StateRepairReport> {
+		let _guard = self.services.state.mutex.lock(room_id).await;
+		let replay = self.replay_state_associations(room_id, true).await?;
+		let mut report = StateRepairReport {
+			room_id: room_id.to_owned(),
+			audit: replay.report.clone(),
+			repaired: 0,
+			quarantined: 0,
+			repaired_samples: Vec::new(),
+			quarantined_samples: Vec::new(),
+			fail_closed: None,
+		};
+
+		// Block room state writes before any marker or root is touched. The block
+		// stays durable until this pass has reconciled every marker and root, so
+		// an interruption or restart cannot leave the room half-repaired.
+		self.services.state.mark_state_repair_blocked(room_id);
+
+		let fail_closed = if let Some(error) = &replay.report.replay_error {
+			Some(format!("predecessor replay error: {error}"))
+		} else if replay.report.index_errors > 0 || replay.report.malformed_entries > 0 {
+			Some(format!(
+				"timeline inventory incomplete: {} index errors, {} malformed rows",
+				replay.report.index_errors, replay.report.malformed_entries
+			))
+		} else {
+			None
+		};
+		if let Some(reason) = fail_closed {
+			for (event_id, _) in &replay.outcomes {
+				self.services
+					.state
+					.quarantine_state_association(room_id, event_id, &reason)?;
+				report.quarantined = report.quarantined.saturating_add(1);
+				if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
+					report
+						.quarantined_samples
+						.push((event_id.clone(), reason.clone()));
+				}
+			}
+			report.fail_closed = Some(reason);
+			// Keep the durable room block in place: an incomplete inventory cannot
+			// prove every suspect event was found, so only a later complete pass
+			// may clear it.
+			return Ok(report);
+		}
+
+		let mut corrected_roots = replay.verified_roots;
+		for (event_id, outcome) in replay.outcomes {
+			match outcome {
+				| ReplayOutcome::Verified => {
+					self.services
+						.state
+						.clear_state_association_quarantine(&event_id)?;
+				},
+				| ReplayOutcome::MissingRoot => {},
+				| ReplayOutcome::Unauthorized => {
+					let reason = "unauthorized historical state".to_owned();
+					self.services
+						.state
+						.quarantine_state_association(room_id, &event_id, &reason)?;
+					report.quarantined = report.quarantined.saturating_add(1);
+					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
+						report.quarantined_samples.push((event_id.clone(), reason));
+					}
+					// Never clear an existing verdict; only add a permanent
+					// authorization rejection when the event had no verdict.
+					if !self.services.pdu_metadata.is_event_rejected(&event_id)? {
+						self.services.pdu_metadata.mark_event_rejected(
+							&event_id,
+							rooms::pdu_metadata::RejectionCode::AuthCheckFailed.tag(),
+						)?;
+					}
+				},
+				| ReplayOutcome::Unverifiable => {
+					let reason = "unverifiable historical state".to_owned();
+					self.services
+						.state
+						.quarantine_state_association(room_id, &event_id, &reason)?;
+					report.quarantined = report.quarantined.saturating_add(1);
+					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
+						report.quarantined_samples.push((event_id.clone(), reason));
+					}
+				},
+				| ReplayOutcome::Mismatched => {
+					let detail = replay
+						.mismatches
+						.get(&event_id)
+						.expect("mismatched outcome has replay details");
+					let stored_root = detail.stored_root.clone();
+					let stored_digest = detail.stored_digest;
+					let digest_after = detail.digest_after;
+					info!(
+						%room_id,
+						%event_id,
+						before_digest = %hex_bytes(&stored_digest),
+						after_digest = %hex_bytes(&digest_after),
+						before_root = %hex_bytes(&stored_root.structural_hash),
+						"Repairing historical state association",
+					);
+					let new_root = self
+						.repair_event_root(room_id, &event_id, detail, &corrected_roots)
+						.await?;
+					let new_digest = new_root.state_group_id;
+					self.services
+						.state
+						.clear_state_association_quarantine(&event_id)?;
+					info!(
+						%room_id,
+						%event_id,
+						before_root = %hex_bytes(&stored_root.structural_hash),
+						after_root = %hex_bytes(&new_root.structural_hash),
+						after_digest = %hex_bytes(&new_digest),
+						"Repaired historical state association",
+					);
+					report.repaired = report.repaired.saturating_add(1);
+					if report.repaired_samples.len() < MAX_AUDIT_SAMPLES {
+						report.repaired_samples.push(StateRepairChange {
+							event_id: event_id.clone(),
+							before_digest: stored_digest,
+							after_digest: new_digest,
+							before_root: stored_root.structural_hash,
+							after_root: new_root.structural_hash,
+						});
+					}
+					corrected_roots.insert(event_id, new_root);
+				},
+			}
+		}
+
+		self.services.state.clear_state_repair_block(room_id);
+		Ok(report)
+	}
+
+	async fn repair_event_root(
+		&self,
+		room_id: &RoomId,
+		event_id: &OwnedEventId,
+		detail: &MismatchReplay,
+		corrected_roots: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
+	) -> Result<rezzy::hamt::RootHandle> {
+		let lattice = shared_state_lattice(&detail.after);
+		let parent_root = (detail.prev.len() == 1)
+			.then(|| corrected_roots.get(&detail.prev[0]).cloned())
+			.flatten();
+
+		let (root_handle, nodes) = if let Some(parent_root) = parent_root {
+			if let Some((kind, key)) = detail.state_key.as_ref() {
+				let event_type = StateEventType::from(kind.as_str().to_owned());
+				let state_key = StateKey::from(key.clone());
+				let hamt_key = hamt_key(&event_type, &state_key);
+				let mut deltas = Vec::new();
+				if let Some(old_id) = detail
+					.before
+					.get(&(rezzy::EventType::from(kind.clone()), key.clone()))
+				{
+					deltas.push(LatticeDelta::Remove {
+						event_type: kind.clone(),
+						state_key: key.clone(),
+						event_id: old_id.clone(),
+					});
+				}
+				deltas.push(LatticeDelta::Insert {
+					event_type: kind.clone(),
+					state_key: key.clone(),
+					event_id: event_id.to_string(),
+				});
+				// Warm the base lattice cache so the live writer can persist
+				// a delta link instead of an early full checkpoint.
+				let _ = self.services.state.get_root_lattice(&parent_root).await;
+				let structural_key = rooms::state_hamt::room_structural_key(room_id);
+				self.services.state.persist_state_hamt_mutations(
+					room_id,
+					&structural_key,
+					&parent_root,
+					vec![(hamt_key, Some(event_id.to_string()))],
+					&lattice,
+					&deltas,
+				)?
+			} else {
+				(parent_root, Vec::new())
+			}
+		} else {
+			let entries = shared_state_entries(&detail.after);
+			self.services.state.persist_repaired_hamt_root(
+				room_id,
+				entries,
+				&lattice,
+				None,
+				&[],
+			)?
+		};
+
+		if root_handle.state_group_id != detail.digest_after {
+			return Err(conduwuit::err!(Database(
+				"repaired state root digest does not match replayed state"
+			)));
+		}
+		let shorteventid = self
+			.services
+			.short
+			.get_or_create_shorteventid(event_id)
+			.await;
+		self.services.state.publish_repaired_event_root(
+			room_id,
+			event_id,
+			shorteventid,
+			&root_handle,
+			&nodes,
+		)?;
+		Ok(root_handle)
+	}
+
+	async fn replay_state_associations(
+		&self,
+		room_id: &RoomId,
+		collect_repair: bool,
+	) -> Result<ReplayData> {
 		let (events_meta, room_version, state_pdus, diagnostics) =
 			self.rebuild_stream_events(room_id, true).await?;
 		let event_set: HashSet<OwnedEventId> =
@@ -366,6 +668,10 @@ impl super::Service {
 			HashMap::with_capacity(ctx.events_meta.len());
 		let mut tainted: HashMap<OwnedEventId, bool> =
 			HashMap::with_capacity(ctx.events_meta.len());
+		let mut outcomes: Vec<(OwnedEventId, ReplayOutcome)> =
+			Vec::with_capacity(ctx.events_meta.len());
+		let mut verified_roots = HashMap::new();
+		let mut mismatches = HashMap::new();
 		let mut report = StateAuditReport {
 			room_id: room_id.to_owned(),
 			total: ctx.events_meta.len(),
@@ -428,6 +734,7 @@ impl super::Service {
 			};
 
 			let allowed = matches!(auth_result, Some(AuditAuthOutcome::Allowed));
+			let repair_before = collect_repair.then(|| state_before.clone());
 			let (state_after_event, digest_after) = if allowed
 				&& let Some((kind, key)) = state_key
 			{
@@ -438,6 +745,7 @@ impl super::Service {
 			} else {
 				(state_before, base_digest)
 			};
+			let repair_after = collect_repair.then(|| state_after_event.clone());
 			state_after.insert(eid.clone(), state_after_event);
 			digests.insert(eid.clone(), digest_after);
 
@@ -447,17 +755,20 @@ impl super::Service {
 			if missing_parent || prev_tainted {
 				report.unverifiable = report.unverifiable.saturating_add(1);
 				StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
+				outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
 				continue;
 			}
 			match auth_result {
 				| Some(AuditAuthOutcome::Denied) => {
 					report.unauthorized = report.unauthorized.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.unauthorized_samples, eid);
+					outcomes.push((eid.clone(), ReplayOutcome::Unauthorized));
 					continue;
 				},
 				| Some(AuditAuthOutcome::Unverifiable) | None => {
 					report.unverifiable = report.unverifiable.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
+					outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
 					continue;
 				},
 				| Some(AuditAuthOutcome::Allowed) => {},
@@ -466,17 +777,19 @@ impl super::Service {
 			let stored_root = match self
 				.services
 				.state_accessor
-				.pdu_roothandle_after_event(eid)
+				.pdu_roothandle_after_event_raw(eid)
 				.await
 			{
 				| Ok(root) => root,
 				| Err(e) if e.is_not_found() => {
 					report.missing_roots = report.missing_roots.saturating_add(1);
 					StateAuditReport::record_sample(&mut report.missing_root_samples, eid);
+					outcomes.push((eid.clone(), ReplayOutcome::MissingRoot));
 					continue;
 				},
 				| Err(_) => {
 					typed_unverifiable(&mut report, eid);
+					outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
 					continue;
 				},
 			};
@@ -486,21 +799,44 @@ impl super::Service {
 				.load_full_state_hamt_read_only(room_id, &stored_root)
 			else {
 				typed_unverifiable(&mut report, eid);
+				outcomes.push((eid.clone(), ReplayOutcome::Unverifiable));
 				continue;
 			};
 			let mut stored_lattice = rezzy::incremental::LtHash::default();
 			for ((kind, key), event_id) in &stored_state {
 				stored_lattice.insert(kind.as_str(), key.as_str(), event_id.as_str());
 			}
-			if stored_lattice.digest() == digest_after {
+			let stored_digest = stored_lattice.digest();
+			if stored_digest == digest_after {
 				report.verified = report.verified.saturating_add(1);
+				outcomes.push((eid.clone(), ReplayOutcome::Verified));
+				if collect_repair {
+					verified_roots.insert(eid.clone(), stored_root);
+				}
 			} else {
 				report.mismatched = report.mismatched.saturating_add(1);
 				StateAuditReport::record_sample(&mut report.mismatched_samples, eid);
+				outcomes.push((eid.clone(), ReplayOutcome::Mismatched));
+				if collect_repair {
+					mismatches.insert(eid.clone(), MismatchReplay {
+						before: repair_before.unwrap_or_default(),
+						after: repair_after.unwrap_or_default(),
+						prev: prev.clone(),
+						state_key: state_key.clone(),
+						stored_root,
+						stored_digest,
+						digest_after,
+					});
+				}
 			}
 		}
 
-		Ok(report)
+		Ok(ReplayData {
+			report,
+			outcomes,
+			verified_roots,
+			mismatches,
+		})
 	}
 
 	// ── Phase 1: Stream events and collect metadata ──

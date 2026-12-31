@@ -128,6 +128,15 @@ pub async fn user_can_see_event(
 		return false;
 	};
 
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(event_id)
+		|| self.services.state.is_state_repair_blocked(room_id)
+	{
+		return false;
+	}
+
 	if event.sender == user_id {
 		return true;
 	}
@@ -207,6 +216,11 @@ pub(super) async fn recorded_state_before(
 	room_id: &RoomId,
 	event: &Pdu,
 ) -> Result<rezzy::hamt::RootHandle> {
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		))));
+	}
 	let missing = match self.pdu_roothandle_before_event(&event.event_id).await {
 		| Err(e) if e.is_not_found() => e,
 		| result => return result,
@@ -308,6 +322,13 @@ async fn state_event_before(
 		.services
 		.timeline
 		.get_pdu_in_room(room_id, state_event_id)?;
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(state_event.event_id())
+	{
+		return Err(err!(Request(Forbidden("State event association is quarantined"))));
+	}
 
 	// The state before a merge event includes the event itself. Events which were
 	// received as they were sent always have their own state, so that a wrong depth

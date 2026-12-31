@@ -150,6 +150,8 @@ struct Data {
 	state_hamt_root_lattices: Arc<Map>,
 	/// Durable blocks for rooms whose v23 state rebuild failed.
 	state_rebuild_pending: Arc<Map>,
+	/// Quarantined historical state associations, shared with the global map.
+	quarantine: Arc<Map>,
 	/// Bounded cache of root lattices and their checkpoint/chain records,
 	/// keyed by structural hash. Lattices are immutable and content-addressed,
 	/// so entries never go stale.
@@ -224,6 +226,9 @@ impl PendingLatticeRecords {
 }
 
 const STATE_REBUILD_PENDING_PREFIX: &[u8] = b"state_rebuild_pending_v23:";
+const STATE_QUARANTINE_EVENT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:event:";
+const STATE_QUARANTINE_SHORT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:short:";
+const STATE_REPAIR_BLOCK_PREFIX: &[u8] = b"state_assoc_repair_block_v1:";
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
 pub type RoomMutexGuard = MutexMapGuard<OwnedRoomId, ()>;
@@ -250,6 +255,7 @@ impl crate::Service for Service {
 				shorteventid_roothandle: args.db["shorteventid_roothandle"].clone(),
 				state_hamt_root_lattices: args.db["state_hamt_root_lattices"].clone(),
 				state_rebuild_pending: args.db["global"].clone(),
+				quarantine: args.db["global"].clone(),
 				lattice_cache: moka::sync::Cache::builder()
 					.max_capacity(u64::from(args.server.config.lthash_cache_capacity))
 					.build(),
@@ -273,6 +279,118 @@ impl Service {
 		[STATE_REBUILD_PENDING_PREFIX, room_id.as_bytes()].concat()
 	}
 
+	fn quarantine_event_key(event_id: &EventId) -> Vec<u8> {
+		[STATE_QUARANTINE_EVENT_PREFIX, event_id.as_bytes()].concat()
+	}
+
+	fn quarantine_short_key(shorteventid: ShortEventId) -> Vec<u8> {
+		let mut key = Vec::with_capacity(STATE_QUARANTINE_SHORT_PREFIX.len().saturating_add(8));
+		key.extend_from_slice(STATE_QUARANTINE_SHORT_PREFIX);
+		key.extend_from_slice(&shorteventid.to_be_bytes());
+		key
+	}
+
+	fn state_repair_block_key(room_id: &RoomId) -> Vec<u8> {
+		[STATE_REPAIR_BLOCK_PREFIX, room_id.as_bytes()].concat()
+	}
+
+	fn quarantine_marker_present(&self, key: &[u8]) -> bool {
+		match self.db.quarantine.get_blocking(key) {
+			| Err(error) if error.is_not_found() => false,
+			| Ok(_) | Err(_) => true,
+		}
+	}
+
+	/// Mark an event's stored state association as quarantined. State reads and
+	/// visibility checks fail closed for quarantined events without clearing or
+	/// replacing any existing rejection/soft-fail flags. Both the event and
+	/// short-ID markers are written when a short mapping exists; readers check
+	/// both views so a restart between writes stays fail-closed.
+	pub(crate) fn quarantine_state_association(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+		reason: &str,
+	) -> Result<()> {
+		let value = format!("{room_id}\0{reason}");
+		self.db
+			.quarantine
+			.insert(&Self::quarantine_event_key(event_id), value.as_bytes());
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => {
+				let key = Self::quarantine_short_key(short);
+				self.db.quarantine.insert(&key, event_id.as_bytes());
+			},
+			| Err(error) if error.is_not_found() => {},
+			| Err(error) => return Err(error),
+		}
+		Ok(())
+	}
+
+	pub(crate) fn clear_state_association_quarantine(&self, event_id: &EventId) -> Result<()> {
+		self.db
+			.quarantine
+			.remove(&Self::quarantine_event_key(event_id));
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => {
+				let key = Self::quarantine_short_key(short);
+				self.db.quarantine.remove(&key);
+			},
+			| Err(error) if error.is_not_found() => {},
+			| Err(error) => return Err(error),
+		}
+		Ok(())
+	}
+
+	pub(crate) fn is_state_association_quarantined(&self, event_id: &EventId) -> bool {
+		if self.quarantine_marker_present(&Self::quarantine_event_key(event_id)) {
+			return true;
+		}
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => self.quarantine_marker_present(&Self::quarantine_short_key(short)),
+			| Err(error) if error.is_not_found() => false,
+			| Err(_) => true,
+		}
+	}
+
+	pub(crate) fn is_short_event_association_quarantined(
+		&self,
+		shorteventid: ShortEventId,
+	) -> bool {
+		if self.quarantine_marker_present(&Self::quarantine_short_key(shorteventid)) {
+			return true;
+		}
+		match self
+			.services
+			.short
+			.get_eventid_from_short_blocking::<OwnedEventId>(shorteventid)
+		{
+			| Ok(event_id) =>
+				self.quarantine_marker_present(&Self::quarantine_event_key(&event_id)),
+			| Err(error) if error.is_not_found() => false,
+			| Err(_) => true,
+		}
+	}
+
+	/// Persist a room-level block while a repair may have written only part of
+	/// its quarantine markers or roots. The block is cleared only after the
+	/// repair rerun has reconciled every marker and root.
+	pub(crate) fn mark_state_repair_blocked(&self, room_id: &RoomId) {
+		self.db
+			.quarantine
+			.insert(&Self::state_repair_block_key(room_id), []);
+	}
+
+	pub(crate) fn clear_state_repair_block(&self, room_id: &RoomId) {
+		self.db
+			.quarantine
+			.remove(&Self::state_repair_block_key(room_id));
+	}
+
+	pub(crate) fn is_state_repair_blocked(&self, room_id: &RoomId) -> bool {
+		self.quarantine_marker_present(&Self::state_repair_block_key(room_id))
+	}
+
 	pub(crate) fn mark_state_rebuild_pending(&self, room_id: &RoomId) {
 		self.db
 			.state_rebuild_pending
@@ -286,6 +404,12 @@ impl Service {
 	}
 
 	pub async fn ensure_room_state_rebuilt(&self, room_id: &RoomId) -> Result<()> {
+		if self.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Unknown(
+				"Room state is blocked by an incomplete historical state repair; run `yolo \
+				 repair-state` first"
+			))));
+		}
 		let key = Self::state_rebuild_pending_key(room_id);
 		match self.db.state_rebuild_pending.get(&key).await {
 			| Ok(_) => Err(err!(Request(Unknown(
@@ -1144,6 +1268,11 @@ impl Service {
 
 	/// Returns the room's current HAMT RootHandle.
 	pub async fn get_room_state_hamt(&self, room_id: &RoomId) -> Result<rezzy::hamt::RootHandle> {
+		if self.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		if let Ok(Some(data)) = self
 			.services
 			.state_hamt
@@ -1206,6 +1335,19 @@ impl Service {
 		&self,
 		shorteventid: ShortEventId,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.is_short_event_association_quarantined(shorteventid) {
+			return Err(err!(Request(Forbidden("Event state association is quarantined"))));
+		}
+		self.get_roothandle_raw(shorteventid).await
+	}
+
+	/// Raw stored-root read for audit/repair verification. This deliberately
+	/// bypasses quarantine so an independent replay can verify and reconcile a
+	/// quarantined association; normal readers must use `get_roothandle`.
+	pub(crate) async fn get_roothandle_raw(
+		&self,
+		shorteventid: ShortEventId,
+	) -> Result<rezzy::hamt::RootHandle> {
 		if let Some(data) = self
 			.services
 			.state_hamt
@@ -1240,6 +1382,61 @@ impl Service {
 
 		let data = legacy?;
 		root_handle_from_bytes(&data)
+	}
+
+	/// Build and persist a repaired full HAMT root, optionally chaining its
+	/// lattice record against a verified base root.
+	pub(crate) fn persist_repaired_hamt_root(
+		&self,
+		room_id: &RoomId,
+		entries: Vec<(rooms::state_hamt::StateHamtKey, rooms::state_hamt::StateHamtValue)>,
+		lattice: &rezzy::incremental::LtHash,
+		base: Option<&rezzy::hamt::RootHandle>,
+		deltas: &[LatticeDelta],
+	) -> Result<(rezzy::hamt::RootHandle, Vec<rooms::state_hamt::store::PendingNode>)> {
+		let structural_key = rooms::state_hamt::room_structural_key(room_id);
+		let (root_handle, root_node) =
+			rooms::state_hamt::build_root(&structural_key, lattice, entries)
+				.map_err(|e| err!(error!("repair: failed to build HAMT root: {e:?}")))?;
+		let nodes = self
+			.services
+			.state_hamt
+			.store
+			.persist_node_recursive_deferred(room_id.as_bytes(), root_node)?;
+		self.persist_root_lattice(&root_handle, lattice, base, deltas);
+		Ok((root_handle, nodes))
+	}
+
+	/// Publish a repaired per-event root and its staged nodes/lattice record
+	/// without touching the room's current-state pointer. The mtxdb write is
+	/// one transaction; the legacy redb root mirror is updated afterwards just
+	/// like the normal event-root path.
+	pub(crate) fn publish_repaired_event_root(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+		shorteventid: ShortEventId,
+		root_handle: &rezzy::hamt::RootHandle,
+		nodes: &[rooms::state_hamt::store::PendingNode],
+	) -> Result<()> {
+		let data = root_handle_to_bytes(root_handle);
+		let lattice = self.lattice_record_for_publish(&root_handle.structural_hash);
+		self.services.state_hamt.store.publish_roots_with_short(
+			room_id.as_bytes(),
+			nodes,
+			event_id.as_bytes(),
+			shorteventid,
+			&data,
+			None,
+			lattice
+				.as_ref()
+				.map(|record| (&root_handle.structural_hash, record.as_ref())),
+		)?;
+		self.finish_lattice_publish(&root_handle.structural_hash);
+		self.db
+			.shorteventid_roothandle
+			.insert(&shorteventid.to_be_bytes(), &data);
+		Ok(())
 	}
 
 	/// Associates an event with a HAMT `RootHandle` without advancing the

@@ -118,6 +118,9 @@ pub async fn state_contains_type_hamt(
 	event_type: &StateEventType,
 ) -> bool {
 	std::future::ready(()).await;
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return false;
+	}
 	let event_type = event_type.to_string();
 	let structural_key = room_structural_key(room_id);
 	let store = &self.services.state_hamt.store;
@@ -143,6 +146,11 @@ pub async fn state_get_event_id_hamt(
 	state_key: &str,
 ) -> Result<OwnedEventId> {
 	std::future::ready(()).await;
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		))));
+	}
 	let structural_key = room_structural_key(room_id);
 	let store = &self.services.state_hamt.store;
 	let root_node =
@@ -239,6 +247,14 @@ pub fn state_full_entries_hamt<'a>(
 	room_id: &'a RoomId,
 	root_handle: rezzy::hamt::RootHandle,
 ) -> futures::stream::BoxStream<'a, Result<((StateEventType, StateKey), OwnedEventId)>> {
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return futures::stream::once(async {
+			Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))))
+		})
+		.boxed();
+	}
 	let load = async move {
 		let mut entries = self.load_state_hamt_leaves(room_id, &root_handle)?;
 		// Sorting keeps iteration deterministic (e.g. a space's
@@ -399,6 +415,11 @@ pub fn load_full_state_hamt(
 	room_id: &RoomId,
 	root_handle: &rezzy::hamt::RootHandle,
 ) -> Result<StateMap<OwnedEventId>> {
+	if self.services.state.is_state_repair_blocked(room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room state is blocked by an incomplete historical state repair"
+		))));
+	}
 	let leaves = self.load_state_hamt_leaves(room_id, root_handle)?;
 	Ok(self
 		.parse_state_hamt_leaves(room_id, &leaves)?
@@ -477,8 +498,35 @@ pub async fn pdu_roothandle_after_event(
 	&self,
 	event_id: &EventId,
 ) -> Result<rezzy::hamt::RootHandle> {
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(event_id)
+	{
+		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
+	}
+	if let Ok(pdu) = self.services.timeline.get_pdu(event_id) {
+		if let Some(room_id) = pdu.room_id() {
+			if self.services.state.is_state_repair_blocked(room_id) {
+				return Err(err!(Request(Forbidden(
+					"Room state is blocked by an incomplete historical state repair"
+				))));
+			}
+		}
+	}
 	let shorteventid = self.services.short.get_shorteventid(event_id).await?;
 	self.services.state.get_roothandle(shorteventid).await
+}
+
+/// Raw stored event-root read used only by audit/repair replay so it can
+/// reconcile markers and roots independently of the quarantine guard.
+#[implement(super::Service)]
+pub(crate) async fn pdu_roothandle_after_event_raw(
+	&self,
+	event_id: &EventId,
+) -> Result<rezzy::hamt::RootHandle> {
+	let shorteventid = self.services.short.get_shorteventid(event_id).await?;
+	self.services.state.get_roothandle_raw(shorteventid).await
 }
 
 /// Returns the HAMT RootHandle for the state immediately *before* this pdu's
@@ -499,7 +547,21 @@ pub async fn pdu_roothandle_before_event(
 	// State before an event is determined by its DAG predecessors, not by the
 	// event that happens to precede it in the repaired linear timeline. The
 	// latter can be a concurrent fork and therefore carry unrelated state.
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(event_id)
+	{
+		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
+	}
 	let pdu = self.services.timeline.get_pdu(event_id)?;
+	if let Some(room_id) = pdu.room_id() {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
+	}
 
 	// A non-state event doesn't change state, so its stored root *is* the state
 	// before it. For a merge event this is the resolved state of all its
@@ -531,6 +593,15 @@ pub async fn pdu_roothandle_before_event(
 
 	if pdu.prev_events().count() == 1 {
 		if let Some(prev_event_id) = pdu.prev_events().next() {
+			if self
+				.services
+				.state
+				.is_state_association_quarantined(prev_event_id)
+			{
+				return Err(err!(Request(Forbidden(
+					"Predecessor state association is quarantined"
+				))));
+			}
 			let shorteventid = self.services.short.get_shorteventid(prev_event_id).await?;
 			if let Ok(root_handle) = self.services.state.get_roothandle(shorteventid).await {
 				return Ok(root_handle);
