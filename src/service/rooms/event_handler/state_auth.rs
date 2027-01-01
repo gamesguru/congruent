@@ -1400,8 +1400,8 @@ mod tests {
 		assert!(believes(&services, &event, &[c, alice, first, rules, renamed]).await);
 	}
 
-	/// Rooms do not need to have power levels, in which case anyone can set them. That
-	/// is no reason to dismiss what others did before.
+	/// Rooms do not need to have power levels from the start. That is no reason to
+	/// dismiss what others did before. Only the creator has the power to set the first.
 	#[conduwuit_macros::async_test]
 	async fn power_levels_may_come_late() {
 		let member = "m.room.member";
@@ -1423,13 +1423,11 @@ mod tests {
 			assert!(believes(&services, before, &[c, alice, rules, bob, opened]).await);
 			assert!(believes(&services, first, &[c, alice, rules, bob, opened]).await);
 			assert!(believes(&services, after, &[c, alice, rules, bob, opened, first]).await);
+			// Without power levels, state events still need more power than Bob has.
+			assert!(!believes(&services, coup, &[c, alice, rules, bob]).await);
 			// Once there are any, all of them have to go back to these.
-			for (event, claimed) in
-				[(coup, &[c, alice, rules, bob][..]), (after, &[c, alice, rules, bob, coup][..])]
-			{
-				let believed = believes(&services, event, claimed).await;
-				assert_eq!(believed, current.is_none(), "{}", event.event_id);
-			}
+			let believed = believes(&services, after, &[c, alice, rules, bob, coup]).await;
+			assert_eq!(believed, current.is_none());
 		}
 	}
 
