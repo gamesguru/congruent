@@ -245,6 +245,74 @@ fn hex(bytes: &[u8]) -> String {
 	output
 }
 
+/// Set by `unify_raw_pdu_id_16_byte` once the server rewrote its PDU id indexes
+/// to offset-binary counts. The schema version cannot decide this because the
+/// encoding changed without a version bump. `pduid_pdu` is never rewritten.
+///
+/// The marker does not prove that every row was converted. Early versions of the
+/// migration committed in chunks and missed index rows that had no matching
+/// `eventid_pduid` row, so either marker state can hold keys in both encodings.
+/// `decode_stream_ordering` rejects a 16-byte key read with the wrong encoding.
+const UNIFIED_PDU_ID_MARKER: &[u8] = b"unify_raw_pdu_id_16_byte";
+
+/// Counts come from one global counter, so a magnitude this large means the key
+/// was read with the wrong encoding.
+const COUNT_LIMIT: i64 = 1 << 62;
+
+/// How a 16-byte PDU id stores its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountEncoding {
+	/// Two's complement. Only normal (positive) counts use the 16-byte form;
+	/// backfilled ids are 24 bytes with a zero tag.
+	Plain,
+	/// Two's complement with the sign bit flipped, for every count.
+	OffsetBinary,
+}
+
+/// Encoding of `eventid_pduid` and `room_pducount_eventid`, selected by the
+/// migration marker rather than by the database schema version.
+fn index_count_encoding(db: &DB) -> ExportResult<CountEncoding> {
+	let Some(global) = db.cf_handle("global") else {
+		return Ok(CountEncoding::Plain);
+	};
+	Ok(if db.get_cf(global, UNIFIED_PDU_ID_MARKER)?.is_some() {
+		CountEncoding::OffsetBinary
+	} else {
+		CountEncoding::Plain
+	})
+}
+
+/// Decode the signed timeline position from a raw PDU id:
+/// `room(8) | count(8)`, or the older backfilled form
+/// `room(8) | zero(8) | count(8)`, whose count is always plain.
+fn decode_stream_ordering(
+	table: &str,
+	pdu_id: &[u8],
+	encoding: CountEncoding,
+) -> Result<i64, String> {
+	let malformed =
+		|reason: &str| format!("malformed PDU id {} in {table}: {reason}", hex(pdu_id));
+	let count_at = |start: usize| {
+		let mut bytes = [0_u8; 8];
+		bytes.copy_from_slice(&pdu_id[start..start + 8]);
+		i64::from_be_bytes(bytes)
+	};
+	let (count, valid) = match (pdu_id.len(), encoding) {
+		| (16, CountEncoding::Plain) => (count_at(8), 0..COUNT_LIMIT),
+		| (16, CountEncoding::OffsetBinary) =>
+			(count_at(8) ^ i64::MIN, 1 - COUNT_LIMIT..COUNT_LIMIT),
+		| (24, _) if count_at(8) != 0 => {
+			return Err(malformed("the backfill tag is not zero"));
+		},
+		| (24, _) => (count_at(16), 1 - COUNT_LIMIT..1),
+		| _ => return Err(malformed("expected 16 or 24 bytes")),
+	};
+	if !valid.contains(&count) {
+		return Err(malformed(&format!("count {count} is impossible for {encoding:?} keys")));
+	}
+	Ok(count)
+}
+
 fn event_line(out: &mut impl Write, event: &Event) -> Result<(), Box<dyn std::error::Error>> {
 	let mut record = Object::new();
 	record.insert("t".into(), Value::String("event".into()));
@@ -866,6 +934,7 @@ pub fn export(
 	options.set_track_and_verify_wals_in_manifest(true);
 	let names = DB::list_cf(&options, rocks_path)?;
 	let db = crate::SecondaryDb::open(&options, rocks_path, &names)?;
+	let index_encoding = index_count_encoding(&db)?;
 	let inferred_server = if server_override.is_none() {
 		Some(infer_server_name(&db)?)
 	} else {
@@ -888,24 +957,6 @@ pub fn export(
 		}
 	}
 
-	let decode_stream_ordering = |pdu_id: &[u8]| -> Option<i64> {
-		// Normal ids are shortroomid(8) + offset-binary count(8); backfilled
-		// ids insert an 8-byte zero marker and store the count as a plain
-		// two's-complement i64, so only the 16-byte form needs the offset
-		// removed.
-		let (range, offset_binary) = match pdu_id.len() {
-			| 16 => (8..16, true),
-			| 24 => (16..24, false),
-			| _ => return None,
-		};
-		let mut count_bytes = [0u8; 8];
-		count_bytes.copy_from_slice(&pdu_id[range]);
-		if offset_binary {
-			count_bytes[0] ^= 0x80;
-		}
-		Some(i64::from_be_bytes(count_bytes))
-	};
-
 	let mut event_to_room: HashMap<String, String> = HashMap::new();
 	let mut event_to_stream_order: HashMap<String, i64> = HashMap::new();
 	let rejection_codes = event_codes(&db, "eventid_rejections")?;
@@ -922,9 +973,8 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			if let Some(stream_ord) = decode_stream_ordering(&pdu_id) {
-				event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
-			}
+			let stream_ord = decode_stream_ordering("eventid_pduid", &pdu_id, index_encoding)?;
+			event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
 		}
 	}
 	for (pdu_id, event_id) in rows(&db, "room_pducount_eventid")? {
@@ -937,9 +987,9 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			if let Some(stream_ord) = decode_stream_ordering(&pdu_id) {
-				event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
-			}
+			let stream_ord =
+				decode_stream_ordering("room_pducount_eventid", &pdu_id, index_encoding)?;
+			event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
 		}
 	}
 	let mut events: BTreeMap<String, BTreeMap<String, Event>> = BTreeMap::new();
@@ -993,9 +1043,12 @@ pub fn export(
 		// timeline PDUs, so pass the fallback as None.
 		let (mut event, mismatch) = parse_pdu(&raw, None, &mut event_to_room)
 			.map_err(|error| format!("bad pduid_pdu row {}: {error}", hex(&pdu_id)))?;
+		// The server never rewrote this legacy table, even in databases whose
+		// index tables use the newer encoding.
+		let stream_ord = decode_stream_ordering("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
 		timeline_ids.insert(event.id.clone());
 		if event.stream_ordering.is_none() {
-			event.stream_ordering = decode_stream_ordering(&pdu_id);
+			event.stream_ordering = Some(stream_ord);
 		}
 		id_mismatches += usize::from(mismatch);
 		add(event);
@@ -1492,5 +1545,205 @@ mod tests {
 		assert_eq!(padded.len(), 44);
 		assert!(padded.ends_with('='));
 		assert_eq!(padded.trim_end_matches('=').len() * 3 / 4, 32);
+	}
+
+	fn old_normal_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(16);
+		key.extend_from_slice(&room.to_be_bytes());
+		key.extend_from_slice(&count.to_be_bytes());
+		key
+	}
+
+	fn old_backfilled_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(24);
+		key.extend_from_slice(&room.to_be_bytes());
+		key.extend_from_slice(&[0_u8; 8]);
+		key.extend_from_slice(&count.to_be_bytes());
+		key
+	}
+
+	fn canonical_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(16);
+		key.extend_from_slice(&room.to_be_bytes());
+		let mut count_bytes = count.to_be_bytes();
+		count_bytes[0] ^= 0x80;
+		key.extend_from_slice(&count_bytes);
+		key
+	}
+
+	#[test]
+	fn plain_keys_preserve_normal_and_backfilled_counts() {
+		let decode = |key: &[u8]| decode_stream_ordering("test", key, CountEncoding::Plain);
+		assert_eq!(decode(&old_normal_count_key(7, 42)).unwrap(), 42);
+		assert_eq!(decode(&old_backfilled_count_key(7, -7)).unwrap(), -7);
+	}
+
+	#[test]
+	fn unified_index_keys_use_offset_binary_decoding() {
+		let decode =
+			|key: &[u8]| decode_stream_ordering("test", key, CountEncoding::OffsetBinary);
+		assert_eq!(decode(&canonical_count_key(7, 42)).unwrap(), 42);
+		assert_eq!(decode(&canonical_count_key(7, -7)).unwrap(), -7);
+		// A backfilled row the migration left behind is still plain.
+		assert_eq!(decode(&old_backfilled_count_key(7, -42)).unwrap(), -42);
+	}
+
+	#[test]
+	fn backfilled_history_sorts_before_normal_history() {
+		for encoding in [CountEncoding::Plain, CountEncoding::OffsetBinary] {
+			let (normal, backfilled) = match encoding {
+				| CountEncoding::Plain =>
+					(old_normal_count_key(7, 42), old_backfilled_count_key(7, -7)),
+				| CountEncoding::OffsetBinary =>
+					(canonical_count_key(7, 42), canonical_count_key(7, -7)),
+			};
+			let normal_order = decode_stream_ordering("test", &normal, encoding).unwrap();
+			let backfilled_order = decode_stream_ordering("test", &backfilled, encoding).unwrap();
+			assert!(backfilled_order < normal_order, "{encoding:?}");
+		}
+	}
+
+	#[test]
+	fn malformed_pdu_ids_are_reported() {
+		let cases = [
+			(vec![0_u8; 15], CountEncoding::Plain),
+			(old_normal_count_key(7, -42), CountEncoding::Plain),
+			(canonical_count_key(7, 42), CountEncoding::Plain),
+			(canonical_count_key(7, -42), CountEncoding::Plain),
+			(old_normal_count_key(7, 42), CountEncoding::OffsetBinary),
+			(old_normal_count_key(7, -42), CountEncoding::OffsetBinary),
+			(
+				{
+					let mut key = old_backfilled_count_key(7, -42);
+					key[8] = 1;
+					key
+				},
+				CountEncoding::Plain,
+			),
+			(
+				{
+					let mut key = old_backfilled_count_key(7, -42);
+					key[8] = 1;
+					key
+				},
+				CountEncoding::OffsetBinary,
+			),
+			(old_backfilled_count_key(7, 42), CountEncoding::Plain),
+			(old_backfilled_count_key(7, 42), CountEncoding::OffsetBinary),
+		];
+		for (key, encoding) in cases {
+			let error = decode_stream_ordering("some_table", &key, encoding).unwrap_err();
+			assert!(error.contains("malformed"), "{error}");
+			assert!(error.contains("some_table"), "{error}");
+			assert!(error.contains(&hex(&key)), "{error}");
+		}
+	}
+
+	fn write_position_fixture(rocks: &Path, schema_version: u64, unified: bool) {
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let names =
+			["global", "eventid_pdu", "eventid_pduid", "pduid_pdu", "room_pducount_eventid"];
+		let db = DB::open_cf(&options, rocks, names).unwrap();
+		let cf = |name| db.cf_handle(name).unwrap();
+		db.put_cf(cf("global"), b"version", schema_version.to_be_bytes())
+			.unwrap();
+		if unified {
+			db.put_cf(cf("global"), UNIFIED_PDU_ID_MARKER, b"").unwrap();
+		}
+		let room = "!room:example.org";
+		let body = |id: &str| {
+			format!(
+				r#"{{"event_id":"{id}","room_id":"{room}","type":"m.room.message","content":{{}},"prev_events":[],"auth_events":[]}}"#
+			)
+			.into_bytes()
+		};
+		db.put_cf(cf("eventid_pdu"), b"$normal", body("$normal"))
+			.unwrap();
+		db.put_cf(cf("eventid_pdu"), b"$backfilled", body("$backfilled"))
+			.unwrap();
+		let (normal, backfilled) = if unified {
+			(canonical_count_key(7, 42), canonical_count_key(7, -7))
+		} else {
+			(old_normal_count_key(7, 42), old_backfilled_count_key(7, -7))
+		};
+		db.put_cf(cf("eventid_pduid"), b"$backfilled", &backfilled)
+			.unwrap();
+		db.put_cf(cf("room_pducount_eventid"), &normal, b"$normal")
+			.unwrap();
+		// `pduid_pdu` is never rewritten by the server migration, even in a
+		// database whose index tables use the unified encoding.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 17), body("$pduid_normal"))
+			.unwrap();
+		db.put_cf(cf("pduid_pdu"), old_backfilled_count_key(7, -5), body("$pduid_backfilled"))
+			.unwrap();
+	}
+
+	#[test]
+	fn repeated_export_is_deterministic_and_preserves_positions() {
+		for (label, schema_version, unified) in [
+			("v19-legacy", 19, false),
+			("v19-converted", 19, true),
+			("v21-unified", 21, true),
+		] {
+			let root = std::env::temp_dir()
+				.join(format!("mtxdb-export-positions-{label}-{}", std::process::id()));
+			let _ = fs::remove_dir_all(&root);
+			fs::create_dir_all(&root).unwrap();
+			let rocks = root.join("rocks");
+			write_position_fixture(&rocks, schema_version, unified);
+			let out1 = root.join("out1");
+			let out2 = root.join("out2");
+			export(&rocks, &out1, Some("example.org")).unwrap();
+			export(&rocks, &out2, Some("example.org")).unwrap();
+
+			let mut first: Vec<_> = fs::read_dir(&out1)
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect();
+			let mut second: Vec<_> = fs::read_dir(&out2)
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect();
+			first.sort();
+			second.sort();
+			assert_eq!(first, second);
+			for name in &first {
+				assert_eq!(
+					fs::read(out1.join(name)).unwrap(),
+					fs::read(out2.join(name)).unwrap(),
+					"{label} file {}",
+					name.to_string_lossy(),
+				);
+			}
+
+			let room_file = out1.join(format!("room-{}.jsonl", safe_name("!room:example.org")));
+			let mut positions = BTreeMap::new();
+			for line in fs::read_to_string(&room_file).unwrap().lines() {
+				let record = Value::parse_bytes(line.as_bytes()).unwrap();
+				if record.get("t").and_then(Value::as_str) != Some("event") {
+					continue;
+				}
+				let id = record
+					.get("event_id")
+					.and_then(Value::as_str)
+					.unwrap()
+					.to_owned();
+				let position = record
+					.get("stream_ordering")
+					.and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|n| n as i64)))
+					.unwrap();
+				positions.insert(id, position);
+			}
+			let expected = BTreeMap::from([
+				("$backfilled".to_owned(), -7_i64),
+				("$normal".to_owned(), 42_i64),
+				("$pduid_backfilled".to_owned(), -5_i64),
+				("$pduid_normal".to_owned(), 17_i64),
+			]);
+			assert_eq!(positions, expected, "{label}");
+			let _ = fs::remove_dir_all(&root);
+		}
 	}
 }
