@@ -2905,8 +2905,8 @@ mod tests {
 		assert!(error.contains("no accepted forward extremity"), "{error}");
 	}
 
-	/// A rebuild excludes an unauthorized event without a stored rejection, and
-	/// the unverified descendants which build on it, without writing a verdict.
+	/// A rebuild excludes an unauthorized event without a stored rejection,
+	/// but not the valid events after it, and writes no verdict.
 	#[conduwuit_macros::async_test]
 	async fn state_rebuild_excludes_unauthorized_event_without_verdict() {
 		use slipstream::events::StateEventType;
@@ -2961,7 +2961,7 @@ mod tests {
 				.room_state_get(&room, &StateEventType::RoomTopic, "")
 				.await
 				.unwrap();
-			assert_eq!(current.event_id, accepted.event_id);
+			assert_eq!(current.event_id, after.event_id);
 			for event in [forged, after] {
 				assert!(!metadata.is_event_rejected(&event.event_id).unwrap());
 				assert!(!metadata.is_event_soft_failed(&event.event_id).unwrap());
@@ -2987,7 +2987,7 @@ mod tests {
 			.room_state_get(&room, &StateEventType::RoomTopic, "")
 			.await
 			.unwrap();
-		assert_eq!(current.event_id, accepted.event_id);
+		assert_eq!(current.event_id, after.event_id);
 		assert!(
 			reopened
 				.rooms
@@ -2996,6 +2996,8 @@ mod tests {
 				.await
 				.unwrap() == roots[0]
 		);
+
+		// The audit is stricter, and does not vouch for what follows.
 		let report = reopened
 			.rooms
 			.timeline
@@ -3004,6 +3006,92 @@ mod tests {
 			.unwrap();
 		assert_eq!(report.unauthorized_samples, vec![forged.event_id.clone()]);
 		assert_eq!(report.unverifiable_samples, vec![after.event_id.clone()]);
+	}
+
+	/// One bad event must not freeze the room: valid events after a rejected or
+	/// unauthorized one still count, and events behind a gap are not denied.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_judges_events_after_a_bad_one_by_themselves() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		for case in ["unauthorized", "rejected", "gap"] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let member = "m.room.member";
+			let topic = ("m.room.topic", Some(""));
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+			// Bob gives himself power, and then uses it.
+			let grab = &event("grab", BOB, LEVELS, &power(BOB, ""), &[c, first, bob], Some(bob));
+			let forged = &event(
+				"forged",
+				BOB,
+				topic,
+				r#"{"topic":"forged"}"#,
+				&[c, grab, bob],
+				Some(grab),
+			);
+			let valid = &event(
+				"valid",
+				ALICE,
+				topic,
+				r#"{"topic":"valid"}"#,
+				&[c, alice, first],
+				Some(forged),
+			);
+			let tip = &event("tip", BOB, LEVELS, &power(BOB, ""), &[c, first, bob], Some(valid));
+			let all = [c, alice, first, rules, bob, grab, forged, valid, tip];
+			let stored: Vec<&PduEvent> = match case {
+				// The body of `bob` was never received.
+				| "gap" => vec![c, alice, first, rules, valid],
+				| _ => all.to_vec(),
+			};
+			store(&services, &stored, Some(first)).await;
+			let metadata = &services.rooms.pdu_metadata;
+			if case == "rejected" {
+				for event in [grab, forged, tip] {
+					metadata
+						.mark_event_rejected(&event.event_id, RejectionCode::AuthCheckFailed.tag())
+						.unwrap();
+				}
+			}
+			let owned: Vec<PduEvent> = stored.iter().map(|event| (*event).clone()).collect();
+			let judged = verdicts(&services, &owned);
+
+			let mut roots = Vec::new();
+			for _ in 0..2 {
+				services.rooms.timeline.rebuild_state(&room).await.unwrap();
+				let state = &services.rooms.state_accessor;
+				let current = state
+					.room_state_get(&room, &StateEventType::RoomTopic, "")
+					.await
+					.unwrap();
+				assert_eq!(current.event_id, valid.event_id, "{case}");
+				if case != "gap" {
+					let levels = state
+						.room_state_get(&room, &StateEventType::RoomPowerLevels, "")
+						.await
+						.unwrap();
+					assert_eq!(levels.event_id, first.event_id, "{case}");
+				}
+				assert_eq!(verdicts(&services, &owned), judged, "{case}");
+				roots.push(crate::rooms::state::root_handle_to_bytes(
+					&services
+						.rooms
+						.state
+						.get_room_state_hamt(&room)
+						.await
+						.unwrap(),
+				));
+			}
+			assert_eq!(roots[0], roots[1], "{case}");
+		}
 	}
 
 	/// A rebuild keeps a rejection even if the event would pass authorization,
