@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::{
+	collections::HashSet,
+	sync::{Arc, Weak},
+};
 
 use conduwuit::{
-	Result,
+	Result, SyncMutex,
 	arrayvec::ArrayVec,
 	debug, err,
 	matrix::{Event, PduCount},
@@ -22,6 +25,12 @@ use crate::{
 	},
 };
 
+/// The events rejected since [`Data::watch_rejections`] returned this.
+///
+/// Rejecting an event again for the same reason leaves its verdict as it was,
+/// so the stored verdict alone does not show that it was judged again.
+pub struct RejectionWatch(Arc<SyncMutex<HashSet<OwnedEventId>>>);
+
 pub(super) struct Data {
 	tofrom_relation: Arc<Map>,
 	referencedevents: Arc<Map>,
@@ -29,6 +38,11 @@ pub(super) struct Data {
 	msc2836_reported_children: Arc<Map>,
 	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
 	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
+	rejection_watches: SyncMutex<Vec<Weak<SyncMutex<HashSet<OwnedEventId>>>>>,
+	/// Serializes rejection writes with watch registration, so a rejection
+	/// cannot start before a watch and write after it was registered without
+	/// being seen by that watch.
+	rejection_gate: SyncMutex<()>,
 	services: Services,
 }
 
@@ -57,6 +71,8 @@ impl Data {
 			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
 				args.mtxdb.clone(),
 			),
+			rejection_watches: SyncMutex::default(),
+			rejection_gate: SyncMutex::default(),
 			services: Services {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 			},
@@ -290,8 +306,34 @@ impl Data {
 		})
 	}
 
+	pub(super) fn watch_rejections(&self) -> RejectionWatch {
+		let _gate = self.rejection_gate.lock();
+		let rejected = Arc::new(SyncMutex::default());
+		self.rejection_watches
+			.lock()
+			.push(Arc::downgrade(&rejected));
+		RejectionWatch(rejected)
+	}
+
+	/// Must come before the verdict is written. [`Self::clear_rejections`] looks
+	/// at the watch while it holds the verdict's write lock, so it either sees
+	/// the event here or commits before the new rejection is written.
+	fn note_rejections(&self, event_ids: &[&EventId]) {
+		self.rejection_watches.lock().retain(|watch| {
+			let Some(rejected) = watch.upgrade() else {
+				return false;
+			};
+			rejected
+				.lock()
+				.extend(event_ids.iter().map(|&event_id| event_id.to_owned()));
+			true
+		});
+	}
+
 	pub(super) fn mark_event_rejected(&self, event_id: &EventId, reason: &str) -> Result<()> {
 		let new_code = RejectionCode::parse(reason).unwrap_or(RejectionCode::Unknown);
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(&[event_id]);
 		self.update_verdict(event_id, |verdict| {
 			if verdict.rejection.is_some_and(|old| {
 				!RejectionCode::from_u8(old).is_retryable() && new_code.is_retryable()
@@ -316,6 +358,8 @@ impl Data {
 			.iter()
 			.map(|event_id| event_id.as_bytes())
 			.collect();
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(event_ids);
 		self.mtxdb_verdicts
 			.update_many(&ids, |_event_id, verdict| {
 				if verdict.rejection.is_some_and(|old| {
@@ -383,14 +427,14 @@ impl Data {
 	pub(super) fn verdict_flagged_batch(
 		&self,
 		event_ids: &[OwnedEventId],
-	) -> Result<std::collections::HashSet<OwnedEventId>> {
+	) -> Result<HashSet<OwnedEventId>> {
 		if event_ids.is_empty() {
-			return Ok(std::collections::HashSet::new());
+			return Ok(HashSet::new());
 		}
 
 		let verdicts = self.get_verdicts(event_ids)?;
 
-		let mut flagged = std::collections::HashSet::new();
+		let mut flagged = HashSet::new();
 		for (event_id, verdict) in event_ids.iter().zip(verdicts) {
 			if verdict.is_some_and(|value| value.rejection.is_some() || value.soft_fail.is_some())
 			{
@@ -403,6 +447,39 @@ impl Data {
 
 	pub(super) fn unmark_event_rejected(&self, event_id: &EventId) -> Result<()> {
 		self.update_verdict(event_id, |v| v.rejection = None)
+	}
+
+	pub(super) fn clear_rejections(
+		&self,
+		rejections: &std::collections::HashMap<OwnedEventId, u8>,
+		watch: &RejectionWatch,
+	) -> Result<()> {
+		if rejections.is_empty() {
+			return Ok(());
+		}
+		let expected: std::collections::HashMap<&[u8], (&OwnedEventId, u8)> = rejections
+			.iter()
+			.map(|(event_id, code)| (event_id.as_bytes(), (event_id, *code)))
+			.collect();
+		let ids: Vec<&[u8]> = expected.keys().copied().collect();
+		let result = self
+			.mtxdb_verdicts
+			.update_many(&ids, |event_id, verdict| {
+				if let Some((event_id, code)) = expected.get(event_id)
+					&& verdict.rejection == Some(*code)
+					&& !watch.0.lock().contains(*event_id)
+				{
+					verdict.rejection = None;
+				}
+			})
+			.map_err(|error| err!(Database("Failed to clear mtxdb rejections: {error}")));
+		// Refresh even after a failure: earlier buckets may have committed.
+		for event_id in rejections.keys() {
+			if let Err(error) = self.refresh_room_flags(event_id) {
+				warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");
+			}
+		}
+		result
 	}
 
 	/// Removes any soft-fail or rejection markers applied to the target PDU

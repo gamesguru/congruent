@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
 use self::data::Data;
+pub use self::data::RejectionWatch;
 use crate::{
 	Dep,
 	rooms::{self, timeline::PdusIterItem},
@@ -552,6 +553,31 @@ impl Service {
 	pub fn unmark_event_rejected(&self, event_id: &EventId) -> Result<()> {
 		self.services.short.leanevent_cache.invalidate(event_id);
 		self.db.unmark_event_rejected(event_id)
+	}
+
+	/// Starts recording which events are rejected, for
+	/// [`Self::clear_rejections`]. Call it before reading the rejections.
+	#[must_use]
+	pub fn watch_rejections(&self) -> RejectionWatch { self.db.watch_rejections() }
+
+	/// Clear the given rejections, leaving the rest of each verdict alone. An
+	/// event is skipped if it was judged again after the caller read it: its
+	/// rejection has another code, or `watch` saw it rejected, even for the same
+	/// reason.
+	///
+	/// Each verdict bucket commits separately. Repeating the call after a
+	/// failure finishes the job.
+	pub fn clear_rejections(
+		&self,
+		rejections: &std::collections::HashMap<OwnedEventId, u8>,
+		watch: &RejectionWatch,
+	) -> Result<()> {
+		let result = self.db.clear_rejections(rejections, watch);
+		// Also after a failure, because earlier buckets may have been committed.
+		for event_id in rejections.keys() {
+			self.services.short.leanevent_cache.invalidate(event_id);
+		}
+		result
 	}
 
 	/// Returns true if the event is not rejected. Soft-failed events ARE

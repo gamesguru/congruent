@@ -25,6 +25,8 @@ use std::{fmt::Write, ops::Bound, sync::Arc};
 pub use append::AppendPduContext;
 use async_trait::async_trait;
 pub use conduwuit_core::matrix::pdu::{PduId, RawPduId, ShortRoomId, TopoToken};
+#[cfg(test)]
+pub(crate) use rebuild_state::UNRESOLVABLE;
 pub use reconciliation::RoomReconciliationState;
 /// Proof that the caller already holds `Service::mutex_insert` for a room.
 /// Threaded through the state-transition path so the outlier demotion step

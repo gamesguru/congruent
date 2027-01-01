@@ -410,15 +410,35 @@ impl super::Service {
 	/// DB. Memory usage is dominated by metadata vectors and state groups, NOT
 	/// by full PduEvent JSON. For a 60K-event room this uses ~50MB instead of
 	/// the previous ~4GB.
+	///
+	/// Timeline events are authoritative, so a successful rebuild clears their
+	/// rejections, except of events rejected again while it ran. They are cleared
+	/// last, once the rebuilt state is published.
+	///
+	/// A rebuild that fails before publishing the state clears no verdict. One
+	/// that fails while clearing has already published the state and may have
+	/// cleared some of the rejections, because each verdict bucket commits
+	/// separately. Running the rebuild again clears the rest.
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
+		// Before the verdicts are read, so that no later rejection is missed.
+		let rejection_watch = self.services.pdu_metadata.watch_rejections();
+
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
-		let (events_meta, room_version, state_pdus, _diagnostics) =
+		let (events_meta, room_version, state_pdus, _diagnostics, rejections) =
 			self.rebuild_stream_events(room_id, false).await?;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
 		let event_set: HashSet<OwnedEventId> =
 			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
+
+		// The timeline sort appends the events of a cycle in arbitrary order, so
+		// their state would depend on that order rather than on their parents.
+		if timeline_has_cycle(&events_meta, &event_set) {
+			return Err(err!(Database(
+				"rebuild_state: predecessor graph of {room_id} contains a cycle"
+			)));
+		}
 
 		// Phase 2b: Pre-compute auth chains bottom-up (iterative DFS)
 		eprintln!("[rebuild_state] Phase 2b: computing auth chains...");
@@ -463,6 +483,11 @@ impl super::Service {
 			&state_lock,
 			&[],
 		)?;
+		// The state is published by now. A failure here may leave only some of the
+		// rejections cleared; rerunning the rebuild clears the rest.
+		self.services
+			.pdu_metadata
+			.clear_rejections(&rejections, &rejection_watch)?;
 		self.services.state_cache.update_joined_count(room_id).await;
 		self.services.state.clear_state_rebuild_pending(room_id);
 
@@ -826,7 +851,7 @@ impl super::Service {
 		room_id: &RoomId,
 		collect_repair: bool,
 	) -> Result<ReplayData> {
-		let (events_meta, room_version, mut state_pdus, diagnostics) =
+		let (events_meta, room_version, mut state_pdus, diagnostics, _) =
 			self.rebuild_stream_events(room_id, true).await?;
 
 		// Replay tracks rejected and soft-failed events separately from the raw
@@ -1135,6 +1160,9 @@ impl super::Service {
 	// ── Phase 1: Stream events and collect metadata ──
 	// Now extracts auth_events and event_type directly, eliminating the need
 	// for Phase 2 (prefetch).
+	//
+	// Never writes verdicts. The last element holds the rejection codes of the
+	// timeline events, for the caller to clear after a successful rebuild.
 
 	async fn rebuild_stream_events(
 		&self,
@@ -1145,6 +1173,7 @@ impl super::Service {
 		RoomVersionId,
 		Vec<Option<rezzy::LeanEvent>>,
 		TimelineReadDiagnostics,
+		HashMap<OwnedEventId, u8>,
 	)> {
 		// Small in tests, so that they cross batch boundaries.
 		const PDU_BATCH: usize = if cfg!(test) { 4 } else { 4096 };
@@ -1170,6 +1199,7 @@ impl super::Service {
 
 		let mut events_meta: Vec<EventMeta> = Vec::new();
 		let mut state_pdus: Vec<Option<rezzy::LeanEvent>> = Vec::new();
+		let mut rejections: HashMap<OwnedEventId, u8> = HashMap::new();
 		let mut room_version = if read_only {
 			self.services
 				.short
@@ -1186,15 +1216,14 @@ impl super::Service {
 
 		for chunk in sorted.chunks(PDU_BATCH) {
 			let verdicts = self.services.pdu_metadata.get_verdicts(chunk.iter())?;
-			let flagged: HashSet<OwnedEventId> = chunk
-				.iter()
-				.zip(verdicts)
-				.filter_map(|(event_id, verdict)| {
-					verdict
-						.is_some_and(|value| value.rejection.is_some())
-						.then(|| event_id.clone())
-				})
-				.collect();
+			rejections.extend(
+				chunk
+					.iter()
+					.zip(verdicts)
+					.filter_map(|(event_id, verdict)| {
+						verdict?.rejection.map(|code| (event_id.clone(), code))
+					}),
+			);
 			let mut references: Vec<OwnedEventId> = Vec::new();
 			let mut joins: Vec<OwnedUserId> = Vec::new();
 			let db = self.db.clone();
@@ -1220,7 +1249,7 @@ impl super::Service {
 					))),
 			};
 			// A rebuild must have every event. Check the whole batch before
-			// processing it, because processing clears verdicts and writes caches.
+			// processing it, because processing writes caches.
 			if !read_only {
 				if let Some((eid, e)) = chunk
 					.iter()
@@ -1246,13 +1275,6 @@ impl super::Service {
 					.state_key()
 					.map(|sk| (pdu.kind().to_string(), sk.to_owned()));
 				let depth = pdu.depth();
-
-				// Timeline events are authoritative; clear any stale rejection flags.
-				// Skip the read-modify-write commit when the event carries no verdict
-				// record.
-				if !read_only && flagged.contains(&eid) {
-					self.services.pdu_metadata.unmark_event_rejected(&eid)?;
-				}
 
 				if *pdu.kind() == TimelineEventType::RoomCreate {
 					if let Ok(create_content) = slipstream::codec::from_str::<
@@ -1332,7 +1354,7 @@ impl super::Service {
 			start.elapsed(),
 			room_version,
 		);
-		Ok((events_meta, room_version, state_pdus, diagnostics))
+		Ok((events_meta, room_version, state_pdus, diagnostics, rejections))
 	}
 
 	// ── Phase 2b: Pre-compute auth chains bottom-up ──
@@ -1547,6 +1569,11 @@ enum StateUpdateOwned {
 	},
 }
 
+/// Resolution fails once it reaches this event, after resolving everything
+/// before it.
+#[cfg(test)]
+pub(crate) const UNRESOLVABLE: &str = "$unresolvable:test.conduwuit.local";
+
 /// Compute the state at each target event and send it to `tx`. Rezzy's stable
 /// rules reject every event of an MSC3389 room, so those name their own rules.
 fn stream_state(
@@ -1576,6 +1603,10 @@ fn stream_state_with<R: rezzy::basespec::rules::Rules>(
 	let empty_key = String::new();
 	rezzy::StreamingInputs::with_rules(rules, &target_refs, events, version, &empty_key)
 		.try_compute_optimized(|id, update| {
+			#[cfg(test)]
+			if id == UNRESOLVABLE {
+				return Err("injected failure");
+			}
 			let owned_update = match update {
 				| rezzy::StateUpdate::New { state, hash } =>
 					StateUpdateOwned::New { state, hash: Box::new(*hash) },

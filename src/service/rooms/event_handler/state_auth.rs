@@ -892,12 +892,19 @@ fn first_power_levels(&self, room_id: &RoomId, event_id: &EventId) -> Option<Pdu
 
 #[cfg(test)]
 mod tests {
-	use std::{collections::HashMap, time::Instant};
+	use std::{collections::HashMap, sync::Arc, time::Instant};
 
-	use conduwuit::{PduEvent, matrix::Event};
+	use conduwuit::{PduEvent, Server, matrix::Event};
+	use conduwuit_mtxdb::verdicts::Verdict;
 	use slipstream::{CanonicalJsonObject, EventId, OwnedEventId, RoomVersionId, codec, room_id};
 
-	use crate::{Services, rooms::state::tests::setup_test_services_with};
+	use crate::{
+		Services,
+		rooms::{
+			pdu_metadata::SoftFailCode,
+			state::tests::{TempDbGuard, setup_test_services_with},
+		},
+	};
 
 	const ALICE: &str = "@alice:test.conduwuit.local";
 	const BOB: &str = "@bob:remote.conduwuit.local";
@@ -2044,22 +2051,25 @@ mod tests {
 		chain
 	}
 
-	/// Replaces the stored bodies, leaving the recorded edges and all timeline
+	/// Replaces a stored body, leaving the recorded edges and all timeline
 	/// indexes intact.
+	fn replace_body(services: &Services, event: &PduEvent, body: &[u8]) {
+		let prev: Vec<&[u8]> = event.prev_events().map(AsRef::as_ref).collect();
+		let auth: Vec<&[u8]> = event.auth_events().map(AsRef::as_ref).collect();
+		conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone())
+			.write_event_with_edges(
+				b"!room:test.conduwuit.local",
+				event.event_id.as_bytes(),
+				body,
+				&prev,
+				&auth,
+			)
+			.unwrap();
+	}
+
 	fn corrupt_bodies(services: &Services, events: &[&PduEvent]) {
-		let adapter = conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone());
 		for event in events {
-			let prev: Vec<&[u8]> = event.prev_events().map(AsRef::as_ref).collect();
-			let auth: Vec<&[u8]> = event.auth_events().map(AsRef::as_ref).collect();
-			adapter
-				.write_event_with_edges(
-					b"!room:test.conduwuit.local",
-					event.event_id.as_bytes(),
-					b"not json",
-					&prev,
-					&auth,
-				)
-				.unwrap();
+			replace_body(services, event, b"not json");
 		}
 	}
 
@@ -2158,6 +2168,232 @@ mod tests {
 		assert!(error.contains(chain[2].event_id.as_str()), "{error}");
 		assert!(error.contains("malformed"), "{error}");
 		assert!(verdicts.is_event_rejected(&chain[1].event_id).unwrap());
+	}
+
+	type TestServices = (TempDbGuard, Arc<Server>, Arc<Services>);
+
+	fn verdicts(services: &Services, chain: &[PduEvent]) -> Vec<Option<Verdict>> {
+		services
+			.rooms
+			.pdu_metadata
+			.get_verdicts(chain.iter().map(|event| &event.event_id))
+			.unwrap()
+	}
+
+	/// A stored [`message_chain`] with a rejected and a soft-failed event in its
+	/// first read batch, and an event which is both in its second.
+	async fn judged_chain() -> (TestServices, Vec<PduEvent>) { judged(message_chain()).await }
+
+	/// The same for a room which starts with a [`message_chain`].
+	async fn judged(chain: Vec<PduEvent>) -> (TestServices, Vec<PduEvent>) {
+		let (guard, server, services) = setup_test_services_with("").await;
+		store(&services, &chain.iter().collect::<Vec<_>>(), None).await;
+		let metadata = &services.rooms.pdu_metadata;
+		for event in [&chain[1], &chain[5]] {
+			metadata
+				.mark_event_rejected(&event.event_id, "test")
+				.unwrap();
+		}
+		for (event, ordering) in [(&chain[2], 7), (&chain[5], 8)] {
+			metadata
+				.mark_event_soft_failed_at(&event.event_id, SoftFailCode::Manual, ordering)
+				.unwrap();
+		}
+		((guard, server, services), chain)
+	}
+
+	/// Rebuilds a damaged [`judged_chain`], which must fail with `reason` and
+	/// leave the verdicts on disk as they were.
+	async fn assert_failed_rebuild_keeps_verdicts(
+		(guard, server, services): TestServices,
+		chain: &[PduEvent],
+		reason: &str,
+	) {
+		let room = room_id!("!room:test.conduwuit.local");
+		let before = verdicts(&services, chain);
+		for i in [1, 2, 5] {
+			assert!(before[i].is_some(), "event {i} has a verdict to lose");
+		}
+
+		let error = services
+			.rooms
+			.timeline
+			.rebuild_state(&room)
+			.await
+			.expect_err("the rebuild must fail")
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+		assert_eq!(verdicts(&services, chain), before);
+
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert_eq!(verdicts(&reopened, chain), before);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_verdicts_when_the_last_batch_is_malformed() {
+		let (test, chain) = judged_chain().await;
+		corrupt_bodies(&test.2, &[&chain[10]]);
+		assert_failed_rebuild_keeps_verdicts(test, &chain, "malformed").await;
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_verdicts_when_the_last_event_is_missing() {
+		use conduwuit::matrix::pdu::{PduCount, PduId, RawPduId};
+
+		let (test, chain) = judged_chain().await;
+		let services = &test.2;
+		let room = room_id!("!room:test.conduwuit.local");
+		let ghost = EventId::parse("$ghost:test.conduwuit.local").unwrap();
+		let short = &services.rooms.short;
+		let pdu_id: RawPduId = PduId {
+			shortroomid: short.get_or_create_shortroomid(&room).await,
+			shorteventid: PduCount::Normal(123_456),
+		}
+		.into();
+		services.db["room_pducount_eventid"].insert(&pdu_id, ghost.as_bytes());
+		// Its predecessor places it at the end of the timeline.
+		let ghost_short = short.get_or_create_shorteventid(&ghost).await;
+		let tip_short = short.get_or_create_shorteventid(&chain[10].event_id).await;
+		services.db["shorteventid_shortprevevents"]
+			.insert(&ghost_short.to_be_bytes(), tip_short.to_be_bytes());
+
+		assert_failed_rebuild_keeps_verdicts(test, &chain, "event body missing").await;
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_verdicts_when_predecessors_form_a_cycle() {
+		let (test, chain) = judged_chain().await;
+		let body = codec::to_string(&chain[3].to_canonical_object());
+		let looped = body.replace("$m2:", "$m6:");
+		assert_ne!(looped, body);
+		replace_body(&test.2, &chain[3], looped.as_bytes());
+		assert_failed_rebuild_keeps_verdicts(test, &chain, "cycle").await;
+	}
+
+	/// All events load, but their state cannot be resolved.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_verdicts_when_state_cannot_be_resolved() {
+		let (test, chain) = judged_chain().await;
+		let body = codec::to_string(&chain[0].to_canonical_object());
+		let unsupported =
+			body.replace(r#""room_version":"6""#, r#""room_version":"org.example.unknown""#);
+		assert_ne!(unsupported, body);
+		replace_body(&test.2, &chain[0], unsupported.as_bytes());
+		assert_failed_rebuild_keeps_verdicts(test, &chain, "org.example.unknown").await;
+	}
+
+	/// Resolution fails at the last event, after the states before it, including
+	/// those of a fork, have been computed and used.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_verdicts_when_resolution_fails_midway() {
+		const TOPIC: (&str, Option<&str>) = ("m.room.topic", Some(""));
+
+		let mut chain = message_chain();
+		let topic = |name: &str, prev| {
+			let content = format!(r#"{{"topic":"{name}"}}"#);
+			event(name, ALICE, TOPIC, &content, &[&chain[0]], Some(prev))
+		};
+		let left = topic("left", &chain[10]);
+		let right = topic("right", &chain[10]);
+		let merge = merge_event(
+			&event("merge", ALICE, MESSAGE, r#"{"body":""}"#, &[&chain[0]], Some(&left)),
+			&[&left, &right],
+			&[chain[0].event_id.as_str()],
+		);
+		let last = topic("unresolvable", &merge);
+		assert_eq!(last.event_id.as_str(), crate::rooms::timeline::UNRESOLVABLE);
+		chain.extend([left, right, merge, last]);
+
+		let (test, chain) = judged(chain).await;
+		assert_failed_rebuild_keeps_verdicts(test, &chain, "injected failure").await;
+	}
+
+	/// A rebuild which succeeds clears rejections and nothing else, and doing it
+	/// again changes nothing.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_clears_only_rejections_and_is_idempotent() {
+		let ((_guard, _server, services), chain) = judged_chain().await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let mut expected = verdicts(&services, &chain);
+		for verdict in expected.iter_mut().flatten() {
+			verdict.rejection = None;
+		}
+		// An empty verdict is not stored.
+		for verdict in &mut expected {
+			if verdict.as_ref().is_some_and(Verdict::is_empty) {
+				*verdict = None;
+			}
+		}
+
+		let mut roots = Vec::new();
+		for _ in 0..2 {
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			assert_eq!(verdicts(&services, &chain), expected);
+			roots.push(
+				services
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap(),
+			);
+		}
+		assert!(roots[0] == roots[1]);
+	}
+
+	/// An event rejected for another reason during the rebuild stays rejected.
+	#[conduwuit_macros::async_test]
+	async fn clearing_rejections_skips_events_judged_again() {
+		let ((_guard, _server, services), chain) = judged_chain().await;
+		let metadata = &services.rooms.pdu_metadata;
+		let code = verdicts(&services, &chain)[1]
+			.as_ref()
+			.and_then(|verdict| verdict.rejection)
+			.unwrap();
+		let stale = [
+			(chain[1].event_id.clone(), code.wrapping_add(1)),
+			(chain[5].event_id.clone(), code),
+		];
+		metadata
+			.clear_rejections(&stale.into_iter().collect(), &metadata.watch_rejections())
+			.unwrap();
+		assert!(metadata.is_event_rejected(&chain[1].event_id).unwrap());
+		assert!(!metadata.is_event_rejected(&chain[5].event_id).unwrap());
+		assert!(metadata.is_event_soft_failed(&chain[5].event_id).unwrap());
+	}
+
+	/// The same goes for an event rejected again for the same reason, which
+	/// leaves no trace in its verdict.
+	#[conduwuit_macros::async_test]
+	async fn clearing_rejections_skips_events_rejected_again_for_the_same_reason() {
+		let ((_guard, _server, services), chain) = judged_chain().await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata.mark_event_rejected(&chain[7].event_id, "test").unwrap();
+
+		let watch = metadata.watch_rejections();
+		let before = verdicts(&services, &chain);
+		let read = chain
+			.iter()
+			.zip(&before)
+			.filter_map(|(event, verdict)| {
+				Some((event.event_id.clone(), verdict.as_ref()?.rejection?))
+			})
+			.collect();
+		metadata.mark_event_rejected(&chain[1].event_id, "test").unwrap();
+		metadata.mark_events_rejected(&[&chain[5].event_id], "test").unwrap();
+		assert_eq!(verdicts(&services, &chain), before);
+
+		metadata.clear_rejections(&read, &watch).unwrap();
+		assert!(metadata.is_event_rejected(&chain[1].event_id).unwrap());
+		assert!(metadata.is_event_rejected(&chain[5].event_id).unwrap());
+		assert!(!metadata.is_event_rejected(&chain[7].event_id).unwrap());
+
+		// Rejections from before a rebuild do not hold up the next one.
+		metadata.clear_rejections(&read, &metadata.watch_rejections()).unwrap();
+		assert!(!metadata.is_event_rejected(&chain[1].event_id).unwrap());
 	}
 
 	/// Repairing a verified mismatch fixes the historical root used for
