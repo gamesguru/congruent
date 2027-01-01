@@ -334,6 +334,11 @@ struct RebuildCtx {
 	state_pdus: Vec<Option<rezzy::LeanEvent>>,
 	/// Rejected events never contribute to state.
 	rejected_ids: HashSet<OwnedEventId>,
+	/// Events which failed authorization or descend from one. They are excluded
+	/// from state and forward extremities without changing any stored verdict.
+	/// Missing-predecessor history is left to the normal replay path instead of
+	/// being treated as unauthorized.
+	blocked_ids: HashSet<OwnedEventId>,
 	/// Soft-failed events contribute to the state of the events after them, but
 	/// are not forward extremities.
 	soft_failed_ids: HashSet<OwnedEventId>,
@@ -422,10 +427,12 @@ impl super::Service {
 	/// by full PduEvent JSON. For a 60K-event room this uses ~50MB instead of
 	/// the previous ~4GB.
 	///
-	/// Rejected events are excluded from state resolution. Soft-failed events
-	/// take part in it like any other, because later events may build on them.
-	/// Neither counts as one of the room's latest events. A rebuild does not
-	/// change verdicts: being in the timeline does not make up for a rejection.
+	/// Rejected events and events which fail authorization are excluded from
+	/// state resolution, as are descendants of either. Soft-failed events take
+	/// part in it like any other, because later events may build on them. Neither
+	/// rejected, unauthorized nor soft-failed events count as one of the room's
+	/// latest events. A rebuild does not change verdicts: being in the timeline
+	/// does not make up for a rejection.
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
 		let ctx = self.build_rebuild_ctx(room_id).await?;
 
@@ -463,7 +470,7 @@ impl super::Service {
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
 		let (events_meta, room_version, state_pdus, _diagnostics, verdicts) =
-			self.rebuild_stream_events(room_id, false).await?;
+			self.rebuild_stream_events(room_id, false, true).await?;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
 		let event_set: HashSet<OwnedEventId> =
@@ -483,7 +490,7 @@ impl super::Service {
 			Self::rebuild_auth_chains(&events_meta);
 		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
 
-		Ok(RebuildCtx {
+		let mut ctx = RebuildCtx {
 			state_res_version: rooms::auth_adapter::try_state_res_version(&room_version)?,
 			room_version,
 			events_meta,
@@ -494,8 +501,131 @@ impl super::Service {
 			auth_chain_incomplete,
 			state_pdus,
 			rejected_ids: verdicts.rejected_ids,
+			blocked_ids: HashSet::new(),
 			soft_failed_ids: verdicts.soft_failed_ids,
-		})
+		};
+		ctx.blocked_ids = Self::classify_blocked_events(&ctx, room_id);
+		Ok(ctx)
+	}
+
+	/// Finds events which cannot be replayed as accepted state: stored rejected
+	/// events, events which fail authorization, and descendants of either. This
+	/// is read-only and does not write verdicts.
+	fn classify_blocked_events(ctx: &RebuildCtx, room_id: &RoomId) -> HashSet<OwnedEventId> {
+		let mut lean_events: HashMap<String, rezzy::LeanEvent> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		for (i, (eid, prev, auth, _state_key, depth)) in ctx.events_meta.iter().enumerate() {
+			let mut lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
+				lean_ev.clone()
+			} else {
+				rezzy::LeanEvent {
+					event_id: eid.to_string(),
+					prev_events: prev.iter().map(|id| format!("{id}")).collect(),
+					auth_events: auth.iter().map(|id| format!("{id}")).collect(),
+					depth: *depth,
+					room_id: Some(rezzy::RoomId::new(room_id.as_str())),
+					rejected: false,
+					soft_fail: false,
+					..Default::default()
+				}
+			};
+			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
+			lean_events.insert(eid.to_string(), lean);
+		}
+
+		let mut untrusted_fork_events = ctx.rejected_ids.clone();
+		let mut state_after: HashMap<OwnedEventId, rezzy::SharedState<String>> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		let mut tainted: HashMap<OwnedEventId, ReplayTaint> =
+			HashMap::with_capacity(ctx.events_meta.len());
+		let mut blocked = HashSet::new();
+
+		for (eid, prev, _auth, state_key, _depth) in &ctx.events_meta {
+			let missing_parent = prev.iter().any(|parent| !state_after.contains_key(parent));
+			let prev_taint = prev.iter().fold(ReplayTaint::Clean, |taint, parent| {
+				taint.combine(
+					tainted
+						.get(parent)
+						.copied()
+						.unwrap_or(ReplayTaint::MissingPredecessor),
+				)
+			});
+
+			let (state_before, untrusted_fork) = if missing_parent || prev.is_empty() {
+				(rezzy::SharedState::new(), false)
+			} else if prev.len() == 1 {
+				(state_after.get(&prev[0]).cloned().unwrap_or_default(), false)
+			} else {
+				let fork_states: Vec<StateMap<OwnedEventId>> = prev
+					.iter()
+					.filter_map(|parent| state_after.get(parent))
+					.map(shared_to_state_map)
+					.collect();
+				let refs: Vec<&StateMap<OwnedEventId>> = fork_states.iter().collect();
+				let untrusted = ctx.fork_resolution_untrusted(eid, &refs, &untrusted_fork_events);
+				let resolved = if untrusted {
+					StateMap::new()
+				} else {
+					Self::resolve_fork_with_states(ctx, &refs)
+				};
+				(state_map_to_shared(resolved), untrusted)
+			};
+
+			let early_taint = if untrusted_fork
+				|| prev_taint == ReplayTaint::Untrusted
+				|| (prev_taint == ReplayTaint::MissingPredecessor
+					&& ctx.rejected_ids.contains(eid))
+			{
+				Some(ReplayTaint::Untrusted)
+			} else if missing_parent || prev_taint == ReplayTaint::MissingPredecessor {
+				Some(ReplayTaint::MissingPredecessor)
+			} else {
+				None
+			};
+
+			let auth_result = if early_taint.is_some() {
+				None
+			} else {
+				let event = lean_events
+					.get(eid.as_str())
+					.expect("every event has a LeanEvent");
+				if ctx.rejected_ids.contains(eid) {
+					Some(AuditAuthOutcome::Denied)
+				} else {
+					Some(audit_auth_check(event, &state_before, &lean_events, &ctx.room_version))
+				}
+			};
+			let allowed = matches!(auth_result, Some(AuditAuthOutcome::Allowed));
+			let state_after_event = if allowed && let Some((kind, key)) = state_key {
+				let mut next = state_before;
+				next.insert((rezzy::EventType::from(kind.clone()), key.clone()), eid.to_string());
+				next
+			} else {
+				state_before
+			};
+			state_after.insert(eid.clone(), state_after_event);
+
+			let event_taint = if let Some(taint) = early_taint {
+				taint
+			} else {
+				match auth_result {
+					| Some(AuditAuthOutcome::Allowed) => ReplayTaint::Clean,
+					| Some(AuditAuthOutcome::Denied) => ReplayTaint::Untrusted,
+					// Missing create/unsupported overlays are unverifiable, not
+					// unauthorized. Keep the normal replay path for incomplete history.
+					| Some(AuditAuthOutcome::Unverifiable) | None =>
+						ReplayTaint::MissingPredecessor,
+				}
+			};
+			tainted.insert(eid.clone(), event_taint);
+			if event_taint == ReplayTaint::Untrusted {
+				untrusted_fork_events.insert(eid.clone());
+				blocked.insert(eid.clone());
+			}
+		}
+
+		blocked
 	}
 
 	/// Explicitly reconsider one rejected timeline event. The stored reason must
@@ -1027,7 +1157,7 @@ impl super::Service {
 		collect_repair: bool,
 	) -> Result<ReplayData> {
 		let (events_meta, room_version, state_pdus, diagnostics, verdicts) =
-			self.rebuild_stream_events(room_id, true).await?;
+			self.rebuild_stream_events(room_id, true, true).await?;
 
 		let event_set: HashSet<OwnedEventId> =
 			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
@@ -1045,6 +1175,7 @@ impl super::Service {
 			auth_chain_incomplete,
 			state_pdus,
 			rejected_ids: verdicts.rejected_ids,
+			blocked_ids: HashSet::new(),
 			soft_failed_ids: verdicts.soft_failed_ids,
 		};
 
@@ -1322,6 +1453,7 @@ impl super::Service {
 		&self,
 		room_id: &RoomId,
 		read_only: bool,
+		keep_all_pdus: bool,
 	) -> Result<(
 		Vec<EventMeta>,
 		RoomVersionId,
@@ -1486,7 +1618,7 @@ impl super::Service {
 				events_meta.push((eid.clone(), prev, auth, state_key, depth));
 				// Keep state event PDUs for fork resolution; the read-only audit
 				// also needs full events to recheck authorization.
-				state_pdus.push(if is_state || read_only {
+				state_pdus.push(if is_state || read_only || keep_all_pdus {
 					let mut lean = pdu_to_lean(&pdu, room_id);
 					lean.rejected = rejected;
 					lean.soft_fail = soft_failed;
@@ -1952,7 +2084,7 @@ impl super::Service {
 					..Default::default()
 				}
 			};
-			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.rejected = ctx.rejected_ids.contains(eid) || ctx.blocked_ids.contains(eid);
 			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
@@ -2433,7 +2565,9 @@ impl super::Service {
 		event_root: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
 	) -> Result<rezzy::hamt::RootHandle> {
 		let latest = latest_event_ids(&ctx.events_meta, &ctx.event_set, |eid| {
-			ctx.rejected_ids.contains(eid) || ctx.soft_failed_ids.contains(eid)
+			ctx.rejected_ids.contains(eid)
+				|| ctx.blocked_ids.contains(eid)
+				|| ctx.soft_failed_ids.contains(eid)
 		});
 		let num_extremities = latest.len();
 		let extremity_roots: Vec<rezzy::hamt::RootHandle> = latest
@@ -2689,6 +2823,7 @@ mod tests {
 				auth_chain_incomplete,
 				state_pdus: events.into_iter().map(Some).collect(),
 				rejected_ids: HashSet::new(),
+				blocked_ids: HashSet::new(),
 				soft_failed_ids: HashSet::new(),
 			};
 			let states: Vec<StateMap<OwnedEventId>> =
@@ -2713,5 +2848,110 @@ mod tests {
 			assert_eq!(topic.map(AsRef::as_ref), Some(forked_room::WINNER), "version {id}");
 			assert_eq!(resolved.len(), 4, "version {id}");
 		}
+	}
+
+	/// Missing-predecessor history is unverifiable, not unauthorized. The rebuild
+	/// classifier must not exclude those events or their descendants, or
+	/// incomplete rooms would lose all their state.
+	#[test]
+	fn incomplete_predecessors_are_not_classified_as_blocked() {
+		let room_id = RoomId::new("!gap:test.conduwuit.local");
+		let create_id = OwnedEventId::parse("$create:test.conduwuit.local").unwrap();
+		let missing_id = OwnedEventId::parse("$missing:test.conduwuit.local").unwrap();
+		let gap_id = OwnedEventId::parse("$gap:test.conduwuit.local").unwrap();
+		let after_id = OwnedEventId::parse("$after:test.conduwuit.local").unwrap();
+		let room_version = RoomVersionId::V6;
+
+		let make = |id: &OwnedEventId,
+		            event_type: &str,
+		            state_key: Option<&str>,
+		            content: &str,
+		            prev: Vec<&OwnedEventId>,
+		            auth: Vec<&OwnedEventId>,
+		            depth: u64| rezzy::LeanEvent {
+			event_id: id.to_string(),
+			event_type: event_type.to_owned(),
+			state_key: state_key.map(str::to_owned),
+			sender: "@alice:test.conduwuit.local".to_owned(),
+			content: rezzy::JsonValue::parse(content).unwrap(),
+			prev_events: prev.iter().map(|id| id.to_string()).collect(),
+			auth_events: auth.iter().map(|id| id.to_string()).collect(),
+			depth,
+			room_id: Some(rezzy::RoomId::new(room_id.as_str())),
+			..Default::default()
+		};
+		let events = vec![
+			make(
+				&create_id,
+				"m.room.create",
+				Some(""),
+				r#"{"creator":"@alice:test.conduwuit.local","room_version":"6"}"#,
+				Vec::new(),
+				Vec::new(),
+				0,
+			),
+			make(
+				&gap_id,
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"gap"}"#,
+				vec![&missing_id],
+				vec![&create_id],
+				1,
+			),
+			make(
+				&after_id,
+				"m.room.topic",
+				Some(""),
+				r#"{"topic":"after"}"#,
+				vec![&gap_id],
+				vec![&create_id],
+				2,
+			),
+		];
+		let events_meta: Vec<EventMeta> = events
+			.iter()
+			.map(|event| {
+				(
+					OwnedEventId::parse(&event.event_id).unwrap(),
+					event
+						.prev_events
+						.iter()
+						.map(|id| OwnedEventId::parse(id).unwrap())
+						.collect(),
+					event
+						.auth_events
+						.iter()
+						.map(|id| OwnedEventId::parse(id).unwrap())
+						.collect(),
+					event
+						.state_key
+						.clone()
+						.map(|key| (event.event_type.clone(), key)),
+					event.depth,
+				)
+			})
+			.collect();
+		let event_set = events_meta.iter().map(|(id, ..)| id.clone()).collect();
+		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
+			super::super::Service::rebuild_auth_chains(&events_meta);
+		let ctx = RebuildCtx {
+			state_res_version: to_state_res_version(&room_version),
+			room_version,
+			events_meta,
+			event_set,
+			eid_to_idx,
+			idx_to_eid,
+			auth_chain_bitmaps,
+			auth_chain_incomplete,
+			state_pdus: events.into_iter().map(Some).collect(),
+			rejected_ids: HashSet::new(),
+			blocked_ids: HashSet::new(),
+			soft_failed_ids: HashSet::new(),
+		};
+
+		let blocked = super::super::Service::classify_blocked_events(&ctx, &room_id);
+		assert!(!blocked.contains(&gap_id));
+		assert!(!blocked.contains(&after_id));
 	}
 }

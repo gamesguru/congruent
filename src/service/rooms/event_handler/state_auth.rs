@@ -2905,6 +2905,107 @@ mod tests {
 		assert!(error.contains("no accepted forward extremity"), "{error}");
 	}
 
+	/// A rebuild excludes an unauthorized event without a stored rejection, and
+	/// the unverified descendants which build on it, without writing a verdict.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_excludes_unauthorized_event_without_verdict() {
+		use slipstream::events::StateEventType;
+
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(bob),
+		);
+		let forged = &event(
+			"forged_topic",
+			BOB,
+			topic,
+			r#"{"topic":"forged"}"#,
+			&[c, first, rules, bob],
+			Some(accepted),
+		);
+		let after = &event(
+			"after_forged",
+			ALICE,
+			topic,
+			r#"{"topic":"after"}"#,
+			&[c, alice, first, rules],
+			Some(forged),
+		);
+		store(&services, &[c, alice, first, rules, bob, accepted, forged, after], Some(first))
+			.await;
+		let metadata = &services.rooms.pdu_metadata;
+		for event in [forged, after] {
+			assert!(!metadata.is_event_rejected(&event.event_id).unwrap());
+			assert!(!metadata.is_event_soft_failed(&event.event_id).unwrap());
+		}
+
+		let mut roots = Vec::new();
+		for _ in 0..2 {
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			let current = services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, accepted.event_id);
+			for event in [forged, after] {
+				assert!(!metadata.is_event_rejected(&event.event_id).unwrap());
+				assert!(!metadata.is_event_soft_failed(&event.event_id).unwrap());
+			}
+			roots.push(
+				services
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap(),
+			);
+		}
+		assert!(roots.iter().all(|root| *root == roots[0]));
+
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		let current = reopened
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted.event_id);
+		assert!(
+			reopened
+				.rooms
+				.state
+				.get_room_state_hamt(&room)
+				.await
+				.unwrap() == roots[0]
+		);
+		let report = reopened
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.unauthorized_samples, vec![forged.event_id.clone()]);
+		assert_eq!(report.unverifiable_samples, vec![after.event_id.clone()]);
+	}
+
 	/// A rebuild keeps a rejection even if the event would pass authorization,
 	/// which says nothing about a failed signature, for example.
 	#[conduwuit_macros::async_test]
