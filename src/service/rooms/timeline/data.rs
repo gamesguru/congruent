@@ -7,7 +7,7 @@ use std::{
 };
 
 use conduwuit::{
-	Err, Event, PduCount, PduEvent, Result, at, err,
+	Err, Error, Event, PduCount, PduEvent, Result, at, err,
 	matrix::pdu::{TimelineKey, TopoToken},
 	result::NotFound,
 	utils::{
@@ -81,6 +81,39 @@ impl TimelineReadDiagnostics {
 	pub(super) fn record_malformed(&mut self, error: &str) {
 		self.malformed_entries = self.malformed_entries.saturating_add(1);
 		self.record_sample(format!("malformed: {error}"));
+	}
+
+	/// Count an event whose body could not be used, and log it. Samples are
+	/// capped, so the log is the complete list of affected events.
+	pub(super) fn record_event_body_error(&mut self, event_id: &EventId, error: &EventBodyError) {
+		warn!(%event_id, "timeline read: {error}");
+		let message = format!("{error} for {event_id}");
+		match error {
+			| EventBodyError::Malformed(_) => self.record_malformed(&message),
+			| EventBodyError::Missing | EventBodyError::Storage(_) =>
+				self.record_index_error(&message),
+		}
+	}
+}
+
+/// Why an event in the timeline has no usable body.
+#[derive(Debug)]
+pub(super) enum EventBodyError {
+	/// The store was read and holds no body for the event.
+	Missing,
+	/// A body is stored but is not a valid event.
+	Malformed(Error),
+	/// The store could not be read, so whether a body exists is unknown.
+	Storage(Arc<conduwuit_mtxdb::StorageError>),
+}
+
+impl std::fmt::Display for EventBodyError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			| Self::Missing => f.write_str("event body missing from mtxdb"),
+			| Self::Malformed(error) => write!(f, "event body malformed ({error})"),
+			| Self::Storage(error) => write!(f, "event body read failed ({error})"),
+		}
 	}
 }
 
@@ -251,31 +284,31 @@ impl Data {
 		Ok((pdu, json))
 	}
 
-	/// Fetch a batch of event bodies from one room in a single mtxdb batch
-	/// read, returning them in the requested order. A malformed body is
-	/// reported for that event only so one bad record cannot discard the rest
-	/// of the batch.
+	/// Fetch a batch of event bodies from one room, returning one result per
+	/// requested ID in the requested order.
+	///
+	/// This is a single mtxdb read unless that read fails, in which case the
+	/// failure is narrowed down to the unreadable events. One bad record never
+	/// discards the rest of the batch.
 	pub(super) fn get_room_event_pdus_batch(
 		&self,
 		room_id: &RoomId,
 		event_ids: &[OwnedEventId],
-	) -> Result<Vec<Result<Option<PduEvent>>>> {
+	) -> Vec<Result<PduEvent, EventBodyError>> {
 		let ids: Vec<&[u8]> = event_ids.iter().map(OwnedEventId::as_bytes).collect();
-		let raw = self
-			.mtxdb_events
-			.get_events(room_id.as_bytes(), &ids)
-			.map_err(|error| err!(Database("mtxdb event batch lookup failed: {error}")))?;
-		Ok(event_ids
-			.iter()
-			.zip(raw)
-			.map(|(event_id, body)| -> Result<Option<PduEvent>> {
-				let Some(body) = body else {
-					return Ok(None);
-				};
-				let bytes = with_event_id(event_id.as_bytes(), body)?;
-				Ok(Some(database::from_json_slice(&bytes)?))
+		self.mtxdb_events
+			.get_events_isolated(room_id.as_bytes(), &ids)
+			.into_iter()
+			.zip(event_ids)
+			.map(|(body, event_id)| {
+				let body = body
+					.map_err(EventBodyError::Storage)?
+					.ok_or(EventBodyError::Missing)?;
+				with_event_id(event_id.as_bytes(), body)
+					.and_then(|bytes| database::from_json_slice(&bytes))
+					.map_err(EventBodyError::Malformed)
 			})
-			.collect())
+			.collect()
 	}
 
 	/// Directly get raw PDU bytes from the authoritative mtxdb event store.
@@ -3015,7 +3048,7 @@ impl Data {
 			};
 
 			let key = pack_timestamp_key(short.to_be_bytes(), seek_ts, count);
-			Ok::<_, conduwuit::Error>((short, key.to_vec()))
+			Ok::<_, Error>((short, key.to_vec()))
 		};
 
 		// Main stream

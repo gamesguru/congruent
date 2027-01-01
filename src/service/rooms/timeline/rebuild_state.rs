@@ -1146,7 +1146,8 @@ impl super::Service {
 		Vec<Option<rezzy::LeanEvent>>,
 		TimelineReadDiagnostics,
 	)> {
-		const PDU_BATCH: usize = 4096;
+		// Small in tests, so that they cross batch boundaries.
+		const PDU_BATCH: usize = if cfg!(test) { 4 } else { 4096 };
 
 		info!("rebuild_state: streaming events in topological order...");
 		let start = Instant::now();
@@ -1204,15 +1205,7 @@ impl super::Service {
 				.spawn_blocking(move || db.get_room_event_pdus_batch(&room, &ids))
 				.await;
 			let batch = match lookup {
-				| Ok(Ok(batch)) => batch,
-				| Ok(Err(e)) if read_only => {
-					for eid in chunk {
-						diagnostics.record_index_error(&format!(
-							"rebuild_state: PDU batch unreadable for {eid}: {e}"
-						));
-					}
-					continue;
-				},
+				| Ok(batch) => batch,
 				| Err(e) if read_only => {
 					for eid in chunk {
 						diagnostics.record_index_error(&format!(
@@ -1221,38 +1214,29 @@ impl super::Service {
 					}
 					continue;
 				},
-				| Ok(Err(e)) => return Err(e),
 				| Err(e) =>
 					return Err(conduwuit::err!(Database(
 						"rebuild_state: blocking PDU batch read failed: {e}"
 					))),
 			};
+			// A rebuild must have every event. Check the whole batch before
+			// processing it, because processing clears verdicts and writes caches.
+			if !read_only {
+				if let Some((eid, e)) = chunk
+					.iter()
+					.zip(&batch)
+					.find_map(|(eid, result)| result.as_ref().err().map(|e| (eid, e)))
+				{
+					return Err(conduwuit::err!(Database("rebuild_state: {e} for {eid}")));
+				}
+			}
 			for (eid, result) in chunk.iter().cloned().zip(batch) {
 				let count = entries.get(&eid).map(|entry| entry.0);
 				let pdu = match result {
-					| Ok(Some(pdu)) => pdu,
-					| Ok(None) => {
-						if read_only {
-							diagnostics.record_index_error(&format!(
-								"rebuild_state: PDU body unreadable for {eid}: event not found \
-								 in mtxdb"
-							));
-							continue;
-						}
-						return Err(conduwuit::err!(Database(
-							"rebuild_state: missing PDU {eid}: event not found in mtxdb"
-						)));
-					},
-					| Err(e) if read_only => {
-						diagnostics.record_index_error(&format!(
-							"rebuild_state: PDU body unreadable for {eid}: {e}"
-						));
-						continue;
-					},
+					| Ok(pdu) => pdu,
 					| Err(e) => {
-						return Err(conduwuit::err!(Database(
-							"rebuild_state: PDU body unreadable for {eid}: {e}"
-						)));
+						diagnostics.record_event_body_error(&eid, &e);
+						continue;
 					},
 				};
 				let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();

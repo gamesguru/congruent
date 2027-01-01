@@ -2027,6 +2027,139 @@ mod tests {
 		assert!(!report.reader_samples.is_empty());
 	}
 
+	/// A linear room longer than two read batches (4 events each in tests).
+	fn message_chain() -> Vec<PduEvent> {
+		let mut chain = vec![create()];
+		for i in 1..11 {
+			let next = event(
+				&format!("m{i}"),
+				ALICE,
+				MESSAGE,
+				r#"{"body":""}"#,
+				&[&chain[0]],
+				chain.last(),
+			);
+			chain.push(next);
+		}
+		chain
+	}
+
+	/// Replaces the stored bodies, leaving the recorded edges and all timeline
+	/// indexes intact.
+	fn corrupt_bodies(services: &Services, events: &[&PduEvent]) {
+		let adapter = conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone());
+		for event in events {
+			let prev: Vec<&[u8]> = event.prev_events().map(AsRef::as_ref).collect();
+			let auth: Vec<&[u8]> = event.auth_events().map(AsRef::as_ref).collect();
+			adapter
+				.write_event_with_edges(
+					b"!room:test.conduwuit.local",
+					event.event_id.as_bytes(),
+					b"not json",
+					&prev,
+					&auth,
+				)
+				.unwrap();
+		}
+	}
+
+	/// Unreadable bodies cost the audit those events only, wherever they fall in
+	/// a read batch, and are reported one by one.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_keeps_the_rest_of_a_batch_with_malformed_bodies() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let chain = message_chain();
+		store(&services, &chain.iter().collect::<Vec<_>>(), None).await;
+
+		// Middle of the first batch, both sides of the first boundary, and the
+		// end of the last, partial batch.
+		let bad = [&chain[1], &chain[3], &chain[4], &chain[10]];
+		corrupt_bodies(&services, &bad);
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, chain.len().saturating_sub(bad.len()));
+		assert_eq!(report.malformed_entries, bad.len());
+		for event in bad {
+			assert!(
+				report
+					.reader_samples
+					.iter()
+					.any(|sample| sample.starts_with("malformed:")
+						&& sample.ends_with(event.event_id.as_str())),
+				"{} is not reported in {:?}",
+				event.event_id,
+				report.reader_samples
+			);
+		}
+	}
+
+	/// A timeline row without a stored body is reported as missing, not as
+	/// malformed, and does not hide its neighbours.
+	#[conduwuit_macros::async_test]
+	async fn state_audit_distinguishes_missing_bodies() {
+		use conduwuit::matrix::pdu::{PduCount, PduId, RawPduId};
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let chain = message_chain();
+		store(&services, &chain.iter().collect::<Vec<_>>(), None).await;
+		let shortroomid = services.rooms.short.get_or_create_shortroomid(&room).await;
+		let pdu_id: RawPduId = PduId {
+			shortroomid,
+			shorteventid: PduCount::Normal(123_456),
+		}
+		.into();
+		services.db["room_pducount_eventid"].insert(&pdu_id, b"$ghost:test.conduwuit.local");
+
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.total, chain.len());
+		assert_eq!(report.malformed_entries, 0);
+		assert!(
+			report.reader_samples.iter().any(|sample| {
+				sample.contains("event body missing from mtxdb for $ghost:test.conduwuit.local")
+			}),
+			"{:?}",
+			report.reader_samples
+		);
+	}
+
+	/// A rebuild fails on an unreadable event, naming it, before it touches the
+	/// verdicts of the other events in that batch.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_fails_on_a_malformed_body() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let chain = message_chain();
+		store(&services, &chain.iter().collect::<Vec<_>>(), None).await;
+		let verdicts = &services.rooms.pdu_metadata;
+		verdicts
+			.mark_event_rejected(&chain[1].event_id, "test")
+			.unwrap();
+		corrupt_bodies(&services, &[&chain[2]]);
+
+		let error = services
+			.rooms
+			.timeline
+			.rebuild_state(&room)
+			.await
+			.expect_err("a rebuild must not skip an unreadable event")
+			.to_string();
+		assert!(error.contains(chain[2].event_id.as_str()), "{error}");
+		assert!(error.contains("malformed"), "{error}");
+		assert!(verdicts.is_event_rejected(&chain[1].event_id).unwrap());
+	}
+
 	/// Repairing a verified mismatch fixes the historical root used for
 	/// visibility and authorization, and a second run is a no-op.
 	#[conduwuit_macros::async_test]
