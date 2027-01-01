@@ -2,7 +2,7 @@
 //! the `mtxdb-export/v1` files accepted by `mtxdb import`.
 
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	fs::{self, OpenOptions},
 	io::{BufWriter, Write},
 	path::{Path, PathBuf},
@@ -311,6 +311,130 @@ fn decode_stream_ordering(
 		return Err(malformed(&format!("count {count} is impossible for {encoding:?} keys")));
 	}
 	Ok(count)
+}
+
+/// Where a legacy index places an event: its short room id and signed count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IndexPosition {
+	short_room: [u8; 8],
+	count: i64,
+}
+
+impl IndexPosition {
+	fn decode(table: &str, pdu_id: &[u8], encoding: CountEncoding) -> Result<Self, String> {
+		let count = decode_stream_ordering(table, pdu_id, encoding)?;
+		let mut short_room = [0_u8; 8];
+		short_room.copy_from_slice(&pdu_id[..8]);
+		Ok(Self { short_room, count })
+	}
+}
+
+impl std::fmt::Display for IndexPosition {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{} in short room {}", self.count, hex(&self.short_room))
+	}
+}
+
+/// Picks one position per event from `eventid_pduid` (`locators`) and
+/// `room_pducount_eventid` (`stream_rows`).
+///
+/// An event can have several stream rows; its locator says which one is
+/// current. An event in only one index uses that index. Anything else is
+/// contradictory and returned as an error, never guessed at.
+fn resolve_index_positions(
+	locators: &HashMap<String, IndexPosition>,
+	stream_rows: &HashMap<String, Vec<IndexPosition>>,
+) -> Result<HashMap<String, IndexPosition>, String> {
+	let mut owners: HashMap<IndexPosition, &str> = HashMap::new();
+	let mut contradictions = Vec::new();
+	// Sorted, so the reported contradictions do not depend on hash order.
+	let event_ids: BTreeSet<&str> = locators
+		.keys()
+		.chain(stream_rows.keys())
+		.map(String::as_str)
+		.collect();
+	for &id in &event_ids {
+		for &position in stream_rows.get(id).into_iter().flatten() {
+			if let Some(other) = owners.insert(position, id)
+				&& other != id
+			{
+				contradictions.push(format!(
+					"room_pducount_eventid gives position {position} to both {other} and {id}"
+				));
+			}
+		}
+	}
+
+	let mut resolved = HashMap::new();
+	for &id in &event_ids {
+		let locator = locators.get(id).copied();
+		let rows = stream_rows.get(id).map_or(&[][..], Vec::as_slice);
+		let position = match (locator, rows) {
+			| (Some(locator), []) => match owners.insert(locator, id) {
+				| Some(other) if other != id => {
+					contradictions.push(format!(
+						"eventid_pduid places {id} at {locator}, which belongs to {other}"
+					));
+					continue;
+				},
+				| _ => locator,
+			},
+			| (Some(locator), rows) if rows.contains(&locator) => locator,
+			| (None, [first, rest @ ..]) if rest.iter().all(|row| row == first) => *first,
+			| (locator, rows) => {
+				let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+				contradictions.push(format!(
+					"eventid_pduid places {id} at {}, but room_pducount_eventid has it at {}",
+					locator.map_or_else(|| "no position".to_owned(), |l| l.to_string()),
+					rows.join(" and "),
+				));
+				continue;
+			},
+		};
+		resolved.insert(id.to_owned(), position);
+	}
+	refuse_contradictions(&contradictions)?;
+	Ok(resolved)
+}
+
+/// Checks that each indexed event's body belongs to the room its index entry
+/// names.
+fn check_indexed_rooms(
+	events: &BTreeMap<String, BTreeMap<String, Event>>,
+	positions: &HashMap<String, IndexPosition>,
+	short_to_room: &HashMap<[u8; 8], String>,
+) -> Result<(), String> {
+	let mut contradictions = Vec::new();
+	for event in events.values().flat_map(BTreeMap::values) {
+		if let Some(position) = positions.get(&event.id)
+			&& let Some(room) = short_to_room.get(&position.short_room)
+			&& *room != event.room
+		{
+			contradictions.push(format!(
+				"the timeline index places {} in {room}, but its body is in {}",
+				event.id, event.room
+			));
+		}
+	}
+	refuse_contradictions(&contradictions)
+}
+
+fn refuse_contradictions(contradictions: &[String]) -> Result<(), String> {
+	const SHOWN: usize = 10;
+	if contradictions.is_empty() {
+		return Ok(());
+	}
+	let more = match contradictions.len().saturating_sub(SHOWN) {
+		| 0 => String::new(),
+		| hidden => format!("\n  ... and {hidden} more"),
+	};
+	let shown = contradictions.len().min(SHOWN);
+	Err(format!(
+		"{} contradictory timeline index entries; repair the source indexes before \
+		 exporting:\n  {}{more}",
+		contradictions.len(),
+		contradictions[..shown].join("\n  "),
+	))
 }
 
 fn event_line(out: &mut impl Write, event: &Event) -> Result<(), Box<dyn std::error::Error>> {
@@ -958,7 +1082,8 @@ pub fn export(
 	}
 
 	let mut event_to_room: HashMap<String, String> = HashMap::new();
-	let mut event_to_stream_order: HashMap<String, i64> = HashMap::new();
+	let mut locators: HashMap<String, IndexPosition> = HashMap::new();
+	let mut stream_rows: HashMap<String, Vec<IndexPosition>> = HashMap::new();
 	let rejection_codes = event_codes(&db, "eventid_rejections")?;
 	let soft_fail_codes = event_codes(&db, "eventid_softfailed")?;
 	let metadata_verdicts = metadata_verdicts(&db)?;
@@ -973,8 +1098,8 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			let stream_ord = decode_stream_ordering("eventid_pduid", &pdu_id, index_encoding)?;
-			event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
+			let position = IndexPosition::decode("eventid_pduid", &pdu_id, index_encoding)?;
+			locators.insert(event_id_str.to_owned(), position);
 		}
 	}
 	for (pdu_id, event_id) in rows(&db, "room_pducount_eventid")? {
@@ -987,11 +1112,19 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			let stream_ord =
-				decode_stream_ordering("room_pducount_eventid", &pdu_id, index_encoding)?;
-			event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
+			let position =
+				IndexPosition::decode("room_pducount_eventid", &pdu_id, index_encoding)?;
+			stream_rows
+				.entry(event_id_str.to_owned())
+				.or_default()
+				.push(position);
 		}
 	}
+	let index_positions = resolve_index_positions(&locators, &stream_rows)?;
+	let event_to_stream_order: HashMap<String, i64> = index_positions
+		.iter()
+		.map(|(id, position)| (id.clone(), position.count))
+		.collect();
 	let mut events: BTreeMap<String, BTreeMap<String, Event>> = BTreeMap::new();
 	let mut outlier_ids: HashSet<String> = HashSet::new();
 	let mut id_mismatches = 0usize;
@@ -1045,10 +1178,15 @@ pub fn export(
 			.map_err(|error| format!("bad pduid_pdu row {}: {error}", hex(&pdu_id)))?;
 		// The server never rewrote this legacy table, even in databases whose
 		// index tables use the newer encoding.
-		let stream_ord = decode_stream_ordering("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
+		let body_position = decode_stream_ordering("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
 		timeline_ids.insert(event.id.clone());
 		if event.stream_ordering.is_none() {
-			event.stream_ordering = Some(stream_ord);
+			// Reordering a room moved its index rows but not these keys, so a
+			// key here can name a position that now belongs to another event.
+			event.stream_ordering = event_to_stream_order
+				.get(&event.id)
+				.copied()
+				.or(Some(body_position));
 		}
 		id_mismatches += usize::from(mismatch);
 		add(event);
@@ -1073,6 +1211,7 @@ pub fn export(
 			 event ID"
 		);
 	}
+	check_indexed_rooms(&events, &index_positions, &short_to_room)?;
 	// The unified layout keeps outlier bodies in `eventid_pdu` and records their
 	// status only in `eventid_metadata.is_outlier`.
 	outlier_ids.extend(metadata_outlier_ids(&db)?);
@@ -1639,12 +1778,120 @@ mod tests {
 		}
 	}
 
+	fn at(room: u8, count: i64) -> IndexPosition {
+		IndexPosition {
+			short_room: [0, 0, 0, 0, 0, 0, 0, room],
+			count,
+		}
+	}
+
+	fn resolve(
+		locators: &[(&str, IndexPosition)],
+		rows: &[(&str, &[IndexPosition])],
+	) -> Result<HashMap<String, IndexPosition>, String> {
+		resolve_index_positions(
+			&locators
+				.iter()
+				.map(|(id, position)| ((*id).to_owned(), *position))
+				.collect(),
+			&rows
+				.iter()
+				.map(|(id, positions)| ((*id).to_owned(), positions.to_vec()))
+				.collect(),
+		)
+	}
+
+	#[test]
+	fn index_positions_are_resolved_from_either_index() {
+		let resolved =
+			resolve(&[("$both", at(7, 1)), ("$locator", at(7, 2)), ("$many", at(7, -4))], &[
+				("$both", &[at(7, 1)]),
+				("$row", &[at(7, 3)]),
+				// The locator names the current row, wherever it sorts.
+				("$many", &[at(7, -5), at(7, -4), at(7, 9)]),
+				// One position can appear in both key layouts.
+				("$twice", &[at(7, -6), at(7, -6)]),
+			])
+			.unwrap();
+		assert_eq!(
+			resolved,
+			HashMap::from([
+				("$both".to_owned(), at(7, 1)),
+				("$locator".to_owned(), at(7, 2)),
+				("$row".to_owned(), at(7, 3)),
+				("$many".to_owned(), at(7, -4)),
+				("$twice".to_owned(), at(7, -6)),
+			])
+		);
+	}
+
+	#[test]
+	fn contradictory_index_positions_are_refused() {
+		// The indexes disagree on the count, then on the room.
+		for row in [at(7, 2), at(8, 1)] {
+			let error = resolve(&[("$a", at(7, 1))], &[("$a", &[row])]).unwrap_err();
+			assert!(error.contains("$a") && error.contains(&row.to_string()), "{error}");
+		}
+		// Nothing says which of two rows is current.
+		let error = resolve(&[], &[("$a", &[at(7, 1), at(7, 2)])]).unwrap_err();
+		assert!(error.contains("no position"), "{error}");
+		// The locator names a position the stream index gives to another event.
+		let error = resolve(&[("$a", at(7, 1))], &[("$b", &[at(7, 1)])]).unwrap_err();
+		assert!(error.contains("$a") && error.contains("$b"), "{error}");
+		// Two events share a position.
+		assert!(resolve(&[("$a", at(7, 1)), ("$b", at(7, 1))], &[]).is_err());
+		assert!(resolve(&[], &[("$a", &[at(7, 1)]), ("$b", &[at(7, 1)])]).is_err());
+	}
+
+	#[test]
+	fn long_contradiction_reports_are_shortened() {
+		let contradictions: Vec<String> = (0..12).map(|n| format!("problem {n};")).collect();
+		let error = refuse_contradictions(&contradictions).unwrap_err();
+		assert!(error.starts_with("12 contradictory"), "{error}");
+		assert!(error.contains("problem 9;") && !error.contains("problem 10;"), "{error}");
+		assert!(error.ends_with("and 2 more"), "{error}");
+	}
+
+	#[test]
+	fn an_index_entry_for_another_room_is_refused() {
+		let event = Event {
+			id: "$a".to_owned(),
+			room: "!body:example.org".to_owned(),
+			pdu: Value::Object(Object::new()),
+			prev: Value::Array(Vec::new()),
+			auth: Value::Array(Vec::new()),
+			stream_ordering: None,
+			depth: None,
+			outlier: false,
+			rejected: false,
+			soft_failed: false,
+			rejection_code: None,
+			soft_fail_code: None,
+		};
+		let events =
+			BTreeMap::from([(event.room.clone(), BTreeMap::from([(event.id.clone(), event)]))]);
+		let positions = HashMap::from([("$a".to_owned(), at(7, 1))]);
+		let check = |room: &str| {
+			let rooms = HashMap::from([(at(7, 1).short_room, room.to_owned())]);
+			check_indexed_rooms(&events, &positions, &rooms)
+		};
+		assert_eq!(check("!body:example.org"), Ok(()));
+		let error = check("!index:example.org").unwrap_err();
+		assert!(error.contains("!index:example.org") && error.contains("$a"), "{error}");
+	}
+
 	fn write_position_fixture(rocks: &Path, schema_version: u64, unified: bool) {
 		let mut options = Options::default();
 		options.create_if_missing(true);
 		options.create_missing_column_families(true);
-		let names =
-			["global", "eventid_pdu", "eventid_pduid", "pduid_pdu", "room_pducount_eventid"];
+		let names = [
+			"global",
+			"eventid_pdu",
+			"eventid_pduid",
+			"pduid_pdu",
+			"room_pducount_eventid",
+			"roomid_shortroomid",
+		];
 		let db = DB::open_cf(&options, rocks, names).unwrap();
 		let cf = |name| db.cf_handle(name).unwrap();
 		db.put_cf(cf("global"), b"version", schema_version.to_be_bytes())
@@ -1655,7 +1902,7 @@ mod tests {
 		let room = "!room:example.org";
 		let body = |id: &str| {
 			format!(
-				r#"{{"event_id":"{id}","room_id":"{room}","type":"m.room.message","content":{{}},"prev_events":[],"auth_events":[]}}"#
+				r#"{{"event_id":"{id}","room_id":"{room}","type":"m.room.message","content":{{"body":"{id}"}},"prev_events":[],"auth_events":[]}}"#
 			)
 			.into_bytes()
 		};
@@ -1678,6 +1925,32 @@ mod tests {
 			.unwrap();
 		db.put_cf(cf("pduid_pdu"), old_backfilled_count_key(7, -5), body("$pduid_backfilled"))
 			.unwrap();
+
+		db.put_cf(cf("roomid_shortroomid"), room, 7_u64.to_be_bytes())
+			.unwrap();
+		let index_key = |count: i64| match (unified, count < 0) {
+			| (true, _) => canonical_count_key(7, count),
+			| (false, true) => old_backfilled_count_key(7, count),
+			| (false, false) => old_normal_count_key(7, count),
+		};
+		// Reordering moved `$moved` and gave its old position to `$occupant`,
+		// but left its only body under the old key.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 30), body("$moved"))
+			.unwrap();
+		// `$renumbered` still has a stale row that sorts after the current one.
+		for id in ["$occupant", "$renumbered"] {
+			db.put_cf(cf("eventid_pdu"), id, body(id)).unwrap();
+		}
+		for (id, count) in
+			[("$moved", -20), ("$occupant", 30), ("$renumbered", 50), ("$renumbered", 60)]
+		{
+			db.put_cf(cf("room_pducount_eventid"), index_key(count), id)
+				.unwrap();
+		}
+		for (id, count) in [("$moved", -20), ("$occupant", 30), ("$renumbered", 50)] {
+			db.put_cf(cf("eventid_pduid"), id, index_key(count))
+				.unwrap();
+		}
 	}
 
 	#[test]
@@ -1734,13 +2007,27 @@ mod tests {
 					.get("stream_ordering")
 					.and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|n| n as i64)))
 					.unwrap();
+				// The original body survives, and a status the source never
+				// recorded stays absent rather than being exported as false.
+				let text = record
+					.get("pdu")
+					.and_then(|pdu| pdu.get("content"))
+					.and_then(|content| content.get("body"))
+					.and_then(Value::as_str);
+				assert_eq!(text, Some(id.as_str()), "{label}");
+				for status in ["rejected", "soft_failed", "outlier"] {
+					assert!(record.get(status).is_none(), "{label} {id} {status}");
+				}
 				positions.insert(id, position);
 			}
 			let expected = BTreeMap::from([
 				("$backfilled".to_owned(), -7_i64),
+				("$moved".to_owned(), -20_i64),
 				("$normal".to_owned(), 42_i64),
+				("$occupant".to_owned(), 30_i64),
 				("$pduid_backfilled".to_owned(), -5_i64),
 				("$pduid_normal".to_owned(), 17_i64),
+				("$renumbered".to_owned(), 50_i64),
 			]);
 			assert_eq!(positions, expected, "{label}");
 			let _ = fs::remove_dir_all(&root);
