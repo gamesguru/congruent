@@ -1147,6 +1147,43 @@ mod tests {
 		value.extend_from_slice(&short_event_id.to_be_bytes());
 	}
 
+	async fn append_legacy_key(
+		services: &Services,
+		value: &mut Vec<u8>,
+		event_type: &str,
+		state_key: &str,
+		event_id: &EventId,
+	) {
+		use slipstream::events::StateEventType;
+
+		let short_state_key = services
+			.rooms
+			.short
+			.get_or_create_shortstatekey(&StateEventType::from(event_type), state_key)
+			.await;
+		let short_event_id = services
+			.rooms
+			.short
+			.get_or_create_shorteventid(event_id)
+			.await;
+		value.extend_from_slice(&short_state_key.to_be_bytes());
+		value.extend_from_slice(&short_event_id.to_be_bytes());
+	}
+
+	fn write_event_body(services: &Services, room: &RoomId, event: &PduEvent, body: &[u8]) {
+		let prev: Vec<&[u8]> = event.prev_events().map(AsRef::as_ref).collect();
+		let auth: Vec<&[u8]> = event.auth_events().map(AsRef::as_ref).collect();
+		conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone())
+			.write_event_with_edges(
+				room.as_bytes(),
+				event.event_id.as_bytes(),
+				body,
+				&prev,
+				&auth,
+			)
+			.unwrap();
+	}
+
 	/// Build a legacy statediff value from its parent and state events.
 	async fn legacy_statediff(
 		services: &Services,
@@ -3690,9 +3727,16 @@ mod tests {
 		let gapped = &event("gapped", ALICE, MESSAGE, "{}", &[c, alice], None);
 		for (case, status) in [
 			("usable", ProvisionallyRecovered),
+			("soft-failed state event", ProvisionallyRecovered),
 			("no legacy state", Incomplete),
 			("no create event", Incomplete),
 			("another create event", Incomplete),
+			("wrong state key", Incomplete),
+			("wrong event type", Incomplete),
+			("foreign room event", Incomplete),
+			("rejected state event", Incomplete),
+			("missing state event body", Incomplete),
+			("malformed state event body", Incomplete),
 			("malformed state diff", Incomplete),
 			("cyclic state diff", Incomplete),
 			("unresolvable short IDs", Incomplete),
@@ -3707,6 +3751,31 @@ mod tests {
 					diffs.insert(&7_u64.to_be_bytes(), &value);
 					put_legacy_room_state(&services, &room, 7).await;
 				},
+				| "soft-failed state event" => {
+					use crate::rooms::pdu_metadata::SoftFailCode;
+
+					let soft = event(
+						"soft_topic",
+						ALICE,
+						("m.room.topic", Some("")),
+						r#"{"topic":"soft"}"#,
+						&[c, alice],
+						Some(alice),
+					);
+					let body = codec::to_string(&soft.to_canonical_object());
+					write_event_body(&services, &room, &soft, body.as_bytes());
+					services
+						.rooms
+						.pdu_metadata
+						.mark_event_soft_failed(&soft.event_id, SoftFailCode::Manual)
+						.unwrap();
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_entry(&services, &mut value, &soft).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
 				| "no legacy state" => {},
 				| "no create event" => {
 					let value = legacy_statediff(&services, 0, &[alice], &[]).await;
@@ -3715,6 +3784,119 @@ mod tests {
 				},
 				| "another create event" => {
 					let value = legacy_statediff(&services, 0, &[other, alice], &[]).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "wrong state key" => {
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_key(
+						&services,
+						&mut value,
+						"m.room.member",
+						"",
+						&alice.event_id,
+					)
+					.await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "wrong event type" => {
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_key(
+						&services,
+						&mut value,
+						"m.room.topic",
+						ALICE,
+						&alice.event_id,
+					)
+					.await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "foreign room event" => {
+					let foreign_room = room_id!("!foreign:test.conduwuit.local");
+					let template = event(
+						"foreign_topic",
+						ALICE,
+						("m.room.topic", Some("")),
+						r#"{"topic":"foreign"}"#,
+						&[c, alice],
+						Some(alice),
+					);
+					let mut json = template.to_canonical_object();
+					json.insert(
+						"room_id".to_owned(),
+						codec::from_str(&format!("\"{foreign_room}\"")).unwrap(),
+					);
+					let foreign =
+						PduEvent::from_id_val(&template.event_id, json, Some(&foreign_room))
+							.unwrap();
+					let body = codec::to_string(&foreign.to_canonical_object());
+					write_event_body(&services, &room, &foreign, body.as_bytes());
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_key(
+						&services,
+						&mut value,
+						"m.room.topic",
+						"",
+						&foreign.event_id,
+					)
+					.await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "rejected state event" => {
+					let rejected = event(
+						"rejected_topic",
+						ALICE,
+						("m.room.topic", Some("")),
+						r#"{"topic":"rejected"}"#,
+						&[c, alice],
+						Some(alice),
+					);
+					let body = codec::to_string(&rejected.to_canonical_object());
+					write_event_body(&services, &room, &rejected, body.as_bytes());
+					services
+						.rooms
+						.pdu_metadata
+						.mark_event_rejected(&rejected.event_id, "test")
+						.unwrap();
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_entry(&services, &mut value, &rejected).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "missing state event body" => {
+					let ghost = EventId::parse("$ghost-legacy:test.conduwuit.local").unwrap();
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_key(&services, &mut value, "m.room.topic", "", &ghost).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "malformed state event body" => {
+					let malformed = event(
+						"malformed_topic",
+						ALICE,
+						("m.room.topic", Some("")),
+						r#"{"topic":"malformed"}"#,
+						&[c, alice],
+						Some(alice),
+					);
+					write_event_body(&services, &room, &malformed, b"not json");
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					append_legacy_entry(&services, &mut value, c).await;
+					append_legacy_entry(&services, &mut value, alice).await;
+					append_legacy_entry(&services, &mut value, &malformed).await;
 					diffs.insert(&7_u64.to_be_bytes(), &value);
 					put_legacy_room_state(&services, &room, 7).await;
 				},
@@ -3760,6 +3942,21 @@ mod tests {
 					.unwrap();
 				assert_eq!(member.event_id, alice.event_id, "{case}");
 				assert!(state.is_state_association_unverified(&gapped.event_id), "{case}");
+				if case == "usable" {
+					let expected = ids(&services, &[c, alice]).await;
+					let (expected_root, _nodes) = services
+						.rooms
+						.event_handler
+						.state_map_to_root_handle(&room, &expected)
+						.await
+						.unwrap();
+					let recovered = state.get_room_state_hamt(&room).await.unwrap();
+					assert_eq!(
+						recovered.structural_hash, expected_root.structural_hash,
+						"{case}"
+					);
+					assert_eq!(recovered.state_group_id, expected_root.state_group_id, "{case}");
+				}
 			} else {
 				assert!(state.ensure_room_state_rebuilt(&room).await.is_err(), "{case}");
 			}
