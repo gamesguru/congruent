@@ -14,8 +14,8 @@ use conduwuit::{
 	},
 	warn,
 };
-use database::Json;
-use futures::{FutureExt, StreamExt, TryStreamExt, pin_mut};
+use database::{Json, KeyVal};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, pin_mut};
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
 use slipstream::{
@@ -392,16 +392,10 @@ async fn migrate(services: &Services) -> Result<()> {
 			.map_err(|e| err!("Failed to run v19 migrations: {e}"))?;
 	}
 
-	if db["global"]
-		.get(UNIFY_RAW_PDU_ID_MARKER)
+	// Checks its own marker, so that failing to read it is not taken as done.
+	unify_raw_pdu_id_16_byte(services)
 		.await
-		.is_not_found()
-	{
-		info!("Running migration 'unify_raw_pdu_id_16_byte'");
-		unify_raw_pdu_id_16_byte(services)
-			.await
-			.map_err(|e| err!("Failed to run 'unify_raw_pdu_id_16_byte': {e}"))?;
-	}
+		.map_err(|e| err!("Failed to run 'unify_raw_pdu_id_16_byte': {e}"))?;
 
 	// Has its own marker because databases that already ran the migration above
 	// still have `threadid_userids` keys in the old layout.
@@ -2436,11 +2430,39 @@ fn migrate_raw_pdu_key(old_raw_id_bytes: &[u8]) -> Option<[u8; 16]> {
 	Some(new_raw_id_bytes)
 }
 
+/// Rewrites the timeline keys and locators into the canonical 16-byte layout.
+///
+/// Must not run twice: a canonical backfilled key looks like an old normal one.
 async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
-	info!("Starting database migration (RawPduId 16-byte unification)...");
 	let db = &services.db;
-	let eventid_pduid = db["eventid_pduid"].clone();
-	let room_pducount_eventid = db["room_pducount_eventid"].clone();
+	match db["global"].exists_blocking(UNIFY_RAW_PDU_ID_MARKER) {
+		| Ok(()) => return Ok(()),
+		| Err(e) if e.is_not_found() => {},
+		| Err(e) => return Err(e),
+	}
+
+	info!("Running migration 'unify_raw_pdu_id_16_byte'");
+	unify_raw_pdu_id_rows(
+		db,
+		db["eventid_pduid"].raw_stream(),
+		db["room_pducount_eventid"].raw_stream(),
+	)
+	.await
+}
+
+/// Applies the rewrite for the given rows of `eventid_pduid` and
+/// `room_pducount_eventid`. Nothing is written unless both scans complete.
+async fn unify_raw_pdu_id_rows<L, T>(
+	db: &database::Database,
+	locators: L,
+	timeline: T,
+) -> Result<()>
+where
+	L: Stream<Item = Result<KeyVal<'static>>> + Send,
+	T: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
+	let eventid_pduid = &db["eventid_pduid"];
+	let room_pducount_eventid = &db["room_pducount_eventid"];
 
 	let _cork = db.cork_and_sync();
 
@@ -2448,11 +2470,12 @@ async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	// interrupted, a rerun must see the original keys rather than treating an
 	// already converted backfilled key as an old normal key.
 	let mut batch = database::Batch::new();
-	let stream = eventid_pduid.raw_stream();
-	pin_mut!(stream);
+	pin_mut!(locators);
 	let mut repaired = 0_usize;
 
-	while let Some(Ok((event_id_bytes, old_raw_id_bytes))) = stream.next().await {
+	while let Some(row) = locators.next().await {
+		let (event_id_bytes, old_raw_id_bytes) =
+			row.map_err(|e| err!(Database("Failed to scan eventid_pduid: {e}")))?;
 		let Some(new_raw_id_bytes) = migrate_raw_pdu_key(old_raw_id_bytes) else {
 			continue;
 		};
@@ -2468,10 +2491,11 @@ async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	let mut total = 0_usize;
 	let mut migrated = 0_usize;
 	let mut skipped = 0_usize;
-	let stream = room_pducount_eventid.raw_stream();
-	pin_mut!(stream);
+	pin_mut!(timeline);
 
-	while let Some(Ok((old_raw_id_bytes, event_id_bytes))) = stream.next().await {
+	while let Some(row) = timeline.next().await {
+		let (old_raw_id_bytes, event_id_bytes) =
+			row.map_err(|e| err!(Database("Failed to scan room_pducount_eventid: {e}")))?;
 		total = total.saturating_add(1);
 
 		// A `None` for a 16-byte key means it is already canonical (a new
@@ -2502,7 +2526,9 @@ async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	}
 
 	db["global"].batch_put(&mut batch, UNIFY_RAW_PDU_ID_MARKER, b"");
-	room_pducount_eventid.apply_batch(batch);
+	room_pducount_eventid
+		.try_apply_batch(batch)
+		.map_err(|e| err!(Database("Failed to commit the RawPduId unification: {e}")))?;
 
 	info!(
 		"RawPduId unification complete. Migrated {migrated} stream rows, repaired {repaired} \
@@ -2752,14 +2778,11 @@ async fn db_lt_24(services: &Services) -> Result<()> {
 		let map = db[map_name].clone();
 		let cleared = map
 			.raw_stream()
-			.try_fold(
-				0_usize,
-				async |mut count: usize, (key, _): database::KeyVal<'_>| -> Result<usize> {
-					map.remove_raw(key);
-					count = count.saturating_add(1);
-					Ok(count)
-				},
-			)
+			.try_fold(0_usize, async |mut count: usize, (key, _): KeyVal<'_>| -> Result<usize> {
+				map.remove_raw(key);
+				count = count.saturating_add(1);
+				Ok(count)
+			})
 			.await?;
 
 		info!(%map_name, ?cleared, "Cleared legacy shortstatehash column");
@@ -2945,6 +2968,96 @@ mod tests {
 		}
 		key.extend_from_slice(&count.to_be_bytes());
 		key
+	}
+
+	type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+	/// Stores two events, one of them backfilled, under their old keys.
+	fn store_old_timeline(db: &database::Database) {
+		for (event_id, count) in [(b"$normal", 42), (b"$filled", -42)] {
+			let old = old_thread_key(7, count);
+			db["eventid_pduid"].insert(event_id, &old);
+			db["room_pducount_eventid"].insert(&old, event_id);
+		}
+	}
+
+	fn timeline_rows(db: &database::Database) -> (Rows, Rows) {
+		(
+			db["eventid_pduid"].raw_entries().unwrap(),
+			db["room_pducount_eventid"].raw_entries().unwrap(),
+		)
+	}
+
+	fn canonical_timeline() -> (Rows, Rows) {
+		let normal = (thread_key(7, 42).to_vec(), b"$normal".to_vec());
+		let filled = (thread_key(7, -42).to_vec(), b"$filled".to_vec());
+		let locators = [&filled, &normal]
+			.map(|(key, event_id)| (event_id.clone(), key.clone()))
+			.to_vec();
+		(locators, vec![filled, normal])
+	}
+
+	fn is_marked(db: &database::Database) -> bool {
+		match db["global"].exists_blocking(UNIFY_RAW_PDU_ID_MARKER) {
+			| Ok(()) => true,
+			| Err(e) if e.is_not_found() => false,
+			| Err(e) => panic!("failed to read the marker: {e}"),
+		}
+	}
+
+	/// The rows of a map, with the scan failing after the first of them.
+	fn failing_scan(map: &database::Map) -> impl Stream<Item = Result<KeyVal<'static>>> + Send {
+		map.raw_stream()
+			.take(1)
+			.chain(futures::stream::iter([Err(err!(Database("injected read failure")))]))
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn failed_scans_leave_raw_pdu_ids_for_a_retry() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		store_old_timeline(db);
+		let before = timeline_rows(db);
+		assert_eq!((before.0.len(), before.1.len()), (2, 2));
+		assert!(!is_marked(db));
+
+		let locators = &db["eventid_pduid"];
+		let timeline = &db["room_pducount_eventid"];
+		let first =
+			unify_raw_pdu_id_rows(db, failing_scan(locators), timeline.raw_stream()).await;
+		assert!(!is_marked(db));
+		assert_eq!(timeline_rows(db), before);
+
+		let second =
+			unify_raw_pdu_id_rows(db, locators.raw_stream(), failing_scan(timeline)).await;
+		assert!(!is_marked(db));
+		assert_eq!(timeline_rows(db), before);
+
+		for (result, table) in [(first, "eventid_pduid"), (second, "room_pducount_eventid")] {
+			let error = result.unwrap_err().to_string();
+			assert!(error.contains(&format!("scan {table}:")), "{error}");
+			assert!(error.contains("injected read failure"), "{error}");
+		}
+
+		unify_raw_pdu_id_16_byte(&services).await.unwrap();
+		assert!(is_marked(db));
+		assert_eq!(timeline_rows(db), canonical_timeline());
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn raw_pdu_ids_are_unified_only_once() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		store_old_timeline(db);
+
+		// Converting the backfilled key a second time would corrupt it.
+		for _ in 0..2 {
+			unify_raw_pdu_id_16_byte(&services).await.unwrap();
+			assert!(is_marked(db));
+			assert_eq!(timeline_rows(db), canonical_timeline());
+		}
 	}
 
 	#[test]
