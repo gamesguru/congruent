@@ -2855,7 +2855,7 @@ mod tests {
 	/// incomplete rooms would lose all their state.
 	#[test]
 	fn incomplete_predecessors_are_not_classified_as_blocked() {
-		let room_id = RoomId::new("!gap:test.conduwuit.local");
+		let room_id = RoomId::parse("!gap:test.conduwuit.local").unwrap();
 		let create_id = OwnedEventId::parse("$create:test.conduwuit.local").unwrap();
 		let missing_id = OwnedEventId::parse("$missing:test.conduwuit.local").unwrap();
 		let gap_id = OwnedEventId::parse("$gap:test.conduwuit.local").unwrap();
