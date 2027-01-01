@@ -63,8 +63,8 @@ const MTXDB_OWNED_MAPS: &[&str] = &[
 // index. `roomsynctoken_shortstatehash` is a sync-token cache keyed by legacy
 // short IDs; v24 clears it, so copying it would only import stale entries.
 //
-// The reverse `shorteventid_eventid` map is redundant: startup imports the
-// forward `eventid_shorteventid` map and builds both directions in mtxdb.
+// The reverse `shorteventid_eventid` map is exported as well: old servers could
+// allocate several short IDs for one event, and the forward map has only one.
 //
 // The room caches below are derived after v23 rebuilds state: membership,
 // counts and server lists come from the state HAMT via
@@ -79,7 +79,6 @@ const SKIPPED_MAPS: &[&str] = &[
 	"roomuserid_joined",
 	"roomuseroncejoinedids",
 	"serverroomids",
-	"shorteventid_eventid",
 	"tofrom_relation",
 	"tokenids",
 	"userroomid_joined",
@@ -697,13 +696,13 @@ mod tests {
 			"roomid_shortstatehash",
 			"shortstatehash_statediff",
 			"eventid_shorteventid",
+			"shorteventid_eventid",
 			"shortstatekey_statekey",
 			"statekey_shortstatekey",
 		] {
 			assert!(!MTXDB_OWNED_MAPS.contains(&map), "{map} is owned by mtxdb");
 			assert!(!SKIPPED_MAPS.contains(&map), "{map} is needed by v23 recovery");
 		}
-		assert!(SKIPPED_MAPS.contains(&"shorteventid_eventid"));
 		assert!(MTXDB_OWNED_MAPS.contains(&"roomid_roothandle"));
 		assert!(MTXDB_OWNED_MAPS.contains(&"state_hamt_nodes"));
 		assert!(SKIPPED_MAPS.contains(&"tokenids"));

@@ -140,6 +140,45 @@ fn import_legacy_short_ids(
 		}
 	}
 
+	// Like for state keys below, an event may have further short IDs, which only
+	// the reverse rows know.
+	let mut aliases = 0_usize;
+	let reverse_event_map = db
+		.deprecated("shorteventid_eventid")
+		.expect("legacy reverse event map is registered")
+		.clone();
+	for (batch, rows) in reverse_event_map
+		.raw_entries()?
+		.chunks(IMPORT_BATCH)
+		.enumerate()
+	{
+		let mut mappings = Vec::with_capacity(rows.len());
+		for (short, event_id) in rows {
+			let short = u64::from_be_bytes(
+				short
+					.as_slice()
+					.try_into()
+					.map_err(|_| err!(Database("Malformed legacy event short ID")))?,
+			);
+			mappings.push((event_id.as_slice(), short));
+		}
+		let found = shortids
+			.import_reverse_event_mappings(&mappings)
+			.map_err(|error| {
+				err!(Database("Failed to import legacy reverse event short IDs: {error}"))
+			})?;
+		aliases = aliases.saturating_add(found);
+		if batch
+			.saturating_add(1)
+			.is_multiple_of(RECLAIM_CHECK_BATCHES)
+		{
+			reclaim.check(shortids, false)?;
+		}
+	}
+	if aliases > 0 {
+		info!(aliases, "Imported additional legacy short IDs of events");
+	}
+
 	// The legacy writer stored the forward row (`type 0xFF state_key -> short`)
 	// before the reverse row, so a crash between them leaves a forward-only row.
 	// Import the forward rows as well: the import writes whichever direction is
@@ -357,9 +396,22 @@ impl Service {
 			.raw_aput::<BUFSIZE, _, _>(room_id, short);
 	}
 
+	/// Only for the short ID in use for the event. A reverse lookup may be of
+	/// another one, see `import_reverse_event_mappings`.
 	fn cache_event(&self, event_id: &EventId, short: ShortEventId) {
 		self.eventid_shorteventid_cache
 			.insert(event_id.to_owned(), short);
+		self.shorteventid_eventid_cache
+			.insert(short, event_id.to_owned());
+	}
+
+	fn cache_event_reverse<Id>(&self, event_id: &Id, short: ShortEventId)
+	where
+		Id: ToOwned,
+		<Id as ToOwned>::Owned: Borrow<EventId>,
+	{
+		let owned = event_id.to_owned();
+		let event_id: &EventId = owned.borrow();
 		self.shorteventid_eventid_cache
 			.insert(short, event_id.to_owned());
 	}
@@ -565,9 +617,7 @@ where
 		.ok_or_else(|| not_found("event id for short"))?;
 	let res = Self::parse_event_id::<Id>(shorteventid, &bytes)?;
 
-	let owned = res.to_owned();
-	let event_id: &EventId = owned.borrow();
-	self.cache_event(event_id, shorteventid);
+	self.cache_event_reverse(&res, shorteventid);
 	Ok(res)
 }
 
@@ -590,9 +640,7 @@ pub(crate) fn get_eventid_from_short_if_present(
 		return Ok(None);
 	};
 	let res = Self::parse_event_id::<OwnedEventId>(shorteventid, &bytes)?;
-	let owned = res.clone();
-	let event_id: &EventId = owned.borrow();
-	self.cache_event(event_id, shorteventid);
+	self.cache_event_reverse(&res, shorteventid);
 	Ok(Some(res))
 }
 
@@ -627,9 +675,7 @@ where
 						.map_err(|e| short_error("event id lookup", e))?
 						.ok_or_else(|| not_found("event id for short"))?;
 					let val = Self::parse_event_id::<Id>(short, &bytes)?;
-					let owned = val.to_owned();
-					let event_id: &EventId = owned.borrow();
-					self.cache_event(event_id, short);
+					self.cache_event_reverse(&val, short);
 					Ok(val)
 				})
 				.collect();
@@ -1311,6 +1357,10 @@ mod tests {
 		let events = env.db.deprecated("eventid_shorteventid").unwrap();
 		events.insert(legacy_a.as_bytes(), 10_u64.to_be_bytes());
 		events.insert(legacy_b.as_bytes(), 20_u64.to_be_bytes());
+		let reverse_events = env.db.deprecated("shorteventid_eventid").unwrap();
+		for (short, event) in [(9_u64, &legacy_a), (10, &legacy_a), (20, &legacy_b)] {
+			reverse_events.insert(short.to_be_bytes().as_slice(), event.as_bytes());
+		}
 
 		let forward = env.db.deprecated("statekey_shortstatekey").unwrap();
 		let reverse = env.db.deprecated("shortstatekey_statekey").unwrap();
@@ -1333,7 +1383,12 @@ mod tests {
 		let service = env.build_short().expect("import legacy short ids");
 		assert!(service.shortids.legacy_import_complete().unwrap());
 		assert_eq!(service.shortids.last_allocated(), 30);
-		for map in ["eventid_shorteventid", "shortstatekey_statekey", "statekey_shortstatekey"] {
+		for map in [
+			"eventid_shorteventid",
+			"shorteventid_eventid",
+			"shortstatekey_statekey",
+			"statekey_shortstatekey",
+		] {
 			assert!(
 				env.db
 					.deprecated(map)
@@ -1350,6 +1405,11 @@ mod tests {
 		let got_a: OwnedEventId = service.get_eventid_from_short(10).await.unwrap();
 		let got_b: OwnedEventId = service.get_eventid_from_short(20).await.unwrap();
 		assert_eq!(got_a, legacy_a);
+		// An additional ID resolves, and is not used for anything new.
+		service.eventid_shorteventid_cache.invalidate_all();
+		let resolved: OwnedEventId = service.get_eventid_from_short(9).await.unwrap();
+		assert_eq!(resolved, legacy_a);
+		assert_eq!(service.get_or_create_shorteventid(&legacy_a).await, 10);
 		assert_eq!(got_b, legacy_b);
 
 		assert_eq!(

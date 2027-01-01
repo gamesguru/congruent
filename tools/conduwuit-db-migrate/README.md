@@ -19,15 +19,16 @@ short-ID maps needed to resolve them are exported for v23: startup imports the
 short-ID mappings into mtxdb, and v23 uses the legacy current state as
 provisional current state only for rooms whose timeline history is incomplete.
 Their histories are never trusted as verified state, and v25/v26 retire the maps
-after v23. The reverse `shorteventid_eventid` map is skipped because the forward
-map imports both directions. The server's v23 migration also rebuilds state
-HAMTs from the imported timeline. The `tokenids` search index is skipped; search
-scans event bodies directly and v28 drops the map. Legacy root-handle and
-HAMT-node maps are excluded because the importer and v23 generate the new state
-data. The membership cache, join/invite counts, server lists, once-joined
-markers, relation index and referenced-event index are also excluded: v23
-reconciles membership from the rebuilt state and derives DAG indexes from event
-bodies. The `list` command shows the classification before export.
+after v23. Both directions of the short-ID maps are needed, because old servers
+could allocate several IDs for one event or state key. The server's v23
+migration also rebuilds state HAMTs from the imported timeline. The `tokenids`
+search index is skipped; search scans event bodies directly and v28 drops the
+map. Legacy root-handle and HAMT-node maps are excluded because the importer and
+v23 generate the new state data. The membership cache, join/invite counts,
+server lists, once-joined markers, relation index and referenced-event index are
+also excluded: v23 reconciles membership from the rebuilt state and derives DAG
+indexes from event bodies. The `list` command shows the classification before
+export.
 
 The legacy timeline mirrors are the exception: `eventid_pduid`,
 `room_pducount_eventid`, `roomid_pduleaves`, `roomid_topologicalorder_pducount`,
