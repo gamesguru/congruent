@@ -505,6 +505,13 @@ pub async fn pdu_roothandle_after_event(
 	{
 		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
 	}
+	if self
+		.services
+		.state
+		.is_state_association_unverified(event_id)
+	{
+		return Err(err!(Request(Forbidden("Event state association is unverified"))));
+	}
 	let pdu = self.services.timeline.get_pdu(event_id)?;
 	let room_id = pdu.room_id_or_hash().ok_or_else(|| {
 		err!(Request(Forbidden("Cannot establish room identity for event state lookup")))
@@ -512,6 +519,13 @@ pub async fn pdu_roothandle_after_event(
 	if self.services.state.is_state_repair_blocked(&room_id) {
 		return Err(err!(Request(Forbidden(
 			"Room state is blocked by an incomplete historical state repair"
+		))));
+	}
+	if self.services.state.is_room_state_provisional(&room_id)
+		&& !self.services.state.is_state_association_verified(event_id)
+	{
+		return Err(err!(Request(Forbidden(
+			"Event state association is built on provisional current state"
 		))));
 	}
 	let shorteventid = self.services.short.get_shorteventid(event_id).await?;
@@ -554,6 +568,13 @@ pub async fn pdu_roothandle_before_event(
 	{
 		return Err(err!(Request(Forbidden("Event state association is quarantined"))));
 	}
+	if self
+		.services
+		.state
+		.is_state_association_unverified(event_id)
+	{
+		return Err(err!(Request(Forbidden("Event state association is unverified"))));
+	}
 	let pdu = self.services.timeline.get_pdu(event_id)?;
 	let room_id = pdu.room_id_or_hash().ok_or_else(|| {
 		err!(Request(Forbidden("Cannot establish room identity for event state lookup")))
@@ -561,6 +582,13 @@ pub async fn pdu_roothandle_before_event(
 	if self.services.state.is_state_repair_blocked(&room_id) {
 		return Err(err!(Request(Forbidden(
 			"Room state is blocked by an incomplete historical state repair"
+		))));
+	}
+	if self.services.state.is_room_state_provisional(&room_id)
+		&& !self.services.state.is_state_association_verified(event_id)
+	{
+		return Err(err!(Request(Forbidden(
+			"Event state association is built on provisional current state"
 		))));
 	}
 
@@ -599,6 +627,25 @@ pub async fn pdu_roothandle_before_event(
 			{
 				return Err(err!(Request(Forbidden(
 					"Predecessor state association is quarantined"
+				))));
+			}
+			if self
+				.services
+				.state
+				.is_state_association_unverified(prev_event_id)
+			{
+				return Err(err!(Request(Forbidden(
+					"Predecessor state association is unverified"
+				))));
+			}
+			if self.services.state.is_room_state_provisional(&room_id)
+				&& !self
+					.services
+					.state
+					.is_state_association_verified(prev_event_id)
+			{
+				return Err(err!(Request(Forbidden(
+					"Predecessor state association is built on provisional current state"
 				))));
 			}
 			let shorteventid = self.services.short.get_shorteventid(prev_event_id).await?;

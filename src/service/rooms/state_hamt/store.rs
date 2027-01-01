@@ -267,6 +267,64 @@ impl Store {
 		Ok(entries)
 	}
 
+	/// The leaves of a stored tree, or `None` if it cannot be used: a node of it is
+	/// missing, or was written in another format or for another room. Fails only if
+	/// mtxdb cannot be read, unlike [`Self::collect_entries_batched`].
+	pub fn collect_entries_if_readable(
+		&self,
+		room_id: &[u8],
+		structural_key: &[u8],
+		root: &StructuralHash,
+	) -> Result<Option<Vec<(StateHamtKey, StateHamtValue)>>> {
+		let mut seen = HashSet::from([*root]);
+		let mut frontier = vec![*root];
+		let mut entries = Vec::new();
+
+		while !frontier.is_empty() {
+			let mut next = Vec::new();
+			for hashes in frontier.chunks(NODE_PREFETCH_CHUNK) {
+				let stored = self.mtxdb.get_nodes(room_id, hashes).map_err(|error| {
+					err!(Database(error!("Failed to read HAMT nodes: {error}")))
+				})?;
+				if stored.len() != hashes.len() {
+					return Err(err!(Database(error!(
+						"mtxdb returned {} HAMT nodes for {} hashes",
+						stored.len(),
+						hashes.len()
+					))));
+				}
+				for (hash, bytes) in hashes.iter().zip(stored) {
+					let Some(bytes) = bytes else {
+						warn!("A stored state is missing a HAMT node");
+						return Ok(None);
+					};
+					let node: StateHamtNode = match PersistedInternalNode::<
+						StateHamtKey,
+						StateHamtValue,
+					>::decode_v1_verified(
+						&bytes, structural_key, *hash
+					) {
+						| Ok(node) => node,
+						| Err(error) => {
+							warn!(%error, "A stored state has an unusable HAMT node");
+							return Ok(None);
+						},
+					};
+					entries.extend(node.leaves.iter().cloned());
+					next.extend(
+						node.children
+							.iter()
+							.map(rezzy::hamt::NodeRef::structural_hash)
+							.filter(|hash| seen.insert(*hash)),
+					);
+				}
+			}
+			frontier = next;
+		}
+
+		Ok(Some(entries))
+	}
+
 	/// Tests for a state type, stopping as soon as a fetched frontier contains
 	/// a matching leaf rather than prefetching the entire room tree.
 	pub fn contains_type_batched(
@@ -506,6 +564,13 @@ impl Store {
 		self.mtxdb.put_short_event_roots(roots).map_err(|error| {
 			err!(Database(error!("Failed to write short event state roots to mtxdb: {error}")))
 		})
+	}
+
+	/// Wait until all roots and nodes written so far are durable.
+	pub fn sync(&self) -> Result<()> {
+		self.mtxdb
+			.sync()
+			.map_err(|error| err!(Database(error!("Failed to sync state to mtxdb: {error}"))))
 	}
 
 	/// Read a content-addressed root lattice, if mtxdb has it.

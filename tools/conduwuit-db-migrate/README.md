@@ -13,19 +13,21 @@ redb records use the production table name and composite-key encoding from
 `src/database/engine/redb.rs`.
 
 Export defaults to every source column family except `default`, the mtxdb-owned
-event/DAG/signing-key families, and derived or obsolete maps. This includes the
-legacy short-ID maps: mtxdb import builds its own short-ID index and state HAMTs
-from event identities and event records, rather than importing the legacy
-`shortstatehash_statediff` history or `roomid_shortstatehash` room selection.
-The server's v23 migration also rebuilds state HAMTs from the imported timeline.
-The `tokenids` search index is skipped; search scans event bodies directly and
-v28 drops the map. Copying these maps would only inflate metadata.redb. Legacy
-root-handle and HAMT-node maps are excluded because the importer and v23
-generate the new state data. The membership cache, join/invite counts, server
-lists, once-joined markers, relation index and referenced-event index are also
-excluded: v23 reconciles membership from the rebuilt state and derives DAG
-indexes from event bodies. The `list` command shows the classification before
-export.
+event/DAG/signing-key families, and derived or obsolete maps. The legacy current
+state tables (`roomid_shortstatehash` and `shortstatehash_statediff`) and the
+short-ID maps needed to resolve them are exported for v23: startup imports the
+short-ID mappings into mtxdb, and v23 uses the legacy current state as
+provisional current state only for rooms whose timeline history is incomplete.
+Their histories are never trusted as verified state, and v25/v26 retire the maps
+after v23. The reverse `shorteventid_eventid` map is skipped because the forward
+map imports both directions. The server's v23 migration also rebuilds state
+HAMTs from the imported timeline. The `tokenids` search index is skipped; search
+scans event bodies directly and v28 drops the map. Legacy root-handle and
+HAMT-node maps are excluded because the importer and v23 generate the new state
+data. The membership cache, join/invite counts, server lists, once-joined
+markers, relation index and referenced-event index are also excluded: v23
+reconciles membership from the rebuilt state and derives DAG indexes from event
+bodies. The `list` command shows the classification before export.
 
 The legacy timeline mirrors are the exception: `eventid_pduid`,
 `room_pducount_eventid`, `roomid_pduleaves`, `roomid_topologicalorder_pducount`,
@@ -144,10 +146,11 @@ The exporter refuses an existing output directory and never writes to the
 RocksDB source. Do not start the new server until both the redb metadata import
 and the complete mtxdb import have succeeded.
 
-Archives made by an older build that excluded the legacy state maps cannot build
-room state: v20 sees no `roomid_shortstatehash`, falls back to empty HAMT roots,
-and leaves `roomid_roothandle` unwritten, so room-state reads fail with
-`Missing state for ...`. Re-export the metadata with a current build.
+Archives made by an older build that excluded the legacy state maps cannot
+recover rooms whose timeline history is incomplete: v23 has no
+`roomid_shortstatehash` / `shortstatehash_statediff` fallback for them and
+leaves their current state incomplete. Re-export the metadata with a current
+build so those maps and the legacy short-ID mappings are present.
 
 ## WombatX migration readiness (2026-11-30)
 

@@ -817,7 +817,7 @@ where
 /// the caller materialize the map. Because the predecessor's root has already
 /// been persisted, this also avoids re-writing nodes on the hot path.
 #[implement(super::Service)]
-async fn reusable_predecessor_root_handle(
+pub(super) async fn reusable_predecessor_root_handle(
 	&self,
 	room_id: &RoomId,
 	incoming_pdu: &PduEvent,
@@ -836,6 +836,17 @@ async fn reusable_predecessor_root_handle(
 		| Err(e) => return Err(e),
 	};
 
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(prev_event)
+		|| self
+			.services
+			.state
+			.is_state_association_unverified(prev_event)
+	{
+		return Ok(None);
+	}
 	let root = match self
 		.services
 		.state_accessor
@@ -843,7 +854,13 @@ async fn reusable_predecessor_root_handle(
 		.await
 	{
 		| Ok(root) => root,
-		| Err(e) if e.is_not_found() => return Ok(None),
+		| Err(e)
+			if e.is_not_found()
+				|| matches!(
+					e.kind(),
+					slipstream::api::client::error::ErrorKind::Forbidden { .. }
+				) =>
+			return Ok(None),
 		| Err(e) => return Err(e),
 	};
 

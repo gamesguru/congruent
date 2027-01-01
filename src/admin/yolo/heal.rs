@@ -155,7 +155,10 @@ pub(super) async fn rescue_room(
 	} else {
 		self.write_str(&format!("Rebuilding state for {room_id} using rezzy..."))
 			.await?;
-		Box::pin(self.services.rooms.timeline.rebuild_state(&room_id)).await?;
+		let report =
+			Box::pin(self.services.rooms.timeline.rebuild_state_report(&room_id)).await?;
+		self.write_str(&super::timeline::describe_rebuild(&room_id, report.status))
+			.await?;
 
 		self.write_str(&format!("Rebuilding membership cache for {room_id}..."))
 			.await?;

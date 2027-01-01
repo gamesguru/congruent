@@ -1,5 +1,6 @@
 use std::{
 	collections::{HashMap, HashSet},
+	mem::size_of,
 	time::Instant,
 };
 
@@ -14,11 +15,11 @@ use conduwuit_core::{
 use conduwuit_mtxdb::lattice::LatticeDelta;
 use rezzy::bitmap::Bitmap;
 use slipstream::{
-	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
-	events::{StateEventType, TimelineEventType},
+	EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
+	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
 };
 
-use super::data::TimelineReadDiagnostics;
+use super::data::{EventBodyError, TimelineReadDiagnostics};
 use crate::rooms::{
 	self,
 	state_hamt::{StateHamtKey, StateHamtValue, hamt_key},
@@ -47,6 +48,11 @@ pub struct StateAuditReport {
 	pub room_id: OwnedRoomId,
 	pub total: usize,
 	pub verified: usize,
+	/// Events whose replay depends on missing or unverified predecessor history.
+	pub unverified: usize,
+	/// Events reconstructed only from an explicit provisional current-state
+	/// anchor. These are never historical authorization evidence.
+	pub provisionally_anchored: usize,
 	pub mismatched: usize,
 	pub missing_roots: usize,
 	pub unauthorized: usize,
@@ -67,6 +73,34 @@ impl StateAuditReport {
 			samples.push(event_id.clone());
 		}
 	}
+}
+
+/// Outcome of rebuilding one room's current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateRebuildStatus {
+	/// The current state was rebuilt and published from verified live tips.
+	Completed,
+	/// Live tips depend on unverified history, so the existing current root was
+	/// preserved as an explicitly provisional state snapshot and is not
+	/// historical authorization evidence.
+	ProvisionallyRecovered,
+	/// Live tips depend on unverified history and no readable existing current
+	/// root could be preserved. No current state was published.
+	Incomplete,
+}
+
+/// Summary of one room rebuild, with verified and unverified event counts kept
+/// separate from provisional anchoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateRebuildReport {
+	pub status: StateRebuildStatus,
+	pub total: usize,
+	pub verified: usize,
+	pub unverified: usize,
+	/// Timeline events whose bodies could not be read or parsed. They are
+	/// treated as missing history and force the room off a verified rebuild.
+	pub unreadable: usize,
+	pub provisionally_anchored: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -335,9 +369,19 @@ struct RebuildCtx {
 	/// Rejected events never contribute to state. In a rebuild, this includes
 	/// unauthorized events without a stored verdict.
 	rejected_ids: HashSet<OwnedEventId>,
+	/// Events whose historical state cannot be verified because a predecessor is
+	/// missing or itself unverified. Their roots are not published and any
+	/// current state depending on them is left unchanged.
+	unverified_ids: HashSet<OwnedEventId>,
+	/// Events with a state event before them whose auth chain is incomplete.
+	/// Their own state is known, but it cannot be resolved against another.
+	unresolvable_ids: HashSet<OwnedEventId>,
 	/// Soft-failed events contribute to the state of the events after them, but
 	/// are not forward extremities.
 	soft_failed_ids: HashSet<OwnedEventId>,
+	/// Timeline events whose bodies were unusable. They are omitted from the
+	/// replay graph, marked unverified, and treated as missing history.
+	unreadable_ids: Vec<OwnedEventId>,
 }
 
 impl RebuildCtx {
@@ -430,18 +474,98 @@ impl super::Service {
 	///
 	/// Events which fail authorization are treated as rejected, but this is only
 	/// logged, not stored. The events after them are judged by themselves. Events
-	/// whose history is incomplete cannot be judged and are applied as before.
+	/// whose history is incomplete are marked unverified and never supply
+	/// historical roots or fabricated current state. Their events remain visible
+	/// subject to independently established visibility.
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
+		let _ = self.rebuild_state_report(room_id).await?;
+		Ok(())
+	}
+
+	/// Rebuild a room and report whether its current state was completed,
+	/// preserved provisionally, or left incomplete. Callers such as migrations
+	/// use this to avoid treating skipped rooms as rebuilt.
+	pub async fn rebuild_state_report(&self, room_id: &RoomId) -> Result<StateRebuildReport> {
 		let ctx = self.build_rebuild_ctx(room_id).await?;
+		let unreadable = ctx.unreadable_ids.len();
+		let total = ctx.events_meta.len().saturating_add(unreadable);
+		let unverified = ctx.unverified_ids.len();
+		let verified = total.saturating_sub(unverified).saturating_sub(unreadable);
+		info!(
+			%room_id,
+			total,
+			verified,
+			unverified,
+			unreadable,
+			provisionally_anchored = 0,
+			"rebuild_state: historical provenance counts"
+		);
 
 		// Phase 3+4: In-memory state walk with eviction + inline DB writes
 		eprintln!("[rebuild_state] Phase 3+4: walk and write...");
 		let event_root = Box::pin(self.rebuild_walk_and_write(room_id, &ctx)).await?;
 		eprintln!("[rebuild_state] Phase 3+4 done: {} roots computed", event_root.len());
 
+		// Do not publish current state when a live extremity depends on missing
+		// or unverified history. Preserve an existing readable current root only
+		// as an explicitly provisional snapshot; otherwise leave the room
+		// incomplete and blocked from state writes.
+		let stored_tips = self
+			.services
+			.state
+			.try_get_forward_extremities(room_id)
+			.await?;
+		let LiveTips { tips: live_tips, missing, left_out } =
+			reconcile_live_tips(&ctx, &stored_tips);
+		if !missing.is_empty() || !left_out.is_empty() {
+			warn!(
+				%room_id,
+				stored = stored_tips.len(),
+				live = live_tips.len(),
+				?missing,
+				left_out = left_out.len(),
+				"rebuild_state: the stored forward extremities differ from the ends of the \
+				 timeline"
+			);
+		}
+		// Resolving different states needs all of the auth chains behind them.
+		let needs_resolution = live_tips
+			.iter()
+			.filter_map(|eid| event_root.get(eid))
+			.collect::<HashSet<_>>()
+			.len() > 1;
+		if unreadable > 0
+			|| !missing.is_empty()
+			|| live_tips.iter().any(|eid| {
+				ctx.unverified_ids.contains(eid)
+					|| needs_resolution && ctx.unresolvable_ids.contains(eid)
+			}) {
+			let status = self
+				.preserve_unverified_current_state(room_id, &ctx, &live_tips)
+				.await?;
+			warn!(
+				%room_id,
+				?status,
+				unverified_events = ctx.unverified_ids.len(),
+				unreadable_events = unreadable,
+				live_extremities = live_tips.len(),
+				"rebuild_state: leaving current room state unverified because live extremities \
+				 depend on unverified history"
+			);
+			return Ok(StateRebuildReport {
+				status,
+				total,
+				verified,
+				unverified,
+				unreadable,
+				provisionally_anchored: 0,
+			});
+		}
+
 		// Phase 5: Final multi-head extremity merge
 		eprintln!("[rebuild_state] Phase 5: merge extremities...");
-		let current_root = self.rebuild_merge_extremities(room_id, &ctx, &event_root)?;
+		let current_root =
+			self.rebuild_merge_extremities(room_id, &ctx, &event_root, &live_tips)?;
 		eprintln!("[rebuild_state] Phase 5 done");
 
 		// Phase 6: Apply final state. This mirrors the legacy `force_state_quiet`
@@ -459,15 +583,344 @@ impl super::Service {
 		)?;
 		self.services.state_cache.update_joined_count(room_id).await;
 		self.services.state.clear_state_rebuild_pending(room_id);
+		self.services.state.clear_room_state_provisional(room_id);
 
 		eprintln!("[rebuild_state] Phase 6 done: state applied");
-		Ok(())
+		Ok(StateRebuildReport {
+			status: StateRebuildStatus::Completed,
+			total,
+			verified,
+			unverified,
+			unreadable,
+			provisionally_anchored: 0,
+		})
+	}
+
+	/// Handle unverified live tips without fabricating current state. An existing
+	/// current root is preserved only when its encoding is readable under the
+	/// current format and it has a create event. It is then marked as provisional
+	/// and serves as current state only, so that the room stays usable. Otherwise
+	/// the room is blocked from state writes, which would build on nothing.
+	///
+	/// Failing to read the database is an error, not a room without state.
+	async fn preserve_unverified_current_state(
+		&self,
+		room_id: &RoomId,
+		ctx: &RebuildCtx,
+		live_tips: &[OwnedEventId],
+	) -> Result<StateRebuildStatus> {
+		let state = &self.services.state;
+		let blocked = state.is_state_repair_blocked(room_id);
+		let root = if blocked {
+			None
+		} else {
+			state.stored_room_root(room_id).await?
+		};
+		let usable = match root {
+			| Some(root) if self.is_state_of_room(room_id, &root, ctx)? => Some(root),
+			| _ => None,
+		};
+
+		// New events build on the live tips, so they are at least as deep.
+		let live_tips: HashSet<&OwnedEventId> = live_tips.iter().collect();
+		let depth = ctx
+			.events_meta
+			.iter()
+			.filter(|(eid, ..)| live_tips.contains(eid))
+			.map(|(.., depth)| *depth)
+			.max()
+			.unwrap_or(u64::MAX);
+		let last = self.last_timeline_count(room_id).await?;
+
+		let Some(root) = usable else {
+			if !blocked
+				&& let Some((entries, lattice)) =
+					self.read_legacy_current_state(room_id, ctx).await?
+			{
+				state
+					.publish_legacy_provisional_state(room_id, entries, &lattice, last, depth)?;
+				warn!(
+					%room_id,
+					"rebuild_state: recovered legacy current state as provisional"
+				);
+				state.clear_state_rebuild_pending(room_id);
+				return Ok(StateRebuildStatus::ProvisionallyRecovered);
+			}
+			state.mark_state_rebuild_pending(room_id);
+			return Ok(StateRebuildStatus::Incomplete);
+		};
+
+		state.mark_room_state_provisional(room_id, &root, last, depth)?;
+		state.clear_state_rebuild_pending(room_id);
+		Ok(StateRebuildStatus::ProvisionallyRecovered)
+	}
+
+	/// Resolve the room's current state from the legacy `roomid_shortstatehash`
+	/// and `shortstatehash_statediff` maps. The result is only usable as
+	/// provisional current state. Missing, malformed, cyclic or unresolvable
+	/// legacy state yields `None`; database read failures propagate.
+	async fn read_legacy_current_state(
+		&self,
+		room_id: &RoomId,
+		ctx: &RebuildCtx,
+	) -> Result<Option<(Vec<(StateHamtKey, StateHamtValue)>, rezzy::incremental::LtHash)>> {
+		let room_map = self.db.db.deprecated("roomid_shortstatehash")?;
+		let raw = match room_map.get(room_id.as_bytes()).await {
+			| Ok(raw) => raw,
+			| Err(error) if error.is_not_found() => return Ok(None),
+			| Err(error) => return Err(error),
+		};
+		let bytes: &[u8] = &raw;
+		let Ok(hash_bytes) = <[u8; size_of::<u64>()]>::try_from(bytes) else {
+			warn!(%room_id, "rebuild_state: malformed legacy room state hash");
+			return Ok(None);
+		};
+		let mut state_hash = u64::from_be_bytes(hash_bytes);
+
+		let diff_map = self.db.db.deprecated("shortstatehash_statediff")?;
+		let mut seen: HashSet<u64> = HashSet::new();
+		let mut stack = Vec::new();
+		loop {
+			if !seen.insert(state_hash) {
+				warn!(%room_id, state_hash, "rebuild_state: legacy state diff cycle");
+				return Ok(None);
+			}
+			let raw = match diff_map.get(&state_hash.to_be_bytes()).await {
+				| Ok(raw) => raw,
+				| Err(error) if error.is_not_found() => {
+					warn!(%room_id, state_hash, "rebuild_state: legacy state diff is missing");
+					return Ok(None);
+				},
+				| Err(error) => return Err(error),
+			};
+			let Some(diff) = parse_legacy_state_diff(&raw) else {
+				warn!(%room_id, state_hash, "rebuild_state: malformed legacy state diff");
+				return Ok(None);
+			};
+			let parent = diff.parent;
+			stack.push(diff);
+			match parent {
+				| Some(parent) => state_hash = parent,
+				| None => break,
+			}
+		}
+
+		let mut full_state: HashSet<[u8; 16]> = HashSet::new();
+		for diff in stack.iter().rev() {
+			for removed in &diff.removed {
+				full_state.remove(removed);
+			}
+			for added in &diff.added {
+				full_state.insert(*added);
+			}
+		}
+
+		let mut state: StateMap<OwnedEventId> = StateMap::new();
+		for entry in &full_state {
+			let short_state_key =
+				u64::from_be_bytes(entry[..8].try_into().expect("eight-byte short state key"));
+			let short_event_id =
+				u64::from_be_bytes(entry[8..].try_into().expect("eight-byte short event id"));
+			let Some((event_type, state_key)) = self
+				.services
+				.short
+				.get_statekey_from_short_if_present(short_state_key)?
+			else {
+				warn!(
+					%room_id,
+					short_state_key,
+					"rebuild_state: legacy state key has no short-ID mapping"
+				);
+				return Ok(None);
+			};
+			let Some(event_id) = self
+				.services
+				.short
+				.get_eventid_from_short_if_present(short_event_id)?
+			else {
+				warn!(
+					%room_id,
+					short_event_id,
+					"rebuild_state: legacy state event has no short-ID mapping"
+				);
+				return Ok(None);
+			};
+			if state.insert((event_type, state_key), event_id).is_some() {
+				warn!(%room_id, "rebuild_state: legacy state has duplicate state keys");
+				return Ok(None);
+			}
+		}
+
+		if !self.is_state_map_of_room(room_id, &state, ctx)? {
+			return Ok(None);
+		}
+
+		let mut lattice = rezzy::incremental::LtHash::default();
+		let mut entries = Vec::with_capacity(state.len());
+		for ((event_type, state_key), event_id) in state {
+			let (event_type, state_key) = (event_type.to_string(), state_key.to_string());
+			lattice.insert(event_type.as_str(), state_key.as_str(), event_id.as_str());
+			entries.push(((event_type, state_key), event_id.to_string()));
+		}
+		Ok(Some((entries, lattice)))
+	}
+
+	/// Whether a stored state can be read, and has the create event of this very
+	/// room. Fails only if the database cannot be read.
+	fn is_state_of_room(
+		&self,
+		room_id: &RoomId,
+		root: &rezzy::hamt::RootHandle,
+		ctx: &RebuildCtx,
+	) -> Result<bool> {
+		let structural_key = rooms::state_hamt::room_structural_key(room_id);
+		let Some(leaves) = self.services.state_hamt.store.collect_entries_if_readable(
+			room_id.as_bytes(),
+			&structural_key,
+			&root.structural_hash,
+		)?
+		else {
+			return Ok(false);
+		};
+		let state: Result<StateMap<OwnedEventId>> = leaves
+			.iter()
+			.map(|(key, value)| {
+				self.services
+					.state_hamt
+					.parse_entry_in(&ctx.room_version, key, value)
+			})
+			.collect();
+		let state = match state {
+			| Ok(state) => state,
+			| Err(error) => {
+				warn!(%room_id, %error, "rebuild_state: the stored state has an invalid entry");
+				return Ok(false);
+			},
+		};
+		self.is_state_map_of_room(room_id, &state, ctx)
+	}
+
+	/// Whether every state entry decodes as a state event for this room, and the
+	/// state has a valid create event. Fails only if the database cannot be read.
+	fn is_state_map_of_room(
+		&self,
+		room_id: &RoomId,
+		state: &StateMap<OwnedEventId>,
+		ctx: &RebuildCtx,
+	) -> Result<bool> {
+		const SNAPSHOT_BATCH: usize = 1024;
+
+		let entries: Vec<_> = state
+			.iter()
+			.map(|(key, event_id)| (key.clone(), event_id.clone()))
+			.collect();
+		let verdicts = self
+			.services
+			.pdu_metadata
+			.get_verdicts(entries.iter().map(|(_, event_id)| event_id))?;
+		for (chunk, chunk_verdicts) in entries
+			.chunks(SNAPSHOT_BATCH)
+			.zip(verdicts.chunks(SNAPSHOT_BATCH))
+		{
+			let ids: Vec<OwnedEventId> =
+				chunk.iter().map(|(_, event_id)| event_id.clone()).collect();
+			let pdus = self.db.get_room_event_pdus_batch(room_id, &ids);
+			for ((((event_type, state_key), event_id), result), verdict) in
+				chunk.iter().zip(pdus).zip(chunk_verdicts.iter())
+			{
+				let pdu = match result {
+					| Ok(pdu) => pdu,
+					| Err(EventBodyError::Storage(error)) => {
+						return Err(conduwuit::err!(Database(
+							"rebuild_state: reading state event {event_id} failed: {error}"
+						)));
+					},
+					| Err(error) => {
+						warn!(
+							%room_id,
+							%event_id,
+							%error,
+							"rebuild_state: the state references an unreadable event"
+						);
+						return Ok(false);
+					},
+				};
+				if pdu.room_id_or_hash().as_deref() != Some(room_id) {
+					warn!(
+						%room_id,
+						%event_id,
+						"rebuild_state: the state references an event of another room"
+					);
+					return Ok(false);
+				}
+				if StateEventType::from(pdu.kind().to_string()) != *event_type
+					|| pdu.state_key() != Some(state_key.as_str())
+				{
+					warn!(
+						%room_id,
+						%event_id,
+						"rebuild_state: the state entry does not match its event's type or key"
+					);
+					return Ok(false);
+				}
+				if ctx.rejected_ids.contains(event_id)
+					|| verdict
+						.as_ref()
+						.is_some_and(|verdict| verdict.rejection.is_some())
+				{
+					warn!(
+						%room_id,
+						%event_id,
+						"rebuild_state: the state references a rejected event"
+					);
+					return Ok(false);
+				}
+			}
+		}
+
+		let Some(create_id) =
+			state.get(&(StateEventType::RoomCreate, StateKey::from(String::new())))
+		else {
+			warn!(%room_id, "rebuild_state: the state has no create event");
+			return Ok(false);
+		};
+		// Without asserting the room, so that an error is one of reading.
+		let create = match self.get_pdu(create_id) {
+			| Ok(create) => create,
+			| Err(error) if error.is_not_found() => {
+				warn!(%room_id, %create_id, "rebuild_state: the create event is missing");
+				return Ok(false);
+			},
+			| Err(error) => return Err(error),
+		};
+		let same_room = create.kind == TimelineEventType::RoomCreate
+			&& create.state_key() == Some("")
+			&& create.room_id_or_hash().as_deref() == Some(room_id)
+			&& create
+				.get_content::<RoomCreateEventContent>()
+				.is_ok_and(|content| content.room_version == ctx.room_version)
+			&& !ctx.rejected_ids.contains(create_id)
+			&& !ctx.events_meta.iter().any(|(eid, _, _, key, _)| {
+				key.as_ref()
+					.is_some_and(|(kind, _)| kind == "m.room.create")
+					&& eid != create_id
+					&& !ctx.rejected_ids.contains(eid)
+			});
+		if !same_room {
+			warn!(
+				%room_id,
+				%create_id,
+				"rebuild_state: the stored state belongs to another room"
+			);
+		}
+
+		Ok(same_room)
 	}
 
 	async fn build_rebuild_ctx(&self, room_id: &RoomId) -> Result<RebuildCtx> {
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
-		let (events_meta, room_version, mut state_pdus, _diagnostics, mut verdicts) =
+		let (events_meta, room_version, mut state_pdus, diagnostics, mut verdicts) =
 			self.rebuild_stream_events(room_id, false).await?;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
@@ -482,6 +935,22 @@ impl super::Service {
 			)));
 		}
 
+		// Phase 2b: Pre-compute auth chains bottom-up (iterative DFS)
+		eprintln!("[rebuild_state] Phase 2b: computing auth chains...");
+		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
+			Self::rebuild_auth_chains(&events_meta);
+		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
+
+		// Resolution panics on a merge whose auth chains are incomplete, so what the
+		// graph alone tells to be unverified is not even computed.
+		let mut unverified_ids = events_after_a_gap(&events_meta, &event_set);
+		withhold_unresolvable_merges(&events_meta, &auth_chain_incomplete, &mut unverified_ids);
+		let targets: Vec<String> = events_meta
+			.iter()
+			.filter(|(eid, ..)| !unverified_ids.contains(eid))
+			.map(|(eid, ..)| eid.to_string())
+			.collect();
+
 		let state_res_version = rooms::auth_adapter::try_state_res_version(&room_version)?;
 		let events: HashMap<String, rezzy::LeanEvent> = state_pdus
 			.iter()
@@ -489,20 +958,14 @@ impl super::Service {
 			.map(|event| (event.event_id.clone(), event.clone()))
 			.collect();
 		let version = room_version.clone();
-		let mut judge = self
-			.services
-			.server
-			.runtime()
-			.spawn_blocking(move || find_unauthorized(&version, events, state_res_version));
-		let (unauthorized, unjudged) = join_resolver(&mut judge).await?;
-		if unjudged > 0 {
-			warn!(%room_id, unjudged, "rebuild_state: events without enough history to authorize");
-		}
-		for event_id in unauthorized {
-			warn!(%room_id, %event_id, "rebuild_state: leaving out unauthorized event");
-			verdicts
-				.rejected_ids
-				.insert(OwnedEventId::parse(event_id.as_str())?);
+		let mut judge = self.services.server.runtime().spawn_blocking(move || {
+			find_unauthorized(&version, &targets, events, state_res_version)
+		});
+		let (mut unauthorized, unverified) = join_resolver(&mut judge).await?;
+		for event_id in &unverified {
+			unverified_ids.insert(OwnedEventId::parse(event_id.as_str()).map_err(|e| {
+				err!(Database("rebuild_state: invalid unverified event ID {event_id}: {e}"))
+			})?);
 		}
 		// Messages were only needed for authorization.
 		for event in &mut state_pdus {
@@ -514,11 +977,27 @@ impl super::Service {
 			}
 		}
 
-		// Phase 2b: Pre-compute auth chains bottom-up (iterative DFS)
-		eprintln!("[rebuild_state] Phase 2b: computing auth chains...");
-		let (eid_to_idx, idx_to_eid, auth_chain_bitmaps, auth_chain_incomplete) =
-			Self::rebuild_auth_chains(&events_meta);
-		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
+		let unresolvable_ids = withhold_unresolvable_merges(
+			&events_meta,
+			&auth_chain_incomplete,
+			&mut unverified_ids,
+		);
+		if !unverified_ids.is_empty() {
+			warn!(
+				%room_id,
+				unverified = unverified_ids.len(),
+				"rebuild_state: events with missing or unverified history"
+			);
+		}
+		for event_id in unauthorized.drain() {
+			let event_id = OwnedEventId::parse(event_id.as_str())?;
+			// It was judged by a state which turned out not to be known.
+			if unverified_ids.contains(&event_id) {
+				continue;
+			}
+			warn!(%room_id, %event_id, "rebuild_state: leaving out unauthorized event");
+			verdicts.rejected_ids.insert(event_id);
+		}
 
 		Ok(RebuildCtx {
 			state_res_version,
@@ -531,7 +1010,10 @@ impl super::Service {
 			auth_chain_incomplete,
 			state_pdus,
 			rejected_ids: verdicts.rejected_ids,
+			unverified_ids,
+			unresolvable_ids,
 			soft_failed_ids: verdicts.soft_failed_ids,
+			unreadable_ids: diagnostics.unreadable_events,
 		})
 	}
 
@@ -798,6 +1280,9 @@ impl super::Service {
 					self.services
 						.state
 						.mark_state_association_verified(&event_id);
+					self.services
+						.state
+						.clear_state_association_unverified(&event_id)?;
 				},
 				| ReplayOutcome::MissingRoot => {
 					if self
@@ -839,11 +1324,40 @@ impl super::Service {
 						self.services
 							.state
 							.mark_state_association_verified(&event_id);
+						self.services
+							.state
+							.clear_state_association_unverified(&event_id)?;
 						corrected_roots.insert(event_id, new_root);
 					}
 				},
-				// A gap alone neither establishes corruption nor clears a prior verdict.
-				| ReplayOutcome::UnverifiableMissingPredecessor => {},
+				// A gap alone neither establishes corruption nor clears a prior verdict,
+				// but its stored state association must not remain usable as verified.
+				| ReplayOutcome::UnverifiableMissingPredecessor => {
+					self.services.state.mark_state_association_unverified(
+						room_id,
+						&event_id,
+						"missing or unverified predecessor",
+					)?;
+					if self.services.pdu_metadata.is_event_soft_failed(&event_id)? {
+						let reason = "unverifiable historical state".to_owned();
+						let changed = self
+							.services
+							.state
+							.quarantine_state_association(room_id, &event_id, &reason)?;
+						if changed {
+							info!(
+								%room_id,
+								%event_id,
+								reason = %reason,
+								"Quarantined historical state association",
+							);
+						}
+						report.quarantined = report.quarantined.saturating_add(1);
+						if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
+							report.quarantined_samples.push((event_id.clone(), reason));
+						}
+					}
+				},
 				| ReplayOutcome::Unauthorized => {
 					let reason = "unauthorized historical state".to_owned();
 					let changed = self
@@ -870,6 +1384,9 @@ impl super::Service {
 							rooms::pdu_metadata::RejectionCode::AuthCheckFailed.tag(),
 						)?;
 					}
+					self.services
+						.state
+						.clear_state_association_unverified(&event_id)?;
 				},
 				| ReplayOutcome::Unverifiable => {
 					let reason = "unverifiable historical state".to_owned();
@@ -889,6 +1406,9 @@ impl super::Service {
 					if report.quarantined_samples.len() < MAX_AUDIT_SAMPLES {
 						report.quarantined_samples.push((event_id.clone(), reason));
 					}
+					self.services
+						.state
+						.clear_state_association_unverified(&event_id)?;
 				},
 				| ReplayOutcome::Mismatched => {
 					let detail = replay
@@ -946,6 +1466,9 @@ impl super::Service {
 					self.services
 						.state
 						.mark_state_association_verified(&event_id);
+					self.services
+						.state
+						.clear_state_association_unverified(&event_id)?;
 					corrected_roots.insert(event_id, new_root);
 				},
 			}
@@ -1082,7 +1605,10 @@ impl super::Service {
 			auth_chain_incomplete,
 			state_pdus,
 			rejected_ids: verdicts.rejected_ids,
+			unverified_ids: HashSet::new(),
+			unresolvable_ids: HashSet::new(),
 			soft_failed_ids: verdicts.soft_failed_ids,
+			unreadable_ids: diagnostics.unreadable_events,
 		};
 
 		let mut lean_events: HashMap<String, rezzy::LeanEvent> =
@@ -1102,7 +1628,7 @@ impl super::Service {
 					..Default::default()
 				}
 			};
-			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.rejected = ctx.rejected_ids.contains(eid) || ctx.unverified_ids.contains(eid);
 			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
@@ -1116,6 +1642,8 @@ impl super::Service {
 			HashMap::with_capacity(ctx.events_meta.len());
 		let mut tainted: HashMap<OwnedEventId, ReplayTaint> =
 			HashMap::with_capacity(ctx.events_meta.len());
+		let mut history_unverified: HashMap<OwnedEventId, bool> =
+			HashMap::with_capacity(ctx.events_meta.len());
 		let mut outcomes: Vec<(OwnedEventId, ReplayOutcome)> =
 			Vec::with_capacity(ctx.events_meta.len());
 		let mut verified_roots = HashMap::new();
@@ -1125,6 +1653,8 @@ impl super::Service {
 			room_id: room_id.to_owned(),
 			total: ctx.events_meta.len(),
 			verified: 0,
+			unverified: 0,
+			provisionally_anchored: 0,
 			mismatched: 0,
 			missing_roots: 0,
 			unauthorized: 0,
@@ -1141,7 +1671,19 @@ impl super::Service {
 		};
 
 		for (eid, prev, _auth, state_key, _depth) in &ctx.events_meta {
+			let is_create = lean_events
+				.get(eid.as_str())
+				.is_some_and(|event| event.event_type == "m.room.create");
 			let missing_parent = prev.iter().any(|parent| !state_after.contains_key(parent));
+			let parent_unverified = prev
+				.iter()
+				.any(|parent| history_unverified.get(parent).copied().unwrap_or(true));
+			let event_history_unverified = if prev.is_empty() {
+				!is_create
+			} else {
+				missing_parent || parent_unverified
+			};
+			history_unverified.insert(eid.clone(), event_history_unverified);
 			let prev_taint = prev.iter().fold(ReplayTaint::Clean, |taint, parent| {
 				taint.combine(
 					tainted
@@ -1151,7 +1693,7 @@ impl super::Service {
 				)
 			});
 
-			let (state_before, untrusted_fork) = if missing_parent || prev.is_empty() {
+			let (state_before, untrusted_fork) = if event_history_unverified || prev.is_empty() {
 				(rezzy::SharedState::new(), false)
 			} else if prev.len() == 1 {
 				(state_after.get(&prev[0]).cloned().unwrap_or_default(), false)
@@ -1174,7 +1716,7 @@ impl super::Service {
 				(state_map_to_shared(resolved), untrusted)
 			};
 
-			let base_digest = if missing_parent || prev.is_empty() {
+			let base_digest = if event_history_unverified || prev.is_empty() {
 				empty_hash
 			} else if prev.len() == 1 {
 				digests.get(&prev[0]).copied().unwrap_or(empty_hash)
@@ -1182,14 +1724,10 @@ impl super::Service {
 				shared_state_digest(&state_before)
 			};
 
-			let early_taint = if untrusted_fork
-				|| prev_taint == ReplayTaint::Untrusted
-				|| (prev_taint == ReplayTaint::MissingPredecessor
-					&& ctx.rejected_ids.contains(eid))
-			{
-				Some(ReplayTaint::Untrusted)
-			} else if missing_parent || prev_taint == ReplayTaint::MissingPredecessor {
+			let early_taint = if event_history_unverified {
 				Some(ReplayTaint::MissingPredecessor)
+			} else if untrusted_fork || prev_taint == ReplayTaint::Untrusted {
+				Some(ReplayTaint::Untrusted)
 			} else {
 				None
 			};
@@ -1237,12 +1775,13 @@ impl super::Service {
 
 			if let Some(taint) = early_taint {
 				report.unverifiable = report.unverifiable.saturating_add(1);
+				if taint == ReplayTaint::MissingPredecessor {
+					report.unverified = report.unverified.saturating_add(1);
+				}
 				StateAuditReport::record_sample(&mut report.unverifiable_samples, eid);
 				outcomes.push((
 					eid.clone(),
-					if taint == ReplayTaint::MissingPredecessor
-						&& !ctx.soft_failed_ids.contains(eid)
-					{
+					if taint == ReplayTaint::MissingPredecessor {
 						ReplayOutcome::UnverifiableMissingPredecessor
 					} else {
 						ReplayOutcome::Unverifiable
@@ -1431,23 +1970,18 @@ impl super::Service {
 						"rebuild_state: blocking PDU batch read failed: {e}"
 					))),
 			};
-			// A rebuild must have every event. Check the whole batch before
-			// processing it, because processing writes caches.
-			if !read_only {
-				if let Some((eid, e)) = chunk
-					.iter()
-					.zip(&batch)
-					.find_map(|(eid, result)| result.as_ref().err().map(|e| (eid, e)))
-				{
-					return Err(conduwuit::err!(Database("rebuild_state: {e} for {eid}")));
-				}
-			}
 			for ((eid, result), verdict) in chunk.iter().cloned().zip(batch).zip(chunk_verdicts) {
 				let count = entries.get(&eid).map(|entry| entry.0);
 				let pdu = match result {
 					| Ok(pdu) => pdu,
-					| Err(e) => {
-						diagnostics.record_event_body_error(&eid, &e);
+					| Err(error) if !read_only && matches!(&error, EventBodyError::Storage(_)) =>
+					{
+						return Err(conduwuit::err!(Database(
+							"rebuild_state: {error} for {eid}"
+						)));
+					},
+					| Err(error) => {
+						diagnostics.record_event_body_error(&eid, &error);
 						continue;
 					},
 				};
@@ -1471,9 +2005,8 @@ impl super::Service {
 				let depth = pdu.depth();
 
 				if *pdu.kind() == TimelineEventType::RoomCreate {
-					if let Ok(create_content) = slipstream::codec::from_str::<
-						slipstream::events::room::create::RoomCreateEventContent,
-					>(pdu.content().get())
+					if let Ok(create_content) =
+						slipstream::codec::from_str::<RoomCreateEventContent>(pdu.content().get())
 					{
 						room_version = create_content.room_version;
 					} else {
@@ -1752,6 +2285,71 @@ impl super::Service {
 	}
 }
 
+/// One legacy state-diff record: the parent snapshot and its added/removed
+/// `(shortstatekey, shorteventid)` pairs.
+struct LegacyStateDiff {
+	parent: Option<u64>,
+	added: HashSet<[u8; 16]>,
+	removed: HashSet<[u8; 16]>,
+}
+
+/// Parse a legacy `shortstatehash_statediff` value. Any truncation or trailing
+/// bytes make the record unusable rather than partially trusted.
+fn parse_legacy_state_diff(value: &[u8]) -> Option<LegacyStateDiff> {
+	let parent = u64::from_be_bytes(value.get(..8)?.try_into().ok()?);
+	let parent = (parent != 0).then_some(parent);
+
+	let mut added = HashSet::new();
+	let mut removed = HashSet::new();
+	let mut add_mode = true;
+	let mut index = 8_usize;
+	while index < value.len() {
+		if add_mode && value.get(index..index.saturating_add(8)) == Some([0_u8; 8].as_slice()) {
+			add_mode = false;
+			index = index.saturating_add(8);
+			continue;
+		}
+		let entry: [u8; 16] = value
+			.get(index..index.saturating_add(16))?
+			.try_into()
+			.ok()?;
+		if add_mode {
+			added.insert(entry);
+		} else {
+			removed.insert(entry);
+		}
+		index = index.saturating_add(16);
+	}
+
+	Some(LegacyStateDiff { parent, added, removed })
+}
+
+/// Mark merges as unverified, with everything after them, if an auth chain behind
+/// them is incomplete: resolving them could then give a wrong result, as the audit
+/// has it too. Returns the events after which a merge would be one of those.
+fn withhold_unresolvable_merges(
+	events_meta: &[EventMeta],
+	auth_chain_incomplete: &[bool],
+	unverified_ids: &mut HashSet<OwnedEventId>,
+) -> HashSet<OwnedEventId> {
+	let mut unresolvable: HashSet<OwnedEventId> = HashSet::new();
+	// Parents come before their children.
+	for ((event_id, prev, _, state_key, _), incomplete) in
+		events_meta.iter().zip(auth_chain_incomplete)
+	{
+		let inherited = prev.iter().any(|prev| unresolvable.contains(prev));
+		if prev.iter().any(|prev| unverified_ids.contains(prev))
+			|| prev.len() > 1 && (inherited || *incomplete)
+		{
+			unverified_ids.insert(event_id.clone());
+		}
+		if inherited || *incomplete && state_key.is_some() {
+			unresolvable.insert(event_id.clone());
+		}
+	}
+	unresolvable
+}
+
 /// Owned variant of `rezzy::StateUpdate` for sending across thread boundaries.
 enum StateUpdateOwned {
 	New {
@@ -1770,37 +2368,66 @@ enum StateUpdateOwned {
 #[cfg(test)]
 pub(crate) const UNRESOLVABLE: &str = "$unresolvable:test.conduwuit.local";
 
-/// Find the events which the state before them does not allow, or which cite a
-/// rejected auth event. Also returns how many events could not be judged,
-/// because their history or the create event is missing.
+/// The events with a missing predecessor anywhere before them, going by the graph.
+fn events_after_a_gap(
+	events_meta: &[EventMeta],
+	event_set: &HashSet<OwnedEventId>,
+) -> HashSet<OwnedEventId> {
+	let mut gapped: HashSet<OwnedEventId> = HashSet::new();
+	// Parents come before their children.
+	for (event_id, prev, _, state_key, _) in events_meta {
+		let is_create = state_key
+			.as_ref()
+			.is_some_and(|(kind, _)| kind == "m.room.create");
+		if prev.is_empty() && !is_create
+			|| prev
+				.iter()
+				.any(|prev| !event_set.contains(prev) || gapped.contains(prev))
+		{
+			gapped.insert(event_id.clone());
+		}
+	}
+	gapped
+}
+
+/// Find which of `targets` the state before them does not allow, or which cite a
+/// rejected auth event. Also returns those which could not be judged, because
+/// their history or the create event is missing.
 fn find_unauthorized(
 	room_version: &RoomVersionId,
+	targets: &[String],
 	events: HashMap<String, rezzy::LeanEvent>,
 	version: rezzy::StateResVersion,
-) -> Result<(HashSet<String>, usize)> {
+) -> Result<(HashSet<String>, HashSet<String>)> {
 	if is_msc3389(room_version) {
 		let rules = rezzy::unstable::msc3389::Msc3389;
-		find_unauthorized_with(rules, room_version, events, version)
+		find_unauthorized_with(rules, room_version, targets, events, version)
 	} else {
-		find_unauthorized_with(rezzy::basespec::rules::Stable, room_version, events, version)
+		find_unauthorized_with(
+			rezzy::basespec::rules::Stable,
+			room_version,
+			targets,
+			events,
+			version,
+		)
 	}
 }
 
 fn find_unauthorized_with<R: rezzy::basespec::rules::Rules>(
 	rules: R,
 	room_version: &RoomVersionId,
+	targets: &[String],
 	mut events: HashMap<String, rezzy::LeanEvent>,
 	version: rezzy::StateResVersion,
-) -> Result<(HashSet<String>, usize)> {
-	let ids: Vec<String> = events.keys().cloned().collect();
-	let targets: Vec<&String> = ids.iter().collect();
+) -> Result<(HashSet<String>, HashSet<String>)> {
+	let targets: Vec<&String> = targets.iter().collect();
 	let empty_key = String::new();
 	let mut denied: HashSet<String> = HashSet::new();
+	let mut unverified: HashSet<String> = HashSet::new();
 	loop {
 		let mut found: HashSet<String> = HashSet::new();
 		// Events with a missing predecessor anywhere before them.
 		let mut gapped: HashSet<&str> = HashSet::new();
-		let mut unjudged = 0_usize;
 		rezzy::StreamingInputs::with_rules(rules, &targets, &events, version, &empty_key)
 			.try_compute_admitting(
 				|event, state| {
@@ -1813,6 +2440,8 @@ fn find_unauthorized_with<R: rezzy::basespec::rules::Rules>(
 						}) {
 						if let Some((id, _)) = events.get_key_value(id) {
 							gapped.insert(id);
+							// Provenance is independent of rejection/soft-fail.
+							unverified.insert(id.to_owned());
 						}
 					}
 					if event.rejected {
@@ -1822,10 +2451,10 @@ fn find_unauthorized_with<R: rezzy::basespec::rules::Rules>(
 						found.contains(auth)
 							|| events.get(auth).is_some_and(|event| event.rejected)
 					});
-					let outcome = if cites_rejected {
-						AuditAuthOutcome::Denied
-					} else if gapped.contains(id) {
+					let outcome = if gapped.contains(id) {
 						AuditAuthOutcome::Unverifiable
+					} else if cites_rejected {
+						AuditAuthOutcome::Denied
 					} else {
 						audit_auth_check(event, state, &events, room_version)
 					};
@@ -1836,7 +2465,11 @@ fn find_unauthorized_with<R: rezzy::basespec::rules::Rules>(
 							false
 						},
 						| AuditAuthOutcome::Unverifiable => {
-							unjudged = unjudged.saturating_add(1);
+							unverified.insert(id.to_owned());
+							// The events after it are no better known.
+							if let Some((id, _)) = events.get_key_value(id) {
+								gapped.insert(id);
+							}
 							true
 						},
 					}
@@ -1846,7 +2479,7 @@ fn find_unauthorized_with<R: rezzy::basespec::rules::Rules>(
 			.map_err(|e| err!(Database("rebuild_state: state computation failed: {e}")))?;
 
 		if found.is_empty() {
-			return Ok((denied, unjudged));
+			return Ok((denied, unverified));
 		}
 		// Repeat with these marked, so that no merge or citation uses them.
 		for id in &found {
@@ -1977,7 +2610,88 @@ async fn join_resolver<T>(task: &mut JoinHandle<Result<T>>) -> Result<T> {
 	}
 }
 
-/// The room's forward extremities: the accepted events without an accepted
+/// The events which a room's current state is computed from.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LiveTips {
+	tips: Vec<OwnedEventId>,
+	/// Stored forward extremities which are not in the timeline, so that the
+	/// state after them is not known.
+	missing: Vec<OwnedEventId>,
+	/// Ends of the timeline which are left out, as their history is not known and
+	/// the room has moved on without them.
+	left_out: Vec<OwnedEventId>,
+}
+
+/// Reconciles the stored forward extremities with the ends of the timeline.
+///
+/// The stored ones say where the room is at, but may be out of date, in which case
+/// the ends which descend from them count. Any other end is either a branch which
+/// is fully known, and takes part as such, or a fragment of history with something
+/// missing, which says nothing about the present. Without stored ones, there is
+/// nothing to tell such fragments apart by, so every end counts.
+fn reconcile_live_tips(ctx: &RebuildCtx, stored: &[OwnedEventId]) -> LiveTips {
+	let flagged =
+		|eid: &OwnedEventId| ctx.rejected_ids.contains(eid) || ctx.soft_failed_ids.contains(eid);
+	let ends = latest_event_ids(&ctx.events_meta, &ctx.event_set, flagged);
+	let (stored, missing): (Vec<_>, Vec<_>) =
+		stored.iter().partition(|eid| ctx.event_set.contains(*eid));
+	let missing: Vec<_> = missing.into_iter().cloned().collect();
+
+	let mut children: HashMap<&OwnedEventId, Vec<&OwnedEventId>> = HashMap::new();
+	let mut parents: HashMap<&OwnedEventId, &[OwnedEventId]> = HashMap::new();
+	for (eid, prev_events, ..) in &ctx.events_meta {
+		parents.insert(eid, prev_events);
+		for parent in prev_events {
+			children.entry(parent).or_default().push(eid);
+		}
+	}
+
+	// A flagged event is no extremity. The accepted ones before it are.
+	let mut seen: HashSet<&OwnedEventId> = HashSet::new();
+	let mut current = Vec::new();
+	let mut queue = stored;
+	while let Some(eid) = queue.pop() {
+		if !seen.insert(eid) {
+			continue;
+		}
+		if flagged(eid) {
+			queue.extend(parents.get(eid).copied().unwrap_or_default());
+		} else if ctx.event_set.contains(eid) {
+			current.push(eid);
+		}
+	}
+
+	let mut reached: HashSet<&OwnedEventId> = HashSet::new();
+	while let Some(eid) = current.pop() {
+		if reached.insert(eid) {
+			current.extend(children.get(eid).into_iter().flatten().copied());
+		}
+	}
+
+	let (mut tips, others): (Vec<_>, Vec<_>) =
+		ends.into_iter().partition(|eid| reached.contains(eid));
+	if tips.is_empty() && missing.is_empty() {
+		return LiveTips {
+			tips: others.into_iter().cloned().collect(),
+			..Default::default()
+		};
+	}
+
+	// Another branch must not make a room need what is missing from its auth chains.
+	let resolvable = !tips.iter().any(|eid| ctx.unresolvable_ids.contains(*eid));
+	let (known, left_out): (Vec<_>, Vec<_>) = others.into_iter().partition(|eid| {
+		resolvable && !ctx.unverified_ids.contains(*eid) && !ctx.unresolvable_ids.contains(*eid)
+	});
+	tips.extend(known);
+
+	LiveTips {
+		tips: tips.into_iter().cloned().collect(),
+		missing,
+		left_out: left_out.into_iter().cloned().collect(),
+	}
+}
+
+/// The ends of a room's timeline: the accepted events without an accepted
 /// descendant. Flagged (rejected or soft-failed) events only connect the events
 /// around them, as in `accepted_extremity_graph`.
 fn latest_event_ids<'a>(
@@ -2044,9 +2758,16 @@ impl super::Service {
 
 		// ── Pre-cache short IDs ──
 		let precache_start = Instant::now();
-		let mut sei_cache: HashMap<OwnedEventId, u64> =
-			HashMap::with_capacity(ctx.events_meta.len());
+		let mut sei_cache: HashMap<OwnedEventId, u64> = HashMap::with_capacity(
+			ctx.events_meta
+				.len()
+				.saturating_add(ctx.unreadable_ids.len()),
+		);
 		for (eid, ..) in &ctx.events_meta {
+			let sei = self.services.short.get_or_create_shorteventid(eid).await;
+			sei_cache.insert(eid.clone(), sei);
+		}
+		for eid in &ctx.unreadable_ids {
 			let sei = self.services.short.get_or_create_shorteventid(eid).await;
 			sei_cache.insert(eid.clone(), sei);
 		}
@@ -2078,7 +2799,7 @@ impl super::Service {
 					..Default::default()
 				}
 			};
-			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.rejected = ctx.rejected_ids.contains(eid) || ctx.unverified_ids.contains(eid);
 			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
@@ -2095,7 +2816,9 @@ impl super::Service {
 		let target_ids_owned: Vec<String> = ctx
 			.events_meta
 			.iter()
-			.filter(|(_, prev, _, state_key, _)| state_key.is_some() || prev.len() != 1)
+			.filter(|(eid, prev, _, state_key, _)| {
+				!ctx.unverified_ids.contains(eid) && (state_key.is_some() || prev.len() != 1)
+			})
 			.map(|(eid, ..)| eid.to_string())
 			.collect();
 		debug!(
@@ -2122,7 +2845,6 @@ impl super::Service {
 		let mut event_root: HashMap<OwnedEventId, rezzy::hamt::RootHandle> = HashMap::new();
 		let mut lthash_to_root: HashMap<rezzy::incremental::LtHash, rezzy::hamt::RootHandle> =
 			HashMap::new();
-		let mut current_root = empty_root.clone();
 		let mut groups_compressed = 0_usize;
 		let mut groups_deduped = 0_usize;
 		let mut processed = 0_usize;
@@ -2158,6 +2880,10 @@ impl super::Service {
 			}
 
 			let is_rezzy_target = state_key.is_some() || prev.len() != 1;
+			if ctx.unverified_ids.contains(eid) {
+				// There is no state to give it, nor to the events after it.
+				continue;
+			}
 			let root = if is_rezzy_target {
 				let t0 = Instant::now();
 				let owned_update = updates.take(eid.as_str()).await?;
@@ -2264,10 +2990,12 @@ impl super::Service {
 				}
 			} else {
 				n_inherited = n_inherited.saturating_add(1);
-				event_root
-					.get(&prev[0])
-					.cloned()
-					.unwrap_or_else(|| current_root.clone())
+				event_root.get(&prev[0]).cloned().ok_or_else(|| {
+					err!(Database(
+						"rebuild_state: {eid} follows {}, which has no computed root",
+						prev[0]
+					))
+				})?
 			};
 
 			let tw0 = Instant::now();
@@ -2278,8 +3006,7 @@ impl super::Service {
 			}
 			t_write = t_write.saturating_add(tw0.elapsed());
 
-			event_root.insert(eid.clone(), root.clone());
-			current_root = root;
+			event_root.insert(eid.clone(), root);
 
 			if groups_compressed.is_multiple_of(100) && groups_compressed > 0 {
 				drop(cork.take());
@@ -2289,9 +3016,34 @@ impl super::Service {
 		}
 
 		updates.finish().await?;
+
+		// The markers and the roots are in different databases. At no point may a
+		// crash leave a root which is trusted without being the one computed here,
+		// so each step is durable before the next one.
+		let state = &self.services.state;
+		let sei_cache = &sei_cache;
+		let short_ids = |verified: Option<bool>| {
+			ctx.events_meta.iter().filter_map(move |(eid, ..)| {
+				let is_verified = !ctx.unverified_ids.contains(eid);
+				let event_id: &EventId = eid;
+				(verified.is_none() || verified == Some(is_verified))
+					.then(|| (event_id, sei_cache.get(eid).copied().unwrap_or(0)))
+			})
+		};
+		state.mark_state_associations(room_id, short_ids(None), false)?;
+		state.mark_state_associations(
+			room_id,
+			ctx.unreadable_ids.iter().map(|eid| {
+				let event_id: &EventId = eid;
+				(event_id, sei_cache.get(eid).copied().unwrap_or(0))
+			}),
+			false,
+		)?;
 		for entries in pdu_root_entries.chunks(4096) {
 			self.write_roothandle_entries(entries)?;
 		}
+		self.services.state_hamt.store.sync()?;
+		state.mark_state_associations(room_id, short_ids(Some(true)), true)?;
 
 		drop(cork.take());
 
@@ -2450,7 +3202,8 @@ impl super::Service {
 			if let Some(Some(lean_ev)) = ctx.state_pdus.get(to_usize(idx)) {
 				let eid = &ctx.idx_to_eid[to_usize(idx)];
 				let mut lean = lean_ev.clone();
-				lean.rejected = ctx.rejected_ids.contains(eid);
+				lean.rejected =
+					ctx.rejected_ids.contains(eid) || ctx.unverified_ids.contains(eid);
 				lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 				auth_context.insert(eid.to_string(), lean);
 			}
@@ -2557,13 +3310,11 @@ impl super::Service {
 		room_id: &RoomId,
 		ctx: &RebuildCtx,
 		event_root: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
+		latest: &[OwnedEventId],
 	) -> Result<rezzy::hamt::RootHandle> {
-		let latest = latest_event_ids(&ctx.events_meta, &ctx.event_set, |eid| {
-			ctx.rejected_ids.contains(eid) || ctx.soft_failed_ids.contains(eid)
-		});
 		let num_extremities = latest.len();
 		let extremity_roots: Vec<rezzy::hamt::RootHandle> = latest
-			.into_iter()
+			.iter()
 			.map(|eid| {
 				event_root.get(eid).cloned().ok_or_else(|| {
 					err!(Database("rebuild_state: forward extremity {eid} has no computed root"))
@@ -2685,6 +3436,42 @@ mod tests {
 	use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
 
 	const VERSIONS: [&str; 2] = ["10", "org.matrix.msc3389.10"];
+
+	/// A merge is not vouched for if what it is resolved with is incomplete, and
+	/// neither is what follows on it. The branches by themselves still are.
+	#[test]
+	fn merges_with_an_incomplete_auth_chain_are_unverified() {
+		let id = |name: &str| OwnedEventId::parse(format!("${name}:example.org")).unwrap();
+		let meta = |name: &str, prev: &[&str], auth: &[&str], is_state: bool| -> EventMeta {
+			(
+				id(name),
+				prev.iter().map(|name| id(name)).collect(),
+				auth.iter().map(|name| id(name)).collect(),
+				is_state.then(|| ("m.room.topic".to_owned(), name.to_owned())),
+				1,
+			)
+		};
+		let unverified = |left_auth: &[&str]| {
+			let events = [
+				meta("create", &[], &[], true),
+				meta("left", &["create"], left_auth, true),
+				meta("left_after", &["left"], &["create"], false),
+				meta("right", &["create"], &["create"], true),
+				meta("merge", &["left_after", "right"], &["create"], false),
+				meta("after", &["merge"], &["create"], false),
+			];
+			let (.., incomplete) = super::super::Service::rebuild_auth_chains(&events);
+			let mut unverified = HashSet::new();
+			let unresolvable =
+				withhold_unresolvable_merges(&events, &incomplete, &mut unverified);
+			(unverified, unresolvable)
+		};
+
+		assert_eq!(unverified(&["create"]), (HashSet::new(), HashSet::new()));
+		let (unverified, unresolvable) = unverified(&["create", "never_received"]);
+		assert_eq!(unverified, HashSet::from([id("merge"), id("after")]));
+		assert!(unresolvable.contains(&id("left_after")) && !unresolvable.contains(&id("right")));
+	}
 
 	#[test]
 	fn streaming_a_forked_msc3389_room_matches_v10() {
@@ -2815,7 +3602,10 @@ mod tests {
 				auth_chain_incomplete,
 				state_pdus: events.into_iter().map(Some).collect(),
 				rejected_ids: HashSet::new(),
+				unverified_ids: HashSet::new(),
+				unresolvable_ids: HashSet::new(),
 				soft_failed_ids: HashSet::new(),
+				unreadable_ids: Vec::new(),
 			};
 			let states: Vec<StateMap<OwnedEventId>> =
 				forked_room::states(&forked_room::events(id))

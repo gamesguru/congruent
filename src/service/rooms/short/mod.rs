@@ -562,6 +562,31 @@ where
 	Ok(res)
 }
 
+/// Resolve an event ID known only by its numeric legacy short ID, or `None`
+/// when no mapping exists. Storage failures propagate.
+#[implement(Service)]
+pub(crate) fn get_eventid_from_short_if_present(
+	&self,
+	shorteventid: ShortEventId,
+) -> Result<Option<OwnedEventId>> {
+	if let Some(cached) = self.shorteventid_eventid_cache.get(&shorteventid) {
+		return Ok(Some(cached));
+	}
+
+	let Some(bytes) = self
+		.shortids
+		.get_event_id(shorteventid)
+		.map_err(|e| short_error("event id lookup", e))?
+	else {
+		return Ok(None);
+	};
+	let res = Self::parse_event_id::<OwnedEventId>(shorteventid, &bytes)?;
+	let owned = res.clone();
+	let event_id: &EventId = owned.borrow();
+	self.cache_event(event_id, shorteventid);
+	Ok(Some(res))
+}
+
 #[implement(Service)]
 pub fn multi_get_eventid_from_short<'a, Id, S>(
 	&'a self,
@@ -634,6 +659,29 @@ pub fn get_statekey_from_short_blocking(
 	let res = (StateEventType::from(event_type.as_str()), StateKey::from(state_key));
 	self.cache_state_key(res.clone(), shortstatekey);
 	Ok(res)
+}
+
+/// Resolve a state key known only by its numeric legacy short ID, or `None`
+/// when no mapping exists. Storage failures propagate.
+#[implement(Service)]
+pub(crate) fn get_statekey_from_short_if_present(
+	&self,
+	shortstatekey: ShortStateKey,
+) -> Result<Option<(StateEventType, StateKey)>> {
+	if let Some(cached) = self.shortstatekey_statekey_cache.get(&shortstatekey) {
+		return Ok(Some(cached));
+	}
+
+	let Some((event_type, state_key)) = self
+		.shortids
+		.get_state_key_from_short(shortstatekey)
+		.map_err(|e| short_error("state key lookup", e))?
+	else {
+		return Ok(None);
+	};
+	let res = (StateEventType::from(event_type.as_str()), StateKey::from(state_key));
+	self.cache_state_key(res.clone(), shortstatekey);
+	Ok(Some(res))
 }
 
 #[implement(Service)]

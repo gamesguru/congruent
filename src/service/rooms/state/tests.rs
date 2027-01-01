@@ -2808,6 +2808,73 @@ async fn imported_events_without_event_id_are_readable_and_rebuild() {
 		.expect("rebuilt room state");
 }
 
+/// Missing history neither stops the migration nor passes for a rebuilt room.
+#[conduwuit_macros::async_test]
+async fn a_migration_tells_rooms_with_missing_history_apart() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let clean = &room_id!("!clean:test.conduwuit.local");
+	let gapped = &room_id!("!gapped:test.conduwuit.local");
+	persist_imported_create(&services, clean, &event_id!("$clean-create")).await;
+	persist_imported_create(&services, gapped, &event_id!("$gapped-create")).await;
+
+	// Known to the server, but without any timeline, like a pending invite.
+	let invited = &room_id!("!invited:test.conduwuit.local");
+	services
+		.rooms
+		.short
+		.get_or_create_shortroomid(invited)
+		.await;
+
+	let tip = &event_id!("$gapped-tip:test.conduwuit.local");
+	let mut json = create_dummy_pdu(gapped, tip, "m.room.message", "").to_canonical_object();
+	json.insert(
+		"prev_events".into(),
+		slipstream::CanonicalJsonValue::Array(vec![slipstream::CanonicalJsonValue::String(
+			"$never-received:test.conduwuit.local".to_owned(),
+		)]),
+	);
+	persist_dummy_pdu(
+		&services,
+		gapped,
+		&PduEvent::from_id_val(tip, json, Some(gapped)).unwrap(),
+	)
+	.await;
+
+	for _ in 0..2 {
+		let totals = crate::migrations::rebuild_all_room_states(&services, 23)
+			.await
+			.expect("missing history must not stop the migration");
+		assert_eq!(totals, crate::migrations::RebuildTotals {
+			completed: 1,
+			incomplete: 1,
+			skipped: 1,
+			verified_events: 2,
+			unverified_events: 1,
+			..Default::default()
+		});
+	}
+
+	let state = &services.rooms.state;
+	state
+		.get_room_state_hamt(clean)
+		.await
+		.expect("rebuilt state");
+	state
+		.ensure_room_state_rebuilt(clean)
+		.await
+		.expect("usable room");
+	state
+		.ensure_room_state_rebuilt(invited)
+		.await
+		.expect("joining a room without a timeline must stay possible");
+	// No state was made up, and nothing may be built on its absence.
+	assert!(state.get_room_state_hamt(gapped).await.is_err(), "no state may be published");
+	state
+		.ensure_room_state_rebuilt(gapped)
+		.await
+		.expect_err("a room without state must stay blocked");
+}
+
 #[conduwuit_macros::async_test]
 async fn a_failed_rebuild_does_not_advance_the_database_version() {
 	use conduwuit_core::matrix::pdu::{PduCount, PduId, RawPduId};

@@ -565,10 +565,20 @@ async fn state_after(
 	event: &PduEvent,
 ) -> Result<(HashMap<u64, OwnedEventId>, bool)> {
 	let accessor = &self.services.state_accessor;
-	let recorded = match accessor.pdu_roothandle_after_event(&event.event_id).await {
-		| Ok(root_handle) => Some(root_handle),
-		| Err(e) if e.is_not_found() => None,
-		| Err(e) => return Err(e),
+	// What is on record without being verified is as good as nothing.
+	// In a room with provisional state, that goes for all which is not verified.
+	let states = &self.services.state;
+	let recorded = if states.is_state_association_unverified(&event.event_id)
+		|| states.is_room_state_provisional(room_id)
+			&& !states.is_state_association_verified(&event.event_id)
+	{
+		None
+	} else {
+		match accessor.pdu_roothandle_after_event(&event.event_id).await {
+			| Ok(root_handle) => Some(root_handle),
+			| Err(e) if e.is_not_found() => None,
+			| Err(e) => return Err(e),
+		}
 	};
 	let has_state = recorded.is_some();
 	let mut state: HashMap<_, _> = match recorded {
@@ -896,7 +906,9 @@ mod tests {
 
 	use conduwuit::{PduEvent, Server, matrix::Event};
 	use conduwuit_mtxdb::verdicts::Verdict;
-	use slipstream::{CanonicalJsonObject, EventId, OwnedEventId, RoomVersionId, codec, room_id};
+	use slipstream::{
+		CanonicalJsonObject, EventId, OwnedEventId, RoomId, RoomVersionId, codec, room_id,
+	};
 
 	use crate::{
 		Services,
@@ -1115,6 +1127,52 @@ mod tests {
 			state.insert(key, event.event_id.clone());
 		}
 		state
+	}
+
+	async fn append_legacy_entry(services: &Services, value: &mut Vec<u8>, event: &PduEvent) {
+		let short_state_key = services
+			.rooms
+			.short
+			.get_or_create_shortstatekey(
+				&event.kind.to_string().into(),
+				event.state_key.as_deref().unwrap(),
+			)
+			.await;
+		let short_event_id = services
+			.rooms
+			.short
+			.get_or_create_shorteventid(&event.event_id)
+			.await;
+		value.extend_from_slice(&short_state_key.to_be_bytes());
+		value.extend_from_slice(&short_event_id.to_be_bytes());
+	}
+
+	/// Build a legacy statediff value from its parent and state events.
+	async fn legacy_statediff(
+		services: &Services,
+		parent: u64,
+		added: &[&PduEvent],
+		removed: &[&PduEvent],
+	) -> Vec<u8> {
+		let mut value = parent.to_be_bytes().to_vec();
+		for event in added {
+			append_legacy_entry(services, &mut value, event).await;
+		}
+		if !removed.is_empty() {
+			value.extend_from_slice(&0_u64.to_be_bytes());
+			for event in removed {
+				append_legacy_entry(services, &mut value, event).await;
+			}
+		}
+		value
+	}
+
+	async fn put_legacy_room_state(services: &Services, room: &RoomId, state_hash: u64) {
+		services
+			.db
+			.deprecated("roomid_shortstatehash")
+			.unwrap()
+			.insert(room.as_str().as_bytes(), state_hash.to_be_bytes());
 	}
 
 	fn create() -> PduEvent {
@@ -1900,6 +1958,8 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(report.unverifiable, 1);
+		assert_eq!(report.unverified, 1);
+		assert_eq!(report.provisionally_anchored, 0);
 		assert_eq!(report.unverifiable_samples, vec![gap.event_id.clone()]);
 	}
 	/// A valid room-version-11 room is authorized with the trusted audit room
@@ -2181,10 +2241,12 @@ mod tests {
 		);
 	}
 
-	/// A rebuild fails on an unreadable event, naming it, before it touches the
-	/// verdicts of the other events in that batch.
+	/// A rebuild treats an unreadable event as missing history and reports it,
+	/// without failing the room or touching the verdicts of other events.
 	#[conduwuit_macros::async_test]
-	async fn state_rebuild_fails_on_a_malformed_body() {
+	async fn state_rebuild_treats_a_malformed_body_as_missing_history() {
+		use crate::rooms::timeline::StateRebuildStatus;
+
 		let (_guard, _server, services) = setup_test_services_with("").await;
 		let room = room_id!("!room:test.conduwuit.local");
 		let chain = message_chain();
@@ -2195,15 +2257,21 @@ mod tests {
 			.unwrap();
 		corrupt_bodies(&services, &[&chain[2]]);
 
-		let error = services
+		let report = services
 			.rooms
 			.timeline
-			.rebuild_state(&room)
+			.rebuild_state_report(&room)
 			.await
-			.expect_err("a rebuild must not skip an unreadable event")
-			.to_string();
-		assert!(error.contains(chain[2].event_id.as_str()), "{error}");
-		assert!(error.contains("malformed"), "{error}");
+			.expect("an unreadable event must not fail the rebuild");
+		assert_eq!(report.unreadable, 1);
+		assert_eq!(report.total, chain.len());
+		assert_ne!(report.status, StateRebuildStatus::Completed);
+		assert!(
+			services
+				.rooms
+				.state
+				.is_state_association_unverified(&chain[2].event_id)
+		);
 		assert!(verdicts.is_event_rejected(&chain[1].event_id).unwrap());
 	}
 
@@ -2261,6 +2329,13 @@ mod tests {
 			.to_string();
 		assert!(error.contains(reason), "{error}");
 		assert_eq!(verdicts(&services, chain), before);
+		// It replaced no state, so it casts no doubt on what is there either.
+		assert!(chain.iter().all(|event| {
+			!services
+				.rooms
+				.state
+				.is_state_association_unverified(&event.event_id)
+		}));
 
 		drop(services);
 		drop(server);
@@ -2269,11 +2344,56 @@ mod tests {
 		assert_eq!(verdicts(&reopened, chain), before);
 	}
 
+	/// An unreadable event at a boundary of a read batch does not fail the
+	/// rebuild; it is reported and treated as missing history while verdicts
+	/// stay intact.
+	async fn assert_unreadable_rebuild_keeps_verdicts(
+		(guard, server, services): TestServices,
+		chain: &[PduEvent],
+		unreadable: &EventId,
+	) {
+		use crate::rooms::timeline::StateRebuildStatus;
+
+		let room = room_id!("!room:test.conduwuit.local");
+		let before = verdicts(&services, chain);
+		for i in [1, 2, 5] {
+			assert!(before[i].is_some(), "event {i} has a verdict to lose");
+		}
+
+		let report = services
+			.rooms
+			.timeline
+			.rebuild_state_report(&room)
+			.await
+			.expect("an unreadable event must not fail the rebuild");
+		assert_eq!(report.unreadable, 1);
+		assert_ne!(report.status, StateRebuildStatus::Completed);
+		assert!(
+			services
+				.rooms
+				.state
+				.is_state_association_unverified(unreadable)
+		);
+		assert_eq!(verdicts(&services, chain), before);
+
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert_eq!(verdicts(&reopened, chain), before);
+		assert!(
+			reopened
+				.rooms
+				.state
+				.is_state_association_unverified(unreadable)
+		);
+	}
+
 	#[conduwuit_macros::async_test]
 	async fn state_rebuild_keeps_verdicts_when_the_last_batch_is_malformed() {
 		let (test, chain) = judged_chain().await;
 		corrupt_bodies(&test.2, &[&chain[10]]);
-		assert_failed_rebuild_keeps_verdicts(test, &chain, "malformed").await;
+		assert_unreadable_rebuild_keeps_verdicts(test, &chain, &chain[10].event_id).await;
 	}
 
 	#[conduwuit_macros::async_test]
@@ -2297,7 +2417,7 @@ mod tests {
 		services.db["shorteventid_shortprevevents"]
 			.insert(&ghost_short.to_be_bytes(), tip_short.to_be_bytes());
 
-		assert_failed_rebuild_keeps_verdicts(test, &chain, "event body missing").await;
+		assert_unreadable_rebuild_keeps_verdicts(test, &chain, &ghost).await;
 	}
 
 	#[conduwuit_macros::async_test]
@@ -3072,12 +3192,31 @@ mod tests {
 			for _ in 0..2 {
 				services.rooms.timeline.rebuild_state(&room).await.unwrap();
 				let state = &services.rooms.state_accessor;
-				let current = state
-					.room_state_get(&room, &StateEventType::RoomTopic, "")
-					.await
-					.unwrap();
-				assert_eq!(current.event_id, valid.event_id, "{case}");
-				if case != "gap" {
+				if case == "gap" {
+					assert!(
+						services
+							.rooms
+							.state
+							.is_state_association_unverified(&valid.event_id)
+					);
+					assert!(
+						!services
+							.rooms
+							.state
+							.is_state_association_quarantined(&valid.event_id)
+					);
+					// The live tip depends on a gap, so no current state is published.
+					state
+						.room_state_get(&room, &StateEventType::RoomTopic, "")
+						.await
+						.err()
+						.unwrap();
+				} else {
+					let current = state
+						.room_state_get(&room, &StateEventType::RoomTopic, "")
+						.await
+						.unwrap();
+					assert_eq!(current.event_id, valid.event_id, "{case}");
 					let levels = state
 						.room_state_get(&room, &StateEventType::RoomPowerLevels, "")
 						.await
@@ -3095,6 +3234,868 @@ mod tests {
 				));
 			}
 			assert_eq!(roots[0], roots[1], "{case}");
+		}
+	}
+
+	/// A gap-dependent event stays unverified across rebuilds and restart, its
+	/// root cannot authorize visibility, an independent verified branch is not
+	/// contaminated, and replaying after the missing history arrives recovers
+	/// verified status.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_marks_gap_history_unverified_until_recovered() {
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(bob),
+		);
+		let missing = &event(
+			"missing",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"missing"}"#,
+			&[c, alice, first, rules],
+			Some(accepted),
+		);
+		let sibling = &event(
+			"sibling",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"sibling"}"#,
+			&[c, alice, first, rules],
+			Some(accepted),
+		);
+		let gapped = &event(
+			"gapped_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"gapped"}"#,
+			&[c, alice, first, rules],
+			Some(missing),
+		);
+		store(&services, &[c, alice, first, rules, bob, accepted, sibling, gapped], None).await;
+		let current = ids(&services, &[c, alice, first, rules, bob]).await;
+		let (root, nodes) = services
+			.rooms
+			.event_handler
+			.state_map_to_root_handle(&room, &current)
+			.await
+			.unwrap();
+		services
+			.rooms
+			.state
+			.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+			.await
+			.unwrap();
+		let initial_root = services
+			.rooms
+			.state
+			.get_room_state_hamt(&room)
+			.await
+			.unwrap();
+		let alice_user = slipstream::OwnedUserId::parse(ALICE).unwrap();
+
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		let state = &services.rooms.state;
+		assert!(state.is_state_association_unverified(&gapped.event_id));
+		assert!(!state.is_state_association_quarantined(&gapped.event_id));
+		// The earlier state still serves as current state, so the room works.
+		assert!(state.is_room_state_provisional(&room));
+		state.ensure_room_state_rebuilt(&room).await.unwrap();
+		assert!(!state.is_state_association_unverified(&sibling.event_id));
+		assert!(!state.is_state_association_quarantined(&sibling.event_id));
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&gapped.event_id)
+			.await
+			.err()
+			.unwrap();
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&sibling.event_id)
+			.await
+			.ok()
+			.unwrap();
+		assert_eq!(
+			crate::rooms::state::root_handle_to_bytes(
+				&services
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap()
+			),
+			crate::rooms::state::root_handle_to_bytes(&initial_root)
+		);
+
+		// State which is built on provisional state is no better known.
+		services
+			.rooms
+			.state
+			.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+			.await
+			.unwrap();
+		assert!(state.is_room_state_provisional(&room));
+
+		// Repeated rebuild and restart preserve the unverified status.
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		assert!(state.is_state_association_unverified(&gapped.event_id));
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert!(
+			reopened
+				.rooms
+				.state
+				.is_state_association_unverified(&gapped.event_id)
+		);
+		assert!(reopened.rooms.state.is_room_state_provisional(&room));
+
+		// The sender keeps their own event. Nobody else gets it on the strength of
+		// state which is not known.
+		assert!(
+			reopened
+				.rooms
+				.state_accessor
+				.user_can_see_event(&alice_user, &room, &gapped.event_id)
+				.await
+		);
+		let bob_user = slipstream::OwnedUserId::parse(BOB).unwrap();
+		reopened
+			.rooms
+			.state_cache
+			.mark_as_joined(&bob_user, &room)
+			.await;
+		assert!(
+			!reopened
+				.rooms
+				.state_accessor
+				.user_can_see_event(&bob_user, &room, &gapped.event_id)
+				.await,
+			"provisional state does not tell whether they were still joined"
+		);
+		let stranger = slipstream::OwnedUserId::parse("@eve:elsewhere.conduwuit.local").unwrap();
+		assert!(
+			!reopened
+				.rooms
+				.state_accessor
+				.user_can_see_event(&stranger, &room, &gapped.event_id)
+				.await
+		);
+		assert!(
+			!reopened
+				.rooms
+				.state_accessor
+				.server_can_see_event(
+					stranger.server_name().clone(),
+					room.clone(),
+					gapped.event_id.clone(),
+				)
+				.await
+		);
+
+		// A new event after it has to have its state recovered, without an error.
+		let next = &event(
+			"next",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"next"}"#,
+			&[c, alice, first, rules],
+			Some(gapped),
+		);
+		let handler = &reopened.rooms.event_handler;
+		let (_, has_state) = handler.state_after(&room, gapped).await.unwrap();
+		assert!(!has_state, "an unverified event has no state on record");
+		assert!(
+			handler
+				.reusable_predecessor_root_handle(&room, next)
+				.await
+				.unwrap()
+				.is_none()
+		);
+		assert!(
+			handler
+				.state_at_incoming_degree_one(next, &room)
+				.await
+				.unwrap()
+				.is_none()
+		);
+
+		// Supplying the missing predecessor recovers verified replay.
+		reopened
+			.rooms
+			.timeline
+			.force_insert_pdu(
+				&room,
+				&missing.event_id,
+				missing,
+				&missing.to_canonical_object(),
+				false,
+			)
+			.await
+			.unwrap();
+		reopened.rooms.timeline.rebuild_state(&room).await.unwrap();
+		let state = &reopened.rooms.state;
+		assert!(!state.is_state_association_unverified(&gapped.event_id));
+		assert!(!state.is_state_association_quarantined(&gapped.event_id));
+		assert!(state.is_state_association_verified(&gapped.event_id));
+		assert!(!state.is_room_state_provisional(&room));
+		reopened
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&gapped.event_id)
+			.await
+			.ok()
+			.unwrap();
+		assert!(
+			reopened
+				.rooms
+				.state_accessor
+				.user_can_see_event(&alice_user, &room, &gapped.event_id)
+				.await
+		);
+		assert!(
+			reopened
+				.rooms
+				.state_accessor
+				.user_can_see_event(&bob_user, &room, &gapped.event_id)
+				.await,
+			"a member sees it once the state is known"
+		);
+		assert_ne!(
+			crate::rooms::state::root_handle_to_bytes(
+				&reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap()
+			),
+			crate::rooms::state::root_handle_to_bytes(&initial_root)
+		);
+	}
+
+	/// Replaces the stored forward extremities, as an import would.
+	async fn put_extremities(services: &Services, events: &[&PduEvent]) {
+		let room = room_id!("!room:test.conduwuit.local");
+		let leaves = &services.db["roomid_pduleaves"];
+		for old in services
+			.rooms
+			.state
+			.try_get_forward_extremities(&room)
+			.await
+			.unwrap()
+		{
+			leaves.del((&*room, &*old));
+		}
+		for event in events {
+			leaves.put_raw((&*room, &*event.event_id), &event.event_id);
+		}
+	}
+
+	/// The stored forward extremities tell where the room is at. A fragment of
+	/// history which is not connected to them must not block it, while one of them
+	/// without a known history must.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_goes_by_the_stored_extremities() {
+		use crate::rooms::timeline::StateRebuildStatus::{Completed, Incomplete};
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let auth = &[c, alice, first];
+		let missing = &event("missing", ALICE, MESSAGE, "{}", auth, Some(first));
+		let fragment =
+			&event("fragment", ALICE, topic, r#"{"topic":"old"}"#, auth, Some(missing));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, auth, Some(first));
+		let branch = &event("branch", ALICE, topic, r#"{"topic":"new"}"#, auth, Some(first));
+		store(&services, &[c, alice, first, fragment, rules, branch], None).await;
+
+		for (case, stored, status) in [
+			("nothing to go by", vec![], Incomplete),
+			("a fragment beside it", vec![rules], Completed),
+			("out of date", vec![first], Completed),
+			("a gap before it", vec![rules, fragment], Incomplete),
+			("not in the timeline", vec![rules, missing], Incomplete),
+		] {
+			put_extremities(&services, &stored).await;
+			let state = &services.rooms.state;
+			services.db["roomid_roothandle"].remove(&*room);
+			let report = services
+				.rooms
+				.timeline
+				.rebuild_state_report(&room)
+				.await
+				.unwrap();
+			if status == Completed {
+				assert_eq!(report.status, Completed, "{case}");
+				state.ensure_room_state_rebuilt(&room).await.unwrap();
+				// The other branch is known, so it takes part.
+				let current = services
+					.rooms
+					.state_accessor
+					.room_state_get(&room, &"m.room.topic".into(), "")
+					.await
+					.unwrap();
+				assert_eq!(current.event_id, branch.event_id, "{case}");
+			} else {
+				assert_ne!(report.status, Completed, "{case}");
+			}
+			assert!(state.is_state_association_unverified(&fragment.event_id), "{case}");
+		}
+	}
+
+	/// Resolution cannot do without the auth chains of what it merges. A missing one
+	/// makes the merge unverified, rather than the rebuild fail.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_survives_a_merge_without_its_auth_chain() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let auth = [c, alice, first];
+		let ids = [c.event_id.as_str(), alice.event_id.as_str(), first.event_id.as_str()];
+		// Both branches have this in their state.
+		let rules =
+			&with_auth_events(&event("rules", ALICE, RULES, PUBLIC, &auth, Some(first)), &[
+				ids[0],
+				ids[1],
+				ids[2],
+				"$missing:remote.conduwuit.local",
+			]);
+		let one = &event("one", ALICE, topic, r#"{"topic":"one"}"#, &auth, Some(rules));
+		let two = &event("two", ALICE, topic, r#"{"topic":"two"}"#, &auth, Some(rules));
+		let merge = &merge_event(
+			&event("merge", ALICE, MESSAGE, "{}", &auth, Some(one)),
+			&[one, two],
+			&ids,
+		);
+		store(&services, &[c, alice, first, rules, one, two, merge], None).await;
+
+		services
+			.rooms
+			.timeline
+			.rebuild_state_report(&room)
+			.await
+			.expect("missing history must not fail the rebuild");
+		let state = &services.rooms.state;
+		for event in [one, two] {
+			assert!(state.is_state_association_verified(&event.event_id));
+		}
+		assert!(state.is_state_association_unverified(&merge.event_id));
+	}
+
+	/// Only a state which can be read and is of this room can be kept as
+	/// provisional.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_only_a_usable_root_of_the_room() {
+		use crate::rooms::timeline::StateRebuildStatus::{Incomplete, ProvisionallyRecovered};
+
+		let c = &create();
+		let alice = &event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[c], Some(c));
+		let other = &event(
+			"other",
+			ALICE,
+			("m.room.create", Some("")),
+			&format!(r#"{{"creator":"{ALICE}","room_version":"6"}}"#),
+			&[],
+			None,
+		);
+		let gapped = &event("gapped", ALICE, MESSAGE, "{}", &[c, alice], None);
+		for (case, entries, status) in [
+			("usable", vec![c, alice], ProvisionallyRecovered),
+			("no create event", vec![alice], Incomplete),
+			("another create event", vec![other, alice], Incomplete),
+			("nodes missing", vec![], Incomplete),
+		] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			store(&services, &[c, alice, gapped], None).await;
+			let state = &services.rooms.state;
+			if case == "nodes missing" {
+				let root = rezzy::hamt::RootHandle {
+					codec_version: rezzy::hamt::HAMT_CODEC_VERSION,
+					routing_version: rezzy::hamt::HAMT_ROUTING_VERSION,
+					routing_params: [0; 4],
+					structural_hash: [7; 32],
+					state_group_id: [7; 32],
+				};
+				state
+					.set_room_state_hamt_with_nodes(&room, &root, &[])
+					.await
+					.unwrap();
+			} else {
+				let map = ids(&services, &entries).await;
+				let (root, nodes) = services
+					.rooms
+					.event_handler
+					.state_map_to_root_handle(&room, &map)
+					.await
+					.unwrap();
+				state
+					.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+					.await
+					.unwrap();
+			}
+			let report = services
+				.rooms
+				.timeline
+				.rebuild_state_report(&room)
+				.await
+				.unwrap();
+			assert_eq!(report.status, status, "{case}");
+			assert_eq!(
+				state.is_room_state_provisional(&room),
+				status == ProvisionallyRecovered,
+				"{case}"
+			);
+		}
+	}
+
+	/// A room whose timeline cannot rebuild verified current state can still
+	/// recover its legacy current state as provisional state, never as history.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_recovers_legacy_current_state_as_provisional() {
+		use crate::rooms::timeline::StateRebuildStatus::{Incomplete, ProvisionallyRecovered};
+
+		let c = &create();
+		let alice = &event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[c], Some(c));
+		let other = &event(
+			"other",
+			ALICE,
+			("m.room.create", Some("")),
+			&format!(r#"{{"creator":"{ALICE}","room_version":"6"}}"#),
+			&[],
+			None,
+		);
+		let gapped = &event("gapped", ALICE, MESSAGE, "{}", &[c, alice], None);
+		for (case, status) in [
+			("usable", ProvisionallyRecovered),
+			("no legacy state", Incomplete),
+			("no create event", Incomplete),
+			("another create event", Incomplete),
+			("malformed state diff", Incomplete),
+			("cyclic state diff", Incomplete),
+			("unresolvable short IDs", Incomplete),
+		] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			store(&services, &[c, alice, gapped], None).await;
+			let diffs = services.db.deprecated("shortstatehash_statediff").unwrap();
+			match case {
+				| "usable" => {
+					let value = legacy_statediff(&services, 0, &[c, alice], &[]).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "no legacy state" => {},
+				| "no create event" => {
+					let value = legacy_statediff(&services, 0, &[alice], &[]).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "another create event" => {
+					let value = legacy_statediff(&services, 0, &[other, alice], &[]).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "malformed state diff" => {
+					diffs.insert(&7_u64.to_be_bytes(), [0_u8; 12].as_slice());
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "cyclic state diff" => {
+					let value = legacy_statediff(&services, 7, &[c, alice], &[]).await;
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| "unresolvable short IDs" => {
+					let mut value = 0_u64.to_be_bytes().to_vec();
+					value.extend_from_slice(&999_999_u64.to_be_bytes());
+					value.extend_from_slice(&888_888_u64.to_be_bytes());
+					diffs.insert(&7_u64.to_be_bytes(), &value);
+					put_legacy_room_state(&services, &room, 7).await;
+				},
+				| _ => unreachable!(),
+			}
+
+			let report = services
+				.rooms
+				.timeline
+				.rebuild_state_report(&room)
+				.await
+				.unwrap();
+			assert_eq!(report.status, status, "{case}");
+			let state = &services.rooms.state;
+			assert_eq!(
+				state.is_room_state_provisional(&room),
+				status == ProvisionallyRecovered,
+				"{case}"
+			);
+			if status == ProvisionallyRecovered {
+				state.ensure_room_state_rebuilt(&room).await.unwrap();
+				let member = services
+					.rooms
+					.state_accessor
+					.room_state_get(&room, &"m.room.member".into(), ALICE)
+					.await
+					.unwrap();
+				assert_eq!(member.event_id, alice.event_id, "{case}");
+				assert!(state.is_state_association_unverified(&gapped.event_id), "{case}");
+			} else {
+				assert!(state.ensure_room_state_rebuilt(&room).await.is_err(), "{case}");
+			}
+		}
+	}
+
+	/// In a room with provisional state, a member gets history only for a stay which
+	/// is verified at both ends.
+	#[conduwuit_macros::async_test]
+	async fn verified_memberships_give_access_despite_provisional_state() {
+		let member = "m.room.member";
+		for named in [true, false] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob =
+				&event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+			let auth = &[c, alice, first];
+			let missing = &event("missing", ALICE, MESSAGE, "{}", auth, Some(bob));
+			let gapped = &event("gapped", ALICE, MESSAGE, "{}", auth, Some(missing));
+			let one = &event("one", ALICE, MESSAGE, "{}", auth, Some(bob));
+			let two = &event("two", ALICE, MESSAGE, "{}", auth, Some(one));
+			let three = &event("three", ALICE, MESSAGE, "{}", auth, Some(two));
+			let renamed = &event(
+				"renamed",
+				BOB,
+				(member, Some(BOB)),
+				r#"{"membership":"join","displayname":"Bob"}"#,
+				&[c, first, rules, bob],
+				Some(three),
+			);
+			let mut events = vec![c, alice, first, rules, bob, gapped, one, two, three];
+			if named {
+				events.push(renamed);
+			}
+			store(&services, &events, None).await;
+			let last = if named { renamed } else { bob };
+			let current = ids(&services, &[c, alice, first, rules, last]).await;
+			let (root, nodes) = services
+				.rooms
+				.event_handler
+				.state_map_to_root_handle(&room, &current)
+				.await
+				.unwrap();
+			let state = &services.rooms.state;
+			state
+				.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+				.await
+				.unwrap();
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			assert!(state.is_room_state_provisional(&room));
+			let bob_user = slipstream::OwnedUserId::parse(BOB).unwrap();
+			services
+				.rooms
+				.state_cache
+				.mark_as_joined(&bob_user, &room)
+				.await;
+			assert_eq!(
+				services
+					.rooms
+					.state_accessor
+					.user_can_see_event(&bob_user, &room, &gapped.event_id)
+					.await,
+				named
+			);
+		}
+	}
+
+	/// Provisional state may be out of date, and still have a user joined who has
+	/// verifiably left. What they missed must not be shown to them, unlike what was
+	/// sent while they were in the room.
+	#[conduwuit_macros::async_test]
+	async fn outdated_provisional_membership_gives_no_later_history() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let auth = &[c, alice, first];
+		let rules = &event("rules", ALICE, RULES, PUBLIC, auth, Some(first));
+		let shared = &event(
+			"shared",
+			ALICE,
+			VISIBILITY,
+			r#"{"history_visibility":"shared"}"#,
+			auth,
+			Some(rules),
+		);
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(shared));
+		let during = &event("during", ALICE, MESSAGE, "{}", auth, Some(bob));
+		let left = &event(
+			"left",
+			BOB,
+			(member, Some(BOB)),
+			r#"{"membership":"leave"}"#,
+			&[c, first, bob],
+			Some(during),
+		);
+		let later = &event("later", ALICE, MESSAGE, "{}", auth, Some(left));
+		let missing = &event("missing", ALICE, MESSAGE, "{}", auth, Some(later));
+		let gapped = &event("gapped", ALICE, MESSAGE, "{}", auth, Some(missing));
+		let all = [c, alice, first, rules, shared, bob, during, left, later, gapped];
+		store(&services, &all, None).await;
+		let outdated = ids(&services, &[c, alice, first, rules, shared, bob]).await;
+		let (root, nodes) = services
+			.rooms
+			.event_handler
+			.state_map_to_root_handle(&room, &outdated)
+			.await
+			.unwrap();
+		let state = &services.rooms.state;
+		state
+			.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+			.await
+			.unwrap();
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		assert!(state.is_room_state_provisional(&room));
+		assert!(state.is_state_association_verified(&later.event_id));
+		let bob_user = slipstream::OwnedUserId::parse(BOB).unwrap();
+		services
+			.rooms
+			.state_cache
+			.mark_as_joined(&bob_user, &room)
+			.await;
+
+		for (event, visible) in [(first, true), (during, true), (later, false), (gapped, false)] {
+			assert_eq!(
+				services
+					.rooms
+					.state_accessor
+					.user_can_see_event(&bob_user, &room, &event.event_id)
+					.await,
+				visible,
+				"{}",
+				event.event_id
+			);
+		}
+	}
+
+	/// A room with provisional state goes on working, but what is sent in it must
+	/// not turn that state into history.
+	#[conduwuit_macros::async_test]
+	async fn events_sent_on_provisional_state_are_unverified() {
+		use conduwuit::matrix::pdu::{PduBuilder, RawJson};
+
+		for provisional in [false, true] {
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let c = &create();
+			let alice =
+				&event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob = &event(
+				"bob",
+				BOB,
+				("m.room.member", Some(BOB)),
+				JOIN,
+				&[c, first, rules],
+				Some(rules),
+			);
+			let old = &event("old", ALICE, MESSAGE, "{}", &[c, alice, first], Some(bob));
+			store(&services, &[c, alice, first, rules, bob, old], None).await;
+			let current = ids(&services, &[c, alice, first, rules, bob]).await;
+			let bob_user = slipstream::OwnedUserId::parse(BOB).unwrap();
+			services
+				.rooms
+				.state_cache
+				.mark_as_joined(&bob_user, &room)
+				.await;
+			let (root, nodes) = services
+				.rooms
+				.event_handler
+				.state_map_to_root_handle(&room, &current)
+				.await
+				.unwrap();
+			let state = &services.rooms.state;
+			state
+				.set_room_state_hamt_with_nodes(&room, &root, &nodes)
+				.await
+				.unwrap();
+			let lock = state.mutex.lock(&room).await;
+			state
+				.set_forward_extremities(
+					&room,
+					std::iter::once(old.event_id.clone()),
+					None,
+					&lock,
+				)
+				.await
+				.unwrap();
+			if provisional {
+				let last = services
+					.rooms
+					.timeline
+					.last_timeline_count(&room)
+					.await
+					.unwrap();
+				state
+					.mark_room_state_provisional(&room, &root, last, old.depth)
+					.unwrap();
+				// What is not known to be verified must not fail later events.
+				let handler = &services.rooms.event_handler;
+				assert!(!handler.state_after(&room, first).await.unwrap().1);
+			}
+			let accessor = &services.rooms.state_accessor;
+			assert_eq!(
+				accessor
+					.user_can_see_event(&bob_user, &room, &old.event_id)
+					.await,
+				!provisional,
+				"provisional state must not open up history"
+			);
+
+			let alice_user = slipstream::OwnedUserId::parse(ALICE).unwrap();
+			let content =
+				|json: &str| RawJson::from_value(&slipstream::json::Value::parse(json).unwrap());
+			for builder in [
+				PduBuilder {
+					event_type: "m.room.message".into(),
+					content: content(r#"{"msgtype":"m.text","body":"hello"}"#),
+					..PduBuilder::default()
+				},
+				PduBuilder {
+					event_type: "m.room.topic".into(),
+					state_key: Some(String::new().into()),
+					content: content(r#"{"topic":"new"}"#),
+					..PduBuilder::default()
+				},
+			] {
+				let sent = Box::pin(services.rooms.timeline.build_and_append_pdu(
+					builder,
+					&alice_user,
+					Some(&room),
+					&lock,
+				))
+				.await
+				.unwrap();
+				assert_eq!(state.is_state_association_unverified(&sent), provisional);
+				assert!(
+					accessor.user_can_see_event(&bob_user, &room, &sent).await,
+					"members see what is sent from now on"
+				);
+				assert_eq!(
+					services
+						.rooms
+						.state_accessor
+						.pdu_roothandle_after_event(&sent)
+						.await
+						.is_err(),
+					provisional
+				);
+			}
+			assert_eq!(state.is_room_state_provisional(&room), provisional);
+			let topic = services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &"m.room.topic".into(), "")
+				.await
+				.unwrap();
+			assert_eq!(topic.sender, alice_user);
+		}
+	}
+
+	/// Rejection and provenance are independent: a rejected or soft-failed event
+	/// behind a gap has no known state either, and must not be given that of an
+	/// unrelated event. The branch without a gap is not affected by it.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_gives_flagged_events_behind_a_gap_no_state() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::{
+			pdu_metadata::{RejectionCode, SoftFailCode},
+			timeline::StateRebuildStatus,
+		};
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let missing = &event("missing", ALICE, MESSAGE, "{}", &[c, alice, first], Some(first));
+		let rejected =
+			&event("rejected", ALICE, MESSAGE, "{}", &[c, alice, first], Some(missing));
+		let soft = &event("soft", ALICE, MESSAGE, "{}", &[c, alice, first], Some(missing));
+		store(&services, &[c, alice, first, rules, rejected, soft], Some(first)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_rejected(&rejected.event_id, RejectionCode::AuthCheckFailed.tag())
+			.unwrap();
+		metadata
+			.mark_event_soft_failed(&soft.event_id, SoftFailCode::Unknown)
+			.unwrap();
+
+		for _ in 0..2 {
+			let report = services
+				.rooms
+				.timeline
+				.rebuild_state_report(&room)
+				.await
+				.unwrap();
+			// Neither flagged event is one of the room's latest events.
+			assert_eq!(report.status, StateRebuildStatus::Completed);
+			assert_eq!((report.verified, report.unverified), (4, 2));
+			assert!(!services.rooms.state.is_room_state_provisional(&room));
+			services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomJoinRules, "")
+				.await
+				.unwrap();
+			for event in [rejected, soft] {
+				assert!(
+					services
+						.rooms
+						.state
+						.is_state_association_unverified(&event.event_id)
+				);
+				services
+					.rooms
+					.state_accessor
+					.pdu_roothandle_after_event(&event.event_id)
+					.await
+					.err()
+					.unwrap();
+			}
+			assert!(metadata.is_event_rejected(&rejected.event_id).unwrap());
+			assert!(metadata.is_event_soft_failed(&soft.event_id).unwrap());
 		}
 	}
 
@@ -3826,13 +4827,23 @@ mod tests {
 		assert_eq!(report.audit.unverifiable, 2);
 		assert_eq!(report.quarantined, 0);
 		assert!(report.fail_closed.is_none());
+		let bob = slipstream::OwnedUserId::parse(BOB).unwrap();
 		for pdu in [join, message] {
-			services
-				.rooms
-				.state_accessor
+			let state = &services.rooms.state;
+			assert!(state.is_state_association_unverified(&pdu.event_id));
+			assert!(!state.is_state_association_quarantined(&pdu.event_id));
+			// Their recorded state proves nothing, but that does not hide them.
+			let accessor = &services.rooms.state_accessor;
+			accessor
 				.pdu_roothandle_after_event(&pdu.event_id)
 				.await
-				.unwrap_or_else(|e| panic!("descendant root hidden for {}: {e}", pdu.event_id));
+				.err()
+				.unwrap();
+			assert!(
+				accessor
+					.user_can_see_event(&bob, &room, &pdu.event_id)
+					.await
+			);
 		}
 	}
 
@@ -3905,14 +4916,13 @@ mod tests {
 				.await,
 			"quarantine must deny even the sender"
 		);
-		assert!(
-			services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_after_event(&forged.event_id)
-				.await
-				.is_err()
-		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&forged.event_id)
+			.await
+			.err()
+			.unwrap();
 		assert!(!services.rooms.state.is_state_repair_blocked(&room));
 
 		let second = services
@@ -3991,18 +5001,20 @@ mod tests {
 			.get_shorteventid(&alice.event_id)
 			.await
 			.unwrap();
-		assert!(
-			reopened.rooms.state.get_roothandle(short).await.is_err(),
-			"short-ID root reads must also fail closed from the event marker"
-		);
-		assert!(
-			reopened
-				.rooms
-				.state_accessor
-				.pdu_roothandle_after_event(&alice.event_id)
-				.await
-				.is_err()
-		);
+		reopened
+			.rooms
+			.state
+			.get_roothandle(short)
+			.await
+			.err()
+			.expect("short-ID root reads must also fail closed from the event marker");
+		reopened
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&alice.event_id)
+			.await
+			.err()
+			.unwrap();
 
 		let report = reopened
 			.rooms
@@ -4073,21 +5085,21 @@ mod tests {
 				.state
 				.is_state_association_quarantined(&alice.event_id)
 		);
-		assert!(
-			timeline
-				.prev_root_handle(&room, alice_count.saturating_add(1))
-				.await
-				.is_err(),
-			"timeline prev root read must fail closed before event markers exist"
-		);
-		assert!(
-			timeline.next_root_handle(&room, c_count).await.is_err(),
-			"timeline next root read must fail closed before event markers exist"
-		);
-		assert!(
-			timeline.get_root_handle(&room, alice_count).await.is_err(),
-			"timeline root read must fail closed before event markers exist"
-		);
+		timeline
+			.prev_root_handle(&room, alice_count.saturating_add(1))
+			.await
+			.err()
+			.expect("timeline prev root read must fail closed before event markers exist");
+		timeline
+			.next_root_handle(&room, c_count)
+			.await
+			.err()
+			.expect("timeline next root read must fail closed before event markers exist");
+		timeline
+			.get_root_handle(&room, alice_count)
+			.await
+			.err()
+			.expect("timeline root read must fail closed before event markers exist");
 		assert!(
 			!services
 				.rooms
@@ -4104,14 +5116,13 @@ mod tests {
 				.await,
 			"room block must deny federation visibility before any marker is written"
 		);
-		assert!(
-			services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_before_event(&alice.event_id)
-				.await
-				.is_err()
-		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_before_event(&alice.event_id)
+			.await
+			.err()
+			.unwrap();
 		let _ = services
 			.rooms
 			.state_accessor
@@ -4188,25 +5199,21 @@ mod tests {
 			.timeline
 			.get_pdu(&orphan.event_id)
 			.unwrap_err();
-		assert!(
-			services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_after_event(&orphan.event_id)
-				.await
-				.is_err(),
-			"a missing event body must fail closed even with a stored root"
-		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&orphan.event_id)
+			.await
+			.err()
+			.expect("a missing event body must fail closed even with a stored root");
 		services.rooms.state.mark_state_repair_blocked(&room);
-		assert!(
-			services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_after_event(&orphan.event_id)
-				.await
-				.is_err(),
-			"a blocked room must fail closed when the event body is missing"
-		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&orphan.event_id)
+			.await
+			.err()
+			.expect("a blocked room must fail closed when the event body is missing");
 
 		// A stored event whose JSON lacks a room_id and is not a v12 create
 		// cannot identify its room, so it must fail closed too.
@@ -4235,15 +5242,13 @@ mod tests {
 				.room_id_or_hash()
 				.is_none()
 		);
-		assert!(
-			services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_after_event(&roomless.event_id)
-				.await
-				.is_err(),
-			"an event without room identity must fail closed"
-		);
+		services
+			.rooms
+			.state_accessor
+			.pdu_roothandle_after_event(&roomless.event_id)
+			.await
+			.err()
+			.expect("an event without room identity must fail closed");
 
 		services.rooms.state.clear_state_repair_block(&room);
 	}

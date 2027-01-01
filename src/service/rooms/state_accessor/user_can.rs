@@ -141,7 +141,11 @@ pub async fn user_can_see_event(
 		return true;
 	}
 
-	let currently_member = self.services.state_cache.is_joined(user_id, room_id).await;
+	let joined = self.services.state_cache.is_joined(user_id, room_id).await;
+	let currently_member = joined
+		&& self
+			.membership_is_established(user_id, room_id, &event)
+			.await;
 
 	if currently_member
 		&& self
@@ -172,15 +176,17 @@ pub async fn user_can_see_event(
 	match (visibility, membership) {
 		| (Ok(HistoryVisibility::WorldReadable), _) => true,
 		| (Ok(HistoryVisibility::Shared | HistoryVisibility::Custom(_)), membership) =>
-			currently_member || was_joined_since(membership).await,
+			currently_member
+				|| joined && matches!(&membership, Ok(Some(membership)) if is_join(membership))
+				|| was_joined_since(membership).await,
 		| (Ok(HistoryVisibility::Joined), Ok(membership)) =>
 			membership.is_some_and(|membership| is_join(&membership)),
 		| (Ok(HistoryVisibility::Invited), Ok(membership)) =>
 			membership.is_some_and(|membership| is_join(&membership) || is_invite(&membership)),
 		| (Err(_), Ok(Some(membership))) if is_join(&membership) =>
-			currently_member || was_joined_since(Ok(Some(membership))).await,
+			joined || was_joined_since(Ok(Some(membership))).await,
 		| (visibility, membership) => {
-			let seen = currently_member
+			let seen = joined
 				&& (membership.is_err()
 					&& Box::pin(self.was_joined_by_depth(user_id, room_id, &event)).await
 					|| Box::pin(self.is_current_state(room_id, &event)).await);
@@ -230,6 +236,12 @@ pub(super) async fn recorded_state_before(
 		Ok(PduCount::Backfilled(_))
 	) {
 		return Err(missing);
+	}
+
+	if self.services.state.is_room_state_provisional(room_id) {
+		return Err(err!(Request(Forbidden(
+			"Room current state is provisional and cannot establish historical visibility"
+		))));
 	}
 
 	self.services.state.get_room_state_hamt(room_id).await
@@ -351,9 +363,41 @@ pub(crate) async fn received_live(&self, event_id: &EventId) -> bool {
 	matches!(self.services.timeline.get_pdu_count(event_id).await, Ok(PduCount::Normal(_)))
 }
 
+/// Whether being joined to a room today may give access to an event from before.
+///
+/// It may not if that is only known from provisional state, unless the event is not
+/// history at all, or the user verifiably joined after it. An earlier join does not
+/// tell whether they had left by then, as provisional state may be out of date.
+#[implement(super::Service)]
+async fn membership_is_established(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	event: &Pdu,
+) -> bool {
+	let state = &self.services.state;
+	if !state.is_room_state_provisional(room_id)
+		|| state.is_after_provisional_state(room_id, event).await
+	{
+		return true;
+	}
+
+	self.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
+		.await
+		.is_ok_and(|current| {
+			is_join(&current)
+				&& current.depth > event.depth
+				&& state.is_state_association_verified(&current.event_id)
+		})
+}
+
 /// Whether a member of a room was joined when an event was sent, going by the
 /// depth of their memberships. This is for when the state at the event is not
 /// known.
+///
+/// Provisional state does not tell whether the user left in between and came back.
+/// What does is a later membership of theirs which names the earlier one as the one
+/// that it replaced, if both are verified.
 #[implement(super::Service)]
 async fn was_joined_by_depth(&self, user_id: &UserId, room_id: &RoomId, event: &Pdu) -> bool {
 	let Ok(current) = self
@@ -364,6 +408,22 @@ async fn was_joined_by_depth(&self, user_id: &UserId, room_id: &RoomId, event: &
 	};
 
 	let history = self.membership_history(room_id, &current);
+	let state = &self.services.state;
+	if state.is_room_state_provisional(room_id)
+		&& !state.is_after_provisional_state(room_id, event).await
+	{
+		return history.windows(2).any(|pair| {
+			matches!(
+				pair,
+				[later, earlier] if earlier.is_join
+					&& earlier.depth < event.depth
+					&& event.depth < later.depth
+					&& state.is_state_association_verified(&earlier.event_id)
+					&& state.is_state_association_verified(&later.event_id)
+			)
+		});
+	}
+
 	let mut history = history
 		.iter()
 		.skip_while(|membership| membership.depth > event.depth);
@@ -450,7 +510,12 @@ async fn latest_membership(&self, user_id: &UserId, room_id: &RoomId) -> Option<
 		| _ => self
 			.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
 			.await
-			.ok(),
+			.ok()
+			.filter(|latest| {
+				let state = &self.services.state;
+				!state.is_room_state_provisional(room_id)
+					|| state.is_state_association_verified(&latest.event_id)
+			}),
 	}
 }
 

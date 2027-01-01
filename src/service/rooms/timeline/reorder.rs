@@ -7,7 +7,7 @@ use conduwuit_core::{
 };
 use slipstream::{OwnedEventId, RoomId};
 
-use super::Service;
+use super::{Service, StateRebuildStatus};
 
 impl Service {
 	const MAX_FORCE_REINDEX_EVENTS: usize = 25_000;
@@ -260,11 +260,19 @@ impl Service {
 			"reorder_timeline: set forward extremities to {} true DAG tips",
 			true_extremities_count
 		);
+		// A rebuild which published no state had a reason not to. The state at one
+		// of several latest events must not take its place.
+		let mut state_withheld = false;
 		if true_extremities_count > 0 {
 			if !no_compute_state {
 				info!("reorder_timeline: bulk rebuilding state using rezzy...");
-				if let Err(e) = self.rebuild_state(room_id).await {
-					warn!("reorder_timeline: rebuild_state failed: {e:?}");
+				match self.rebuild_state_report(room_id).await {
+					| Ok(report) =>
+						state_withheld = report.status != StateRebuildStatus::Completed,
+					| Err(e) => {
+						state_withheld = true;
+						warn!("reorder_timeline: rebuild_state failed: {e:?}");
+					},
 				}
 			}
 		}
@@ -274,12 +282,13 @@ impl Service {
 		// Rebuild membership cache from the authoritative state snapshot.
 		// This fixes stale/missing entries left by previous DAG fractures.
 		// Bootstrap room state if missing (e.g. first reorder after import).
-		if self
-			.services
-			.state
-			.get_room_state_hamt(room_id)
-			.await
-			.is_err()
+		if !state_withheld
+			&& self
+				.services
+				.state
+				.get_room_state_hamt(room_id)
+				.await
+				.is_err()
 		{
 			if let Some(latest_eid) = sorted.last() {
 				if let Ok(root_handle) = self

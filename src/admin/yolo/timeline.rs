@@ -2,7 +2,8 @@ use std::fmt::Write as _;
 
 use conduwuit::{Result, err, matrix::Event};
 use futures::StreamExt;
-use slipstream::{OwnedEventId, OwnedRoomId};
+use service::rooms::timeline::StateRebuildStatus;
+use slipstream::{OwnedEventId, OwnedRoomId, RoomId};
 
 use super::ReorderTimelineOptions;
 use crate::admin_command;
@@ -78,6 +79,21 @@ pub(super) async fn reorder_timeline(
 	.await
 }
 
+pub(super) fn describe_rebuild(room_id: &RoomId, status: StateRebuildStatus) -> String {
+	match status {
+		| StateRebuildStatus::Completed =>
+			format!("Successfully rebuilt state and membership for {room_id}."),
+		| StateRebuildStatus::ProvisionallyRecovered => format!(
+			"Did not rebuild the current state of {room_id}: its latest events depend on \
+			 missing history. The earlier current state was kept and marked as provisional."
+		),
+		| StateRebuildStatus::Incomplete => format!(
+			"Could not rebuild {room_id}: its latest events depend on missing history and there \
+			 is no usable earlier state. The room stays blocked."
+		),
+	}
+}
+
 #[admin_command]
 pub(super) async fn rebuild_state(&self, room_id: OwnedRoomId) -> Result {
 	self.bail_restricted()?;
@@ -85,7 +101,7 @@ pub(super) async fn rebuild_state(&self, room_id: OwnedRoomId) -> Result {
 	self.write_str(&format!("Incrementally rebuilding state for {room_id} from the timeline..."))
 		.await?;
 
-	Box::pin(self.services.rooms.timeline.rebuild_state(&room_id)).await?;
+	let report = Box::pin(self.services.rooms.timeline.rebuild_state_report(&room_id)).await?;
 
 	// v23 skips the legacy membership maps, so retrying a room that failed
 	// there must also rebuild the state-derived membership cache.
@@ -97,8 +113,13 @@ pub(super) async fn rebuild_state(&self, room_id: OwnedRoomId) -> Result {
 		.await;
 
 	self.write_str(&format!(
-		"Successfully rebuilt state and membership for {room_id}. Timeline PduCounts were \
-		 unchanged."
+		"{} {} of {} events have a verified history, {} do not, and {} are unreadable. Timeline \
+		 PduCounts were unchanged.",
+		describe_rebuild(&room_id, report.status),
+		report.verified,
+		report.total,
+		report.unverified,
+		report.unreadable,
 	))
 	.await
 }
@@ -118,11 +139,14 @@ pub(super) async fn audit_state(&self, room_id: OwnedRoomId, verbose: bool) -> R
 	.await?;
 
 	let mut output = format!(
-		"State audit for {}: {} events checked — {} verified, {} mismatched, {} missing roots, \
-		 {} unauthorized, {} unverifiable. No room data was changed.\n",
+		"State audit for {}: {} events checked — {} verified, {} unverified, {} provisionally \
+		 anchored, {} mismatched, {} missing roots, {} unauthorized, {} unverifiable. No room \
+		 data was changed.\n",
 		report.room_id,
 		report.total,
 		report.verified,
+		report.unverified,
+		report.provisionally_anchored,
 		report.mismatched,
 		report.missing_roots,
 		report.unauthorized,
@@ -177,11 +201,14 @@ pub(super) async fn repair_state(&self, room_id: OwnedRoomId, verbose: bool) -> 
 	.await?;
 	let audit = &report.audit;
 	let mut output = format!(
-		"State repair for {}: audited {} events — {} verified, {} mismatched, {} missing roots, \
-		 {} unauthorized, {} unverifiable. Repaired {} root(s), quarantined {} event(s).\n",
+		"State repair for {}: audited {} events — {} verified, {} unverified, {} provisionally \
+		 anchored, {} mismatched, {} missing roots, {} unauthorized, {} unverifiable. Repaired \
+		 {} root(s), quarantined {} event(s).\n",
 		report.room_id,
 		audit.total,
 		audit.verified,
+		audit.unverified,
+		audit.provisionally_anchored,
 		audit.mismatched,
 		audit.missing_roots,
 		audit.unauthorized,

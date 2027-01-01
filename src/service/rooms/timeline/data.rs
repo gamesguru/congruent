@@ -62,6 +62,7 @@ pub(super) struct TimelineReadDiagnostics {
 	pub index_errors: usize,
 	pub malformed_entries: usize,
 	pub samples: Vec<String>,
+	pub unreadable_events: Vec<OwnedEventId>,
 }
 
 impl TimelineReadDiagnostics {
@@ -87,6 +88,7 @@ impl TimelineReadDiagnostics {
 	/// capped, so the log is the complete list of affected events.
 	pub(super) fn record_event_body_error(&mut self, event_id: &EventId, error: &EventBodyError) {
 		warn!(%event_id, "timeline read: {error}");
+		self.unreadable_events.push(event_id.to_owned());
 		let message = format!("{error} for {event_id}");
 		match error {
 			| EventBodyError::Malformed(_) => self.record_malformed(&message),

@@ -130,15 +130,10 @@ where
 				if prev_event.room_id() != Some(room_id) {
 					return Err(err!(Database("prev_event is not in the same room")));
 				}
-				if self
-					.services
-					.state
-					.is_state_association_quarantined(prev_eventid)
-				{
-					return Err(err!(Request(Forbidden(
-						"predecessor state association is quarantined"
-					))));
-				}
+				// A quarantined or unverified predecessor association is unusable,
+				// but a valid successor can still be authenticated from recovered
+				// state. The root lookup below refuses the marker and the collection
+				// returns None so the caller falls back to fetch_state().
 				Ok((prev_eventid, prev_event))
 			}
 		})
@@ -244,6 +239,13 @@ where
 		.is_state_association_quarantined(prev_event.event_id())
 	{
 		return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+	}
+	if self
+		.services
+		.state
+		.is_state_association_unverified(prev_event.event_id())
+	{
+		return Err(err!(Request(Forbidden("predecessor state association is unverified"))));
 	}
 	let mut leaf_state: HashMap<_, _> = self
 		.services

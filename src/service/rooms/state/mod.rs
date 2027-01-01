@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use conduwuit::{RoomVersion, debug, error, matrix::StateKey};
 use conduwuit_core::{
 	Event, PduEvent, Result, err, info,
+	matrix::pdu::PduCount,
 	state_res::StateMap,
 	utils::{
 		IterStream, MutexMap, MutexMapGuard, ReadyExt,
@@ -230,6 +231,12 @@ const STATE_QUARANTINE_EVENT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:event:"
 const STATE_QUARANTINE_SHORT_PREFIX: &[u8] = b"state_assoc_quarantine_v1:short:";
 const STATE_REPAIR_BLOCK_PREFIX: &[u8] = b"state_assoc_repair_block_v1:";
 const STATE_ASSOC_VERIFIED_PREFIX: &[u8] = b"state_assoc_verified_v1:event:";
+const STATE_ASSOC_UNVERIFIED_EVENT_PREFIX: &[u8] = b"state_assoc_unverified_v1:event:";
+const STATE_ASSOC_UNVERIFIED_SHORT_PREFIX: &[u8] = b"state_assoc_unverified_v1:short:";
+/// Room-level marker: the room's current state was kept from before a rebuild
+/// which could not verify it. It is not historical authorization evidence, and
+/// neither is any state built on it, so this stays until a rebuild succeeds.
+const STATE_PROVISIONAL_ROOM_PREFIX: &[u8] = b"state_provisional_v1:room:";
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
 pub type RoomMutexGuard = MutexMapGuard<OwnedRoomId, ()>;
@@ -336,6 +343,247 @@ impl Service {
 		}
 	}
 
+	fn unverified_event_key(event_id: &EventId) -> Vec<u8> {
+		[STATE_ASSOC_UNVERIFIED_EVENT_PREFIX, event_id.as_bytes()].concat()
+	}
+
+	fn unverified_short_key(shorteventid: ShortEventId) -> Vec<u8> {
+		let mut key =
+			Vec::with_capacity(STATE_ASSOC_UNVERIFIED_SHORT_PREFIX.len().saturating_add(8));
+		key.extend_from_slice(STATE_ASSOC_UNVERIFIED_SHORT_PREFIX);
+		key.extend_from_slice(&shorteventid.to_be_bytes());
+		key
+	}
+
+	fn provisional_room_key(room_id: &RoomId) -> Vec<u8> {
+		[STATE_PROVISIONAL_ROOM_PREFIX, room_id.as_bytes()].concat()
+	}
+
+	/// Mark an event's historical state association as unverified because its
+	/// predecessors are missing or themselves unverified. This is a separate
+	/// marker from quarantine: it blocks use of the stored state association
+	/// without hiding the event. Any earlier verification is invalidated before
+	/// callers replace the associated root.
+	pub(crate) fn mark_state_association_unverified(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+		detail: &str,
+	) -> Result<bool> {
+		let value = format!("{room_id}\0{detail}");
+		let event_key = Self::unverified_event_key(event_id);
+		let mut changed = !self.quarantine_marker_matches(&event_key, value.as_bytes());
+		self.db.quarantine.insert(&event_key, value.as_bytes());
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => {
+				let key = Self::unverified_short_key(short);
+				changed |= !self.quarantine_marker_matches(&key, event_id.as_bytes());
+				self.db.quarantine.insert(&key, event_id.as_bytes());
+			},
+			| Err(error) if error.is_not_found() => {},
+			| Err(error) => return Err(error),
+		}
+		// The unverified marker is already visible to readers, so removing the
+		// verification marker now cannot open a crash window.
+		self.db
+			.quarantine
+			.remove(&Self::verified_event_key(event_id));
+		Ok(changed)
+	}
+
+	pub(crate) fn is_state_association_unverified(&self, event_id: &EventId) -> bool {
+		self.quarantine_marker_present(&Self::unverified_event_key(event_id))
+	}
+
+	pub(crate) fn is_short_event_association_unverified(
+		&self,
+		shorteventid: ShortEventId,
+	) -> bool {
+		if self.quarantine_marker_present(&Self::unverified_short_key(shorteventid)) {
+			return true;
+		}
+		match self
+			.services
+			.short
+			.get_eventid_from_short_blocking::<OwnedEventId>(shorteventid)
+		{
+			| Ok(event_id) =>
+				self.quarantine_marker_present(&Self::unverified_event_key(&event_id)),
+			| Err(error) if error.is_not_found() => false,
+			| Err(_) => true,
+		}
+	}
+
+	/// Mark events as unverified, or as verified, in batches which apply as a
+	/// whole. Each event comes with its short ID. Once this returns, the markers
+	/// are durable.
+	pub(crate) fn mark_state_associations<'a>(
+		&self,
+		room_id: &RoomId,
+		events: impl Iterator<Item = (&'a EventId, ShortEventId)>,
+		verified: bool,
+	) -> Result<()> {
+		const EVENTS_PER_BATCH: usize = 4096;
+
+		let map = &self.db.quarantine;
+		let value = format!("{room_id}\0missing or unverified predecessor");
+		let mut events = events.peekable();
+		while events.peek().is_some() {
+			let mut batch = Batch::new();
+			for (event_id, short) in events.by_ref().take(EVENTS_PER_BATCH) {
+				let event_key = Self::unverified_event_key(event_id);
+				let short_key = Self::unverified_short_key(short);
+				let verified_key = Self::verified_event_key(event_id);
+				if verified {
+					map.batch_put(&mut batch, &verified_key, []);
+					map.batch_delete(&mut batch, &event_key);
+					map.batch_delete(&mut batch, &short_key);
+				} else {
+					map.batch_put(&mut batch, &event_key, value.as_bytes());
+					map.batch_put(&mut batch, &short_key, event_id.as_bytes());
+					map.batch_delete(&mut batch, &verified_key);
+				}
+			}
+			map.try_apply_batch(batch)?;
+		}
+		Ok(())
+	}
+
+	/// Mark a new event as unverified if the state recorded for it comes from
+	/// provisional current state, which must not become history. To be called
+	/// before the state is recorded. `from_current` tells that the room's current
+	/// state went into `root_handle`; the same root gives it away otherwise.
+	pub(crate) async fn withhold_provisional_state(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+		root_handle: Option<&rezzy::hamt::RootHandle>,
+		from_current: bool,
+	) -> Result<()> {
+		if !self.is_room_state_provisional(room_id) {
+			return Ok(());
+		}
+		if !from_current
+			&& let Some(root_handle) = root_handle
+			&& self.get_room_state_hamt(room_id).await? != *root_handle
+		{
+			return Ok(());
+		}
+		self.services
+			.short
+			.get_or_create_shorteventid(event_id)
+			.await;
+		self.mark_state_association_unverified(
+			room_id,
+			event_id,
+			"derived from provisional current state",
+		)?;
+		Ok(())
+	}
+
+	/// Clear only the unverified-history marker, leaving quarantine and any
+	/// other marker intact. Returns whether an unverified marker was removed.
+	pub(crate) fn clear_state_association_unverified(&self, event_id: &EventId) -> Result<bool> {
+		let mut changed = false;
+		// Remove the short-ID marker first so an interruption cannot leave the
+		// short view clear while the event view still blocks (or vice versa with
+		// a stale verification marker). Either incomplete view stays fail-closed.
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => {
+				let key = Self::unverified_short_key(short);
+				if self.quarantine_marker_present(&key) {
+					self.db.quarantine.remove(&key);
+					changed = true;
+				}
+			},
+			| Err(error) if error.is_not_found() => {},
+			| Err(error) => return Err(error),
+		}
+		let event_key = Self::unverified_event_key(event_id);
+		if self.quarantine_marker_present(&event_key) {
+			self.db.quarantine.remove(&event_key);
+			changed = true;
+		}
+		Ok(changed)
+	}
+
+	/// Mark a room's current state as provisional. The value records which root
+	/// was kept, but the marker also covers the roots which are later built on it:
+	/// a new event does not make up for the history missing below it.
+	///
+	/// It also records the last event in the timeline and how deep the room was,
+	/// see [`Self::is_after_provisional_state`]. Those stay as they are if the room
+	/// is already marked, since it has been in use from then on.
+	pub(crate) fn mark_room_state_provisional(
+		&self,
+		room_id: &RoomId,
+		root_handle: &rezzy::hamt::RootHandle,
+		last: PduCount,
+		depth: u64,
+	) -> Result<()> {
+		let (last, depth) = self
+			.provisional_since(room_id)?
+			.unwrap_or_else(|| (last.into_signed(), depth));
+		let mut data = root_handle_to_bytes(root_handle);
+		data.extend_from_slice(&last.to_be_bytes());
+		data.extend_from_slice(&depth.to_be_bytes());
+		self.db
+			.quarantine
+			.insert(&Self::provisional_room_key(room_id), &data);
+		Ok(())
+	}
+
+	/// The last position and the depth at which a room's state became provisional.
+	fn provisional_since(&self, room_id: &RoomId) -> Result<Option<(i64, u64)>> {
+		let data = match self
+			.db
+			.quarantine
+			.get_blocking(&Self::provisional_room_key(room_id))
+		{
+			| Ok(data) => data,
+			| Err(error) if error.is_not_found() => return Ok(None),
+			| Err(error) => return Err(error),
+		};
+		let Some((last, depth)) = data
+			.get(ROOT_HANDLE_LEN..)
+			.and_then(|since| since.split_first_chunk::<8>())
+			.and_then(|(last, depth)| Some((last, depth.first_chunk::<8>()?)))
+		else {
+			return Ok(None);
+		};
+
+		Ok(Some((i64::from_be_bytes(*last), u64::from_be_bytes(*depth))))
+	}
+
+	/// Whether an event was received as it was sent, after the room's state became
+	/// provisional. Who can see it is then up to who is in the room now, and not a
+	/// matter of history. An older event which only arrived later does not count.
+	pub(crate) async fn is_after_provisional_state(
+		&self,
+		room_id: &RoomId,
+		event: &PduEvent,
+	) -> bool {
+		let Ok(Some((last, depth))) = self.provisional_since(room_id) else {
+			return false;
+		};
+
+		event.depth >= depth
+			&& matches!(
+				self.services.timeline.get_pdu_count(&event.event_id).await,
+				Ok(count @ PduCount::Normal(_)) if count.into_signed() > last
+			)
+	}
+
+	pub(crate) fn clear_room_state_provisional(&self, room_id: &RoomId) {
+		self.db
+			.quarantine
+			.remove(&Self::provisional_room_key(room_id));
+	}
+
+	pub(crate) fn is_room_state_provisional(&self, room_id: &RoomId) -> bool {
+		self.quarantine_marker_present(&Self::provisional_room_key(room_id))
+	}
+
 	pub(crate) fn clear_state_association_quarantine(&self, event_id: &EventId) -> Result<()> {
 		self.db
 			.quarantine
@@ -358,10 +606,12 @@ impl Service {
 	}
 
 	pub(crate) fn is_state_association_verified(&self, event_id: &EventId) -> bool {
-		self.db
-			.quarantine
-			.get_blocking(&Self::verified_event_key(event_id))
-			.is_ok()
+		!self.is_state_association_unverified(event_id)
+			&& self
+				.db
+				.quarantine
+				.get_blocking(&Self::verified_event_key(event_id))
+				.is_ok()
 	}
 
 	fn verified_event_key(event_id: &EventId) -> Vec<u8> {
@@ -1312,6 +1562,32 @@ impl Service {
 		root_handle_from_bytes(&data)
 	}
 
+	/// The room's state root as it is stored, or `None` if there is none or it was
+	/// written in another format. Fails if the database cannot be read.
+	pub(crate) async fn stored_room_root(
+		&self,
+		room_id: &RoomId,
+	) -> Result<Option<rezzy::hamt::RootHandle>> {
+		let root = match self
+			.services
+			.state_hamt
+			.store
+			.root_for_room(room_id.as_bytes())?
+		{
+			| Some(data) => root_handle_from_bytes(&data),
+			| None => match self.db.roomid_roothandle.get(room_id).await {
+				| Ok(data) => root_handle_from_bytes(&data),
+				| Err(error) if error.is_not_found() => return Ok(None),
+				| Err(error) => return Err(error),
+			},
+		};
+
+		Ok(root.ok().filter(|root| {
+			root.codec_version == rezzy::hamt::HAMT_CODEC_VERSION
+				&& root.routing_version == rezzy::hamt::HAMT_ROUTING_VERSION
+		}))
+	}
+
 	/// Returns the room's version, falling back from direct lookup to the create
 	/// event in current state and then outliers. Fallback versions are persisted.
 	/// Lookup failures are ignored while searching; persistence errors propagate.
@@ -1363,6 +1639,9 @@ impl Service {
 	) -> Result<rezzy::hamt::RootHandle> {
 		if self.is_short_event_association_quarantined(shorteventid) {
 			return Err(err!(Request(Forbidden("Event state association is quarantined"))));
+		}
+		if self.is_short_event_association_unverified(shorteventid) {
+			return Err(err!(Request(Forbidden("Event state association is unverified"))));
 		}
 		self.get_roothandle_raw(shorteventid).await
 	}
@@ -1431,6 +1710,27 @@ impl Service {
 			.persist_node_recursive_deferred(room_id.as_bytes(), root_node)?;
 		self.persist_root_lattice(&root_handle, lattice, base, deltas);
 		Ok((root_handle, nodes))
+	}
+
+	/// Publish a current state recovered from the legacy near-term state maps.
+	/// It is only ever current state, never historical authorization evidence.
+	///
+	/// The provisional marker is written before the root replaces the current
+	/// one, so a crash between the two leaves the room untrusted rather than
+	/// exposing the recovered root as verified current state.
+	pub(crate) fn publish_legacy_provisional_state(
+		&self,
+		room_id: &RoomId,
+		entries: Vec<(rooms::state_hamt::StateHamtKey, rooms::state_hamt::StateHamtValue)>,
+		lattice: &rezzy::incremental::LtHash,
+		last: PduCount,
+		depth: u64,
+	) -> Result<rezzy::hamt::RootHandle> {
+		let (root_handle, nodes) =
+			self.persist_repaired_hamt_root(room_id, entries, lattice, None, &[])?;
+		self.mark_room_state_provisional(room_id, &root_handle, last, depth)?;
+		self.publish_room_state_hamt_with_nodes(room_id, &root_handle, &nodes)?;
+		Ok(root_handle)
 	}
 
 	/// Publish a repaired per-event root and its staged nodes/lattice record
@@ -1645,6 +1945,21 @@ impl Service {
 			.keys_prefix(&prefix)
 			.map_ok(|(_, event_id): (Ignore, OwnedEventId)| event_id)
 			.ignore_err()
+	}
+
+	/// The room's forward extremities, or an error if they cannot all be read.
+	pub(crate) async fn try_get_forward_extremities(
+		&self,
+		room_id: &RoomId,
+	) -> Result<Vec<OwnedEventId>> {
+		let prefix = (room_id, Interfix);
+
+		self.db
+			.roomid_pduleaves
+			.keys_prefix(&prefix)
+			.map_ok(|(_, event_id): (Ignore, OwnedEventId)| event_id)
+			.try_collect()
+			.await
 	}
 
 	/// Returns true if the given event_id is a current forward extremity

@@ -151,6 +151,15 @@ where
 		{
 			self.services
 				.state
+				.withhold_provisional_state(
+					room_id,
+					pdu.event_id(),
+					Some(root_handle),
+					advance_current_state || crate::rooms::state::is_state_event(pdu),
+				)
+				.await?;
+			self.services
+				.state
 				.set_event_roothandle_with_nodes(
 					room_id,
 					pdu.event_id(),
@@ -548,6 +557,16 @@ where
 			.state_partial
 			.mark_pending_event(room_id, pdu.event_id());
 	}
+
+	self.services
+		.state
+		.withhold_provisional_state(
+			room_id,
+			pdu.event_id(),
+			state_root_handle.as_ref(),
+			advance_current_state || crate::rooms::state::is_state_event(pdu),
+		)
+		.await?;
 
 	// Must stay after the timeline row is inserted and its count published: this
 	// applies the membership change and wakes sync, which has to find the PDU.

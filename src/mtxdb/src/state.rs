@@ -133,6 +133,10 @@ impl StateAdapter {
 		tx.commit()
 	}
 
+	/// Wait until everything written so far is durable. Commits are grouped, so
+	/// that is not the case as soon as they return.
+	pub fn sync(&self) -> Result<(), StorageError> { self.store.sync_and_wait(self.shard) }
+
 	/// Read HAMT nodes by their full 32-byte structural hashes.
 	///
 	/// Internally truncates to 16-byte node IDs. Callers should verify the

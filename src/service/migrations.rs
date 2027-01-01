@@ -27,7 +27,7 @@ use slipstream::{
 	sswire::Raw,
 };
 
-use crate::{Services, media};
+use crate::{Services, media, rooms::timeline::StateRebuildStatus};
 
 /// The current schema version.
 /// - If database is opened at greater version we reject with error. The
@@ -2885,7 +2885,8 @@ async fn db_lt_22(services: &Services) -> Result<()> {
 /// cutover, which lets the export omit it and keeps the migrated redb small.
 ///
 /// A room that fails to rebuild fails the migration: the database version is not
-/// advanced, so the next start retries it.
+/// advanced, so the next start retries it. Missing history is not a failure,
+/// because starting again cannot supply it: see [`RebuildTotals`].
 pub(crate) async fn db_lt_23(services: &Services) -> Result<()> {
 	rebuild_all_room_states(services, 23).await?;
 	services.globals.db.bump_database_version(23);
@@ -2899,16 +2900,38 @@ async fn db_lt_29(services: &Services) -> Result<()> {
 	Ok(())
 }
 
-async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()> {
+/// What a migration made of the rooms it rebuilt. A room counts as completed
+/// only if its current state was replayed from verified history.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RebuildTotals {
+	pub(crate) completed: usize,
+	/// Rooms which keep their earlier current state, marked as provisional.
+	pub(crate) provisional: usize,
+	/// Rooms without a usable current state.
+	pub(crate) incomplete: usize,
+	/// Rooms without timeline events.
+	pub(crate) skipped: usize,
+	pub(crate) verified_events: usize,
+	pub(crate) unverified_events: usize,
+	pub(crate) unreadable_events: usize,
+}
+
+pub(crate) async fn rebuild_all_room_states(
+	services: &Services,
+	version: u64,
+) -> Result<RebuildTotals> {
 	info!("Running v{version} migration (rebuilding room state HAMTs from the timeline)...");
 
+	let mut totals = RebuildTotals::default();
 	let mut failed = Vec::new();
 	let mut room_stream = services.rooms.metadata.iter_ids();
 	while let Some(room_id) = room_stream.next().await {
-		let mut rebuilt = false;
 		// Only a room with no timeline rows is skipped. A `NotFound` from reading
 		// one that has rows means an event body is missing, which is a failure.
 		if !services.rooms.metadata.exists(&room_id).await {
+			totals.skipped = totals.skipped.saturating_add(1);
+			// It is not blocked: a pending invite looks like this too, and the
+			// block would refuse the join which brings the room's state.
 			debug_warn!(
 				"Skipping room {room_id} in v{version} migration: no timeline events (room may \
 				 be incomplete)"
@@ -2917,14 +2940,38 @@ async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()
 			error!("Failed to read the timeline for room {room_id} in v{version} migration: {e}");
 			services.rooms.state.mark_state_rebuild_pending(&room_id);
 			failed.push(room_id.clone());
-		} else if let Err(e) = services.rooms.timeline.rebuild_state(&room_id).await {
-			error!(
-				"Failed to rebuild state HAMTs for room {room_id} in v{version} migration: {e}"
-			);
-			services.rooms.state.mark_state_rebuild_pending(&room_id);
-			failed.push(room_id.clone());
 		} else {
-			rebuilt = true;
+			match services.rooms.timeline.rebuild_state_report(&room_id).await {
+				| Ok(report) => {
+					let count = match report.status {
+						| StateRebuildStatus::Completed => &mut totals.completed,
+						| StateRebuildStatus::ProvisionallyRecovered => &mut totals.provisional,
+						| StateRebuildStatus::Incomplete => &mut totals.incomplete,
+					};
+					*count = count.saturating_add(1);
+					totals.verified_events =
+						totals.verified_events.saturating_add(report.verified);
+					totals.unverified_events =
+						totals.unverified_events.saturating_add(report.unverified);
+					totals.unreadable_events =
+						totals.unreadable_events.saturating_add(report.unreadable);
+					if report.status != StateRebuildStatus::Completed {
+						warn!(
+							"Room {room_id} was not rebuilt in v{version}, because its latest \
+							 events depend on missing history: {:?}",
+							report.status
+						);
+					}
+				},
+				| Err(e) => {
+					error!(
+						"Failed to rebuild state HAMTs for room {room_id} in v{version} \
+						 migration: {e}"
+					);
+					services.rooms.state.mark_state_rebuild_pending(&room_id);
+					failed.push(room_id.clone());
+				},
+			}
 		}
 
 		// Reconcile against whatever state root is current, including rooms
@@ -2949,14 +2996,19 @@ async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()
 				.reconcile_membership(&room_id)
 				.await;
 		}
-
-		if !rebuilt {
-			debug_warn!(
-				"Room {room_id} was not rebuilt in v{version}; membership was reconciled only \
-				 if a state root was available"
-			);
-		}
 	}
+
+	info!(
+		completed = totals.completed,
+		provisional = totals.provisional,
+		incomplete = totals.incomplete,
+		skipped = totals.skipped,
+		failed = failed.len(),
+		verified_events = totals.verified_events,
+		unverified_events = totals.unverified_events,
+		unreadable_events = totals.unreadable_events,
+		"v{version} migration: room state rebuild finished"
+	);
 
 	if !failed.is_empty() {
 		return Err!(Database(
@@ -2966,7 +3018,7 @@ async fn rebuild_all_room_states(services: &Services, version: u64) -> Result<()
 		));
 	}
 
-	Ok(())
+	Ok(totals)
 }
 
 /// Drop the legacy `shortstatehash` state table data once the HAMT cutover
