@@ -2,16 +2,14 @@ use std::{
 	cmp,
 	collections::{BTreeMap, HashMap},
 	future::ready,
+	sync::Arc,
 };
 
 use conduwuit::{
 	Err, Event, Pdu, Result, debug, debug_info, debug_warn, err, error, info,
 	result::NotFound,
 	trace,
-	utils::{
-		IterStream, ReadyExt,
-		stream::{TryExpect, TryIgnore},
-	},
+	utils::{IterStream, ReadyExt, stream::TryExpect},
 	warn,
 };
 use database::{Json, KeyVal};
@@ -242,18 +240,12 @@ async fn migrate(services: &Services) -> Result<()> {
 		);
 	}
 
-	if db["global"]
-		.get(b"fix_bad_double_separator_in_state_cache")
+	// Checks its own marker so a marker read failure is not taken as done.
+	fix_bad_double_separator_in_state_cache(services)
 		.await
-		.is_not_found()
-	{
-		info!("Running migration 'fix_bad_double_separator_in_state_cache'");
-		fix_bad_double_separator_in_state_cache(services)
-			.await
-			.map_err(|e| {
-				err!("Failed to run 'fix_bad_double_separator_in_state_cache' migration: {e}")
-			})?;
-	}
+		.map_err(|e| {
+			err!("Failed to run 'fix_bad_double_separator_in_state_cache' migration: {e}")
+		})?;
 
 	if db["global"]
 		.get(b"retroactively_fix_bad_data_from_roomuserid_joined")
@@ -344,17 +336,10 @@ async fn migrate(services: &Services) -> Result<()> {
 			.map_err(|e| err!("Failed to run 'fix_local_invite_state' migration': {e}"))?;
 	}
 
-	let ssot_needs_run = db["global"]
-		.get(MIGRATE_EVENT_STORE_TO_SSOT_MARKER)
+	// Checks its own marker so a marker read failure is not taken as done.
+	migrate_event_store_to_ssot(services)
 		.await
-		.is_not_found();
-
-	if ssot_needs_run {
-		info!("Running migration 'migrate_event_store_to_ssot'");
-		migrate_event_store_to_ssot(services)
-			.await
-			.map_err(|e| err!("Failed to run 'migrate_event_store_to_ssot': {e}"))?;
-	}
+		.map_err(|e| err!("Failed to run 'migrate_event_store_to_ssot': {e}"))?;
 
 	if db["global"]
 		.get(MIGRATE_READ_RECEIPTS_TO_SSOT_MARKER)
@@ -435,27 +420,15 @@ async fn migrate(services: &Services) -> Result<()> {
 	// migrations below may safely deserialize it with `EventMetadata`. Do not
 	// move `db_lt_21` back below them: it would then run after rows have been
 	// read and rewritten using the wrong layout.
-	if db["global"]
-		.get(POPULATE_TOPOLOGICAL_INDEX_MARKER)
+	// Checks its own marker so a marker read failure is not taken as done.
+	populate_topological_index(services)
 		.await
-		.is_not_found()
-	{
-		info!("Running migration 'populate_topological_index'");
-		populate_topological_index(services)
-			.await
-			.map_err(|e| err!("Failed to run 'populate_topological_index': {e}"))?;
-	}
+		.map_err(|e| err!("Failed to run 'populate_topological_index': {e}"))?;
 
-	if db["global"]
-		.get(POPULATE_PDU_COUNT_IN_METADATA_MARKER)
+	// Checks its own marker so a marker read failure is not taken as done.
+	populate_pdu_count_in_metadata(services)
 		.await
-		.is_not_found()
-	{
-		info!("Running migration 'populate_pdu_count_in_metadata'");
-		populate_pdu_count_in_metadata(services)
-			.await
-			.map_err(|e| err!("Failed to run 'populate_pdu_count_in_metadata': {e}"))?;
-	}
+		.map_err(|e| err!("Failed to run 'populate_pdu_count_in_metadata': {e}"))?;
 
 	// MSC4511 augmented-HAMT migrations, renumbered to follow the v19-v21
 	// sequence above so the two branches' migration sets remain a single
@@ -831,33 +804,42 @@ async fn migrate_private_read_receipts(services: &Services) -> Result<()> {
 }
 
 const MIGRATE_EVENT_STORE_TO_SSOT_MARKER: &[u8] = b"migrate_event_store_to_ssot";
-async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
-	info!(
-		"Starting event store SSOT migration (pduid_pdu + eventid_outlierpdu -> eventid_pdu + \
-		 room_pducount_eventid)..."
-	);
 
-	let db = &services.db;
-	let eventid_pdu = db.deprecated("eventid_pdu")?.clone();
-	let room_pducount_eventid = db["room_pducount_eventid"].clone();
-	let eventid_metadata = db["eventid_metadata"].clone();
-	let eventid_rejections = db.deprecated("eventid_rejections")?.clone();
-	let eventid_softfailed = db.deprecated("eventid_softfailed")?.clone();
-	let roomid_topologicalorder_pducount = db["roomid_topologicalorder_pducount"].clone();
+struct EventStoreMigration {
+	eventid_pdu: Arc<database::Map>,
+	room_pducount_eventid: Arc<database::Map>,
+	eventid_metadata: Arc<database::Map>,
+	eventid_rejections: Arc<database::Map>,
+	eventid_softfailed: Arc<database::Map>,
+	roomid_topologicalorder_pducount: Arc<database::Map>,
+	timeline_event_ids: std::collections::HashSet<Vec<u8>>,
+	depth_cache: HashMap<Vec<u8>, u64>,
+	total: usize,
+	timeline: usize,
+	outliers: usize,
+}
 
-	let cork = db.cork_and_sync();
-
-	let mut total: usize = 0;
-	let mut timeline: usize = 0;
-	let mut outliers: usize = 0;
-	let mut skipped: usize = 0;
-	let mut timeline_event_ids: std::collections::HashSet<Vec<u8>> =
-		std::collections::HashSet::new();
-	let mut depth_cache: HashMap<Vec<u8>, u64> = HashMap::new();
+impl EventStoreMigration {
+	fn new(services: &Services) -> Result<Self> {
+		let db = &services.db;
+		Ok(Self {
+			eventid_pdu: db.deprecated("eventid_pdu")?.clone(),
+			room_pducount_eventid: db["room_pducount_eventid"].clone(),
+			eventid_metadata: db["eventid_metadata"].clone(),
+			eventid_rejections: db.deprecated("eventid_rejections")?.clone(),
+			eventid_softfailed: db.deprecated("eventid_softfailed")?.clone(),
+			roomid_topologicalorder_pducount: db["roomid_topologicalorder_pducount"].clone(),
+			timeline_event_ids: std::collections::HashSet::new(),
+			depth_cache: HashMap::new(),
+			total: 0,
+			timeline: 0,
+			outliers: 0,
+		})
+	}
 
 	// When this migration rewrites an `eventid_metadata` row it may be
-	// clobbering a pre-v21 row that still carries the legacy single-slot
-	// `EventStatus` verdict (v20 layout). `db_lt_21` later folds those verdicts
+	// clobbering a pre-v21 row that still carries a legacy verdict layout
+	// (v18/v19 boolean flags or the v20 `EventStatus` enum). `db_lt_21` later folds those verdicts
 	// out of `EventMetadata`, but it runs *after* this SSOT migration on the
 	// same startup, so once we strip the `status` field here there is nothing
 	// left for `db_lt_21` to fold. Preserve any legacy verdict into the
@@ -867,50 +849,112 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 	// proceeding to overwrite it) is the only way to guarantee the verdict is
 	// not lost. Only `NotFound` means there is genuinely no legacy row to
 	// preserve.
-	let fold_legacy_status = |event_id_bytes: &[u8]| -> Result<()> {
-		let existing_bytes = match eventid_metadata.get_blocking(event_id_bytes) {
+	fn save_verdict(
+		map: &database::Map,
+		table: &str,
+		event_id_bytes: &[u8],
+		code: u8,
+	) -> Result<()> {
+		match map.get_blocking(event_id_bytes) {
+			| Ok(_) => Ok(()),
+			| Err(e) if e.is_not_found() => {
+				map.insert(event_id_bytes, [code]);
+				Ok(())
+			},
+			| Err(e) => Err(err!(Database(
+				"Failed to read {table} while preserving verdict for event {:?}: {e}",
+				String::from_utf8_lossy(event_id_bytes),
+			))),
+		}
+	}
+
+	fn fold_legacy_status(&self, event_id_bytes: &[u8]) -> Result<()> {
+		let existing_bytes = match self.eventid_metadata.get_blocking(event_id_bytes) {
 			| Ok(bytes) => bytes,
 			| Err(e) if e.is_not_found() => return Ok(()),
 			| Err(e) => {
 				return Err(err!(
 					"Failed reading eventid_metadata while preserving legacy verdict for event \
 					 {:?}: {e}",
-					event_id_bytes.len(),
+					String::from_utf8_lossy(event_id_bytes),
 				));
 			},
 		};
-		let Ok(legacy) = bincode::deserialize::<EventMetadataV20>(&existing_bytes) else {
-			return Ok(());
+		let legacy = decode_event_metadata_for_v21(&existing_bytes).map_err(|error| {
+			err!(Database(
+				"Failed decoding eventid_metadata while preserving legacy verdict for event \
+				 {:?}: {error}",
+				String::from_utf8_lossy(event_id_bytes),
+			))
+		})?;
+		let (rejected, soft_failed) = match legacy {
+			| LegacyEventMetadata::V18(legacy) => (
+				legacy
+					.rejected
+					.then_some(crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8()),
+				legacy
+					.soft_failed
+					.then_some(crate::rooms::pdu_metadata::SoftFailCode::Unknown.to_u8()),
+			),
+			| LegacyEventMetadata::V19Short(legacy) => (
+				legacy
+					.rejected
+					.then_some(crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8()),
+				legacy
+					.soft_failed
+					.then_some(crate::rooms::pdu_metadata::SoftFailCode::Unknown.to_u8()),
+			),
+			| LegacyEventMetadata::V19(legacy) => (
+				legacy
+					.rejected
+					.then_some(crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8()),
+				legacy
+					.soft_failed
+					.then_some(crate::rooms::pdu_metadata::SoftFailCode::Unknown.to_u8()),
+			),
+			| LegacyEventMetadata::V20(legacy) => match &legacy.status {
+				| EventStatusV20::Rejected(code) => (Some(code.to_u8()), None),
+				| EventStatusV20::SoftFailed(code) => (None, Some(code.to_u8())),
+				| EventStatusV20::Pending | EventStatusV20::Accepted => (None, None),
+			},
+			| LegacyEventMetadata::Current => (None, None),
 		};
-		if let EventStatusV20::Rejected(code) = &legacy.status {
-			if eventid_rejections
-				.get_blocking(event_id_bytes)
-				.is_not_found()
-			{
-				eventid_rejections.insert(event_id_bytes, [code.to_u8()]);
-			}
-		} else if let EventStatusV20::SoftFailed(code) = &legacy.status {
-			if eventid_softfailed
-				.get_blocking(event_id_bytes)
-				.is_not_found()
-			{
-				eventid_softfailed.insert(event_id_bytes, [code.to_u8()]);
-			}
+		if let Some(code) = rejected {
+			Self::save_verdict(
+				&self.eventid_rejections,
+				"eventid_rejections",
+				event_id_bytes,
+				code,
+			)?;
+		}
+		if let Some(code) = soft_failed {
+			Self::save_verdict(
+				&self.eventid_softfailed,
+				"eventid_softfailed",
+				event_id_bytes,
+				code,
+			)?;
 		}
 		Ok(())
-	};
+	}
 
 	// Phase 1: Migrate timeline events from pduid_pdu (pdu_id -> PDU JSON)
-	if let Ok(pduid_pdu) = database::Map::open(&db.db, "pduid_pdu") {
+	async fn migrate_timeline<S>(&mut self, stream: S) -> Result<()>
+	where
+		S: Stream<Item = Result<KeyVal<'static>>> + Send,
+	{
 		info!("Phase 1: Migrating timeline events from pduid_pdu...");
-		let stream = pduid_pdu.raw_stream();
 		pin_mut!(stream);
 
-		while let Some(Ok((pdu_id_bytes, pdu_json_bytes))) = stream.next().await {
-			let Ok(pdu) = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes) else {
-				skipped = skipped.saturating_add(1);
-				continue;
-			};
+		while let Some(row) = stream.next().await {
+			let (pdu_id_bytes, pdu_json_bytes) = row.map_err(|e| {
+				err!(Database("Failed to scan pduid_pdu during event-store migration: {e}"))
+			})?;
+			let pdu = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes).map_err(
+				|e| {
+					err!(Database("Failed to decode pduid_pdu during event-store migration: {e}"))
+				},
+			)?;
 
 			let event_id_bytes = pdu.event_id.as_bytes();
 			let mut shortroomid = [0_u8; 8];
@@ -926,20 +970,22 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 			let unsigned_pdu_count = i64::from_be_bytes(count_bytes).unsigned_abs();
 
 			// eventid_pdu: event_id -> PDU JSON
-			eventid_pdu.insert(event_id_bytes, pdu_json_bytes);
+			self.eventid_pdu.insert(event_id_bytes, pdu_json_bytes);
 
 			// room_pducount_eventid: pdu_id -> event_id
-			room_pducount_eventid.insert(&pdu_id_bytes, event_id_bytes);
+			self.room_pducount_eventid
+				.insert(&pdu_id_bytes, event_id_bytes);
 
 			// eventid_metadata with topological depth
 			let mut max_depth: u64 = 0;
 			for prev_id in pdu.prev_events() {
-				if let Some(&d) = depth_cache.get(prev_id.as_bytes()) {
+				if let Some(&d) = self.depth_cache.get(prev_id.as_bytes()) {
 					max_depth = max_depth.max(d);
 				}
 			}
 			let deprecated_local_topo_depth = max_depth.saturating_add(1);
-			depth_cache.insert(event_id_bytes.to_vec(), deprecated_local_topo_depth);
+			self.depth_cache
+				.insert(event_id_bytes.to_vec(), deprecated_local_topo_depth);
 
 			let metadata = crate::rooms::timeline::EventMetadata {
 				short_room_id: u64::from_be_bytes(shortroomid),
@@ -952,17 +998,16 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 				pdu_count: Some(unsigned_pdu_count),
 			};
 			if let Ok(metadata_bytes) = bincode::serialize(&metadata) {
-				fold_legacy_status(event_id_bytes)?;
-				eventid_metadata.insert(event_id_bytes, metadata_bytes);
+				self.fold_legacy_status(event_id_bytes)?;
+				self.eventid_metadata.insert(event_id_bytes, metadata_bytes);
 			}
-			if pdu.rejected()
-				&& eventid_rejections
-					.get_blocking(event_id_bytes)
-					.is_not_found()
-			{
-				eventid_rejections.insert(event_id_bytes, [
+			if pdu.rejected() {
+				Self::save_verdict(
+					&self.eventid_rejections,
+					"eventid_rejections",
+					event_id_bytes,
 					crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8(),
-				]);
+				)?;
 			}
 
 			// roomid_topologicalorder_pducount
@@ -970,34 +1015,46 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 			topo_key.extend_from_slice(&shortroomid);
 			topo_key.extend_from_slice(&deprecated_local_topo_depth.to_be_bytes());
 			topo_key.extend_from_slice(&count_bytes);
-			roomid_topologicalorder_pducount.insert(&topo_key, event_id_bytes);
+			self.roomid_topologicalorder_pducount
+				.insert(&topo_key, event_id_bytes);
 
-			timeline_event_ids.insert(event_id_bytes.to_vec());
-			timeline = timeline.saturating_add(1);
-			total = total.saturating_add(1);
-			if total.is_multiple_of(10000) {
-				info!("Phase 1: Migrated {timeline} timeline PDUs...");
+			self.timeline_event_ids.insert(event_id_bytes.to_vec());
+			self.timeline = self.timeline.saturating_add(1);
+			self.total = self.total.saturating_add(1);
+			if self.total.is_multiple_of(10000) {
+				info!("Phase 1: Migrated {} timeline PDUs...", self.timeline);
 			}
 		}
-		info!("Phase 1 complete: {timeline} timeline PDUs migrated.");
+		info!("Phase 1 complete: {} timeline PDUs migrated.", self.timeline);
+		Ok(())
 	}
 
 	// Phase 2: Migrate outliers from eventid_outlierpdu (event_id -> PDU JSON)
-	if let Ok(eventid_outlierpdu) = database::Map::open(&db.db, "eventid_outlierpdu") {
+	async fn migrate_outliers<S>(&mut self, stream: S) -> Result<()>
+	where
+		S: Stream<Item = Result<KeyVal<'static>>> + Send,
+	{
 		info!("Phase 2: Migrating outlier events from eventid_outlierpdu...");
-		let stream = eventid_outlierpdu.raw_stream();
 		pin_mut!(stream);
 
-		while let Some(Ok((event_id_bytes, pdu_json_bytes))) = stream.next().await {
-			let Ok(pdu) = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes) else {
-				skipped = skipped.saturating_add(1);
-				continue;
-			};
+		while let Some(row) = stream.next().await {
+			let (event_id_bytes, pdu_json_bytes) = row.map_err(|e| {
+				err!(Database(
+					"Failed to scan eventid_outlierpdu during event-store migration: {e}"
+				))
+			})?;
+			let pdu = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes).map_err(
+				|e| {
+					err!(Database(
+						"Failed to decode eventid_outlierpdu during event-store migration: {e}"
+					))
+				},
+			)?;
 
 			// Only write if Phase 1 didn't already handle this event
 			// (preserves authoritative timeline PDU data and is_outlier: false)
-			if !timeline_event_ids.contains(event_id_bytes) {
-				eventid_pdu.insert(event_id_bytes, pdu_json_bytes);
+			if !self.timeline_event_ids.contains(event_id_bytes) {
+				self.eventid_pdu.insert(event_id_bytes, pdu_json_bytes);
 
 				let metadata = crate::rooms::timeline::EventMetadata {
 					short_room_id: 0,
@@ -1010,29 +1067,56 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 					pdu_count: None,
 				};
 				if let Ok(metadata_bytes) = bincode::serialize(&metadata) {
-					fold_legacy_status(event_id_bytes)?;
-					eventid_metadata.insert(event_id_bytes, metadata_bytes);
+					self.fold_legacy_status(event_id_bytes)?;
+					self.eventid_metadata.insert(event_id_bytes, metadata_bytes);
 				}
-				if pdu.rejected()
-					&& eventid_rejections
-						.get_blocking(event_id_bytes)
-						.is_not_found()
-				{
-					eventid_rejections.insert(event_id_bytes, [
+				if pdu.rejected() {
+					Self::save_verdict(
+						&self.eventid_rejections,
+						"eventid_rejections",
+						event_id_bytes,
 						crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8(),
-					]);
+					)?;
 				}
 			}
 
-			outliers = outliers.saturating_add(1);
-			total = total.saturating_add(1);
-			if outliers.is_multiple_of(10000) {
-				info!("Phase 2: Migrated {outliers} outlier PDUs...");
+			self.outliers = self.outliers.saturating_add(1);
+			self.total = self.total.saturating_add(1);
+			if self.outliers.is_multiple_of(10000) {
+				info!("Phase 2: Migrated {} outlier PDUs...", self.outliers);
 			}
 		}
-		info!("Phase 2 complete: {outliers} outlier PDUs migrated.");
+		info!("Phase 2 complete: {} outlier PDUs migrated.", self.outliers);
+		Ok(())
+	}
+}
+
+async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
+	info!(
+		"Starting event store SSOT migration (pduid_pdu + eventid_outlierpdu -> eventid_pdu + \
+		 room_pducount_eventid)..."
+	);
+
+	let db = &services.db;
+	match db["global"].exists_blocking(MIGRATE_EVENT_STORE_TO_SSOT_MARKER) {
+		| Ok(()) => return Ok(()),
+		| Err(e) if e.is_not_found() => {},
+		| Err(e) => return Err(e),
 	}
 
+	let cork = db.cork_and_sync();
+	let pduid_pdu = database::Map::open(&db.db, "pduid_pdu")?;
+	let mut migration = EventStoreMigration::new(services)?;
+	migration.migrate_timeline(pduid_pdu.raw_stream()).await?;
+
+	let eventid_outlierpdu = database::Map::open(&db.db, "eventid_outlierpdu")?;
+	migration
+		.migrate_outliers(eventid_outlierpdu.raw_stream())
+		.await?;
+
+	let total = migration.total;
+	let timeline = migration.timeline;
+	let outliers = migration.outliers;
 	if total == 0 {
 		info!("No legacy PDU data found; skipping SSOT migration.");
 	}
@@ -1040,10 +1124,18 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 	drop(cork);
 	info!(
 		"Successfully migrated {total} PDUs to SSOT event store ({timeline} timeline, \
-		 {outliers} outliers, {skipped} skipped)."
+		 {outliers} outliers)."
 	);
 
-	db["global"].insert(MIGRATE_EVENT_STORE_TO_SSOT_MARKER, []);
+	// Keep the completion marker and the topological rebuild request atomic.
+	let mut marker_batch = database::Batch::new();
+	db["global"].batch_put(&mut marker_batch, MIGRATE_EVENT_STORE_TO_SSOT_MARKER, b"");
+	if timeline > 0 {
+		db["global"].batch_delete(&mut marker_batch, POPULATE_TOPOLOGICAL_INDEX_MARKER);
+	}
+	db["global"]
+		.try_apply_batch(marker_batch)
+		.map_err(|e| err!(Database("Failed to commit event-store migration markers: {e}")))?;
 
 	// Phase 1 above writes `roomid_topologicalorder_pducount` entries using an
 	// ad-hoc key layout (shortroomid ++ raw depth ++ raw count bytes), not the
@@ -1054,9 +1146,6 @@ async fn migrate_event_store_to_ssot(services: &Services) -> Result<()> {
 	// actually wrote timeline entries that require that rebuild. If no legacy
 	// timeline PDUs were migrated (`timeline == 0`), clearing the marker would
 	// force a full rebuild on every boot whenever `eventid_pdu` stays empty.
-	if timeline > 0 {
-		db["global"].remove(POPULATE_TOPOLOGICAL_INDEX_MARKER);
-	}
 	db.db.sort()?;
 	Ok(())
 }
@@ -1161,36 +1250,54 @@ async fn populate_shortprevevents(services: &Services) -> Result<()> {
 	Ok(())
 }
 
-async fn populate_topological_index(services: &Services) -> Result<()> {
+async fn clear_topological_index_rows<S>(
+	roomid_topologicalorder_pducount: &database::Map,
+	stream: S,
+) -> Result<usize>
+where
+	S: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
 	const BATCH_SIZE: usize = 10_000;
-
-	info!("Starting migration to populate roomid_topologicalorder_pducount...");
-	let db = &services.db;
-	let room_pducount_eventid = db["room_pducount_eventid"].clone();
-	let eventid_metadata = db["eventid_metadata"].clone();
-
-	let roomid_topologicalorder_pducount = db["roomid_topologicalorder_pducount"].clone();
-	let cork = db.cork_and_sync();
-
-	// First, completely clear the old broken index (the byte encoding has changed).
-	let clear_stream = roomid_topologicalorder_pducount.raw_stream();
-	pin_mut!(clear_stream);
+	pin_mut!(stream);
 	let mut cleared: usize = 0;
 	let mut clear_batch = database::Batch::new();
-	while let Some(Ok((key, _))) = clear_stream.next().await {
-		roomid_topologicalorder_pducount.batch_delete(&mut clear_batch, &key);
+	while let Some(row) = stream.next().await {
+		let (key, _) = row.map_err(|e| {
+			err!(Database(
+				"Failed to scan roomid_topologicalorder_pducount while clearing topological \
+				 index: {e}"
+			))
+		})?;
+		roomid_topologicalorder_pducount.batch_delete(&mut clear_batch, key);
 		cleared = cleared.saturating_add(1);
 		if cleared.is_multiple_of(BATCH_SIZE) {
-			roomid_topologicalorder_pducount.apply_batch(clear_batch);
-			clear_batch = database::Batch::new();
+			let batch = std::mem::take(&mut clear_batch);
+			roomid_topologicalorder_pducount
+				.try_apply_batch(batch)
+				.map_err(|e| {
+					err!(Database("Failed to commit a topological index clear batch: {e}"))
+				})?;
 		}
 	}
-	roomid_topologicalorder_pducount.apply_batch(clear_batch);
-	info!("Cleared {cleared} old entries from topological index to prepare for rebuild.");
+	roomid_topologicalorder_pducount
+		.try_apply_batch(clear_batch)
+		.map_err(|e| err!(Database("Failed to commit topological index clear batch: {e}")))?;
+	Ok(cleared)
+}
 
-	let stream = room_pducount_eventid.raw_stream();
+async fn rebuild_topological_index_rows<S>(
+	roomid_topologicalorder_pducount: &database::Map,
+	eventid_metadata: &database::Map,
+	stream: S,
+) -> Result<(usize, usize)>
+where
+	S: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
+	const BATCH_SIZE: usize = 10_000;
+
 	pin_mut!(stream);
 	let mut total_migrated: usize = 0;
+	let mut missing_metadata: usize = 0;
 	let mut batch_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
 	let mut write_batch = database::Batch::new();
 
@@ -1202,7 +1309,13 @@ async fn populate_topological_index(services: &Services) -> Result<()> {
 				| Some(Ok((pdu_id_bytes, event_id_bytes))) => {
 					batch_entries.push((pdu_id_bytes.to_vec(), event_id_bytes.to_vec()));
 				},
-				| _ => break,
+				| Some(Err(e)) => {
+					return Err(err!(Database(
+						"Failed to scan room_pducount_eventid while rebuilding topological \
+						 index: {e}"
+					)));
+				},
+				| None => break,
 			}
 		}
 
@@ -1220,14 +1333,29 @@ async fn populate_topological_index(services: &Services) -> Result<()> {
 			.get_batch_blocking(meta_keys.iter().copied())
 			.enumerate()
 		{
-			let Ok(meta_handle) = meta_result else {
-				continue;
+			let meta_handle = match meta_result {
+				| Ok(handle) => handle,
+				| Err(e) if e.is_not_found() => {
+					missing_metadata = missing_metadata.saturating_add(1);
+					continue;
+				},
+				| Err(e) => {
+					return Err(err!(Database(
+						"Failed to read eventid_metadata while rebuilding topological index: {e}"
+					)));
+				},
 			};
 
-			let Ok(mut meta) = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
-			else {
-				continue;
-			};
+			let mut meta = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
+				.map_err(|e| {
+					err!(
+						Database(
+							"Failed to decode eventid_metadata while rebuilding topological \
+							 index 						 for {:?}: {e}",
+							String::from_utf8_lossy(&batch_entries[i].1),
+						)
+					)
+				})?;
 
 			let pdu_id_bytes = &batch_entries[i].0;
 			let mut shortroomid = [0_u8; 8];
@@ -1275,15 +1403,54 @@ async fn populate_topological_index(services: &Services) -> Result<()> {
 
 			total_migrated = total_migrated.saturating_add(1);
 			if total_migrated.is_multiple_of(BATCH_SIZE) {
-				roomid_topologicalorder_pducount.apply_batch(write_batch);
-				write_batch = database::Batch::new();
+				let batch = std::mem::take(&mut write_batch);
+				roomid_topologicalorder_pducount
+					.try_apply_batch(batch)
+					.map_err(|e| {
+						err!(Database("Failed to commit topological index rebuild batch: {e}"))
+					})?;
 				info!("Migrated {} events to topological index...", total_migrated);
 			}
 		}
 	}
-	roomid_topologicalorder_pducount.apply_batch(write_batch);
+	roomid_topologicalorder_pducount
+		.try_apply_batch(write_batch)
+		.map_err(|e| err!(Database("Failed to commit topological index rebuild: {e}")))?;
+	Ok((total_migrated, missing_metadata))
+}
 
-	info!("Successfully populated topological index for {total_migrated} events!");
+async fn populate_topological_index(services: &Services) -> Result<()> {
+	info!("Starting migration to populate roomid_topologicalorder_pducount...");
+	let db = &services.db;
+	match db["global"].exists_blocking(POPULATE_TOPOLOGICAL_INDEX_MARKER) {
+		| Ok(()) => return Ok(()),
+		| Err(e) if e.is_not_found() => {},
+		| Err(e) => return Err(e),
+	}
+	let room_pducount_eventid = db["room_pducount_eventid"].clone();
+	let eventid_metadata = db["eventid_metadata"].clone();
+	let roomid_topologicalorder_pducount = db["roomid_topologicalorder_pducount"].clone();
+	let cork = db.cork_and_sync();
+
+	// First, completely clear the old broken index (the byte encoding has changed).
+	let cleared = clear_topological_index_rows(
+		&roomid_topologicalorder_pducount,
+		roomid_topologicalorder_pducount.raw_stream(),
+	)
+	.await?;
+	info!("Cleared {cleared} old entries from topological index to prepare for rebuild.");
+
+	let (total_migrated, missing_metadata) = rebuild_topological_index_rows(
+		&roomid_topologicalorder_pducount,
+		&eventid_metadata,
+		room_pducount_eventid.raw_stream(),
+	)
+	.await?;
+
+	info!(
+		"Successfully populated topological index for {total_migrated} events \
+		 ({missing_metadata} missing metadata)."
+	);
 	db["global"].insert(POPULATE_TOPOLOGICAL_INDEX_MARKER, []);
 	drop(cork);
 	db.db.sort()?;
@@ -1295,9 +1462,15 @@ const POPULATE_PDU_COUNT_IN_METADATA_MARKER: &[u8] = b"populate_pdu_count_in_met
 async fn populate_pdu_count_in_metadata(services: &Services) -> Result<()> {
 	const BATCH_SIZE: usize = 1000;
 
+	let db = &services.db;
+	match db["global"].exists_blocking(POPULATE_PDU_COUNT_IN_METADATA_MARKER) {
+		| Ok(()) => return Ok(()),
+		| Err(e) if e.is_not_found() => {},
+		| Err(e) => return Err(e),
+	}
+
 	info!("Starting migration to populate pdu_count in EventMetadata from eventid_pduid...");
 
-	let db = &services.db;
 	let eventid_pduid = db["eventid_pduid"].clone();
 	let eventid_metadata = db["eventid_metadata"].clone();
 
@@ -1318,7 +1491,13 @@ async fn populate_pdu_count_in_metadata(services: &Services) -> Result<()> {
 				| Some(Ok((event_id_bytes, pdu_id_bytes))) => {
 					batch_entries.push((event_id_bytes.to_vec(), pdu_id_bytes.to_vec()));
 				},
-				| _ => break,
+				| Some(Err(e)) => {
+					return Err(err!(Database(
+						"Failed to scan eventid_pduid while populating pdu_count in metadata: \
+						 {e}"
+					)));
+				},
+				| None => break,
 			}
 		}
 
@@ -1336,16 +1515,26 @@ async fn populate_pdu_count_in_metadata(services: &Services) -> Result<()> {
 			.get_batch_blocking(meta_keys.iter().copied())
 			.enumerate()
 		{
-			let Ok(meta_handle) = meta_result else {
-				missing_meta = missing_meta.saturating_add(1);
-				continue;
+			let meta_handle = match meta_result {
+				| Ok(handle) => handle,
+				| Err(e) if e.is_not_found() => {
+					missing_meta = missing_meta.saturating_add(1);
+					continue;
+				},
+				| Err(e) => {
+					return Err(err!(Database(
+						"Failed to read eventid_metadata while populating pdu_count: {e}"
+					)));
+				},
 			};
 
-			let Ok(mut meta) = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
-			else {
-				missing_meta = missing_meta.saturating_add(1);
-				continue;
-			};
+			let mut meta = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
+				.map_err(|e| {
+					err!(Database(
+						"Failed to decode eventid_metadata while populating pdu_count for 						 {:?}: {e}",
+						String::from_utf8_lossy(&batch_entries[i].0),
+					))
+				})?;
 
 			if meta.pdu_count.is_some() {
 				skipped = skipped.saturating_add(1);
@@ -1523,45 +1712,68 @@ async fn db_lt_13(services: &Services) -> Result<()> {
 	Ok(())
 }
 
+async fn fix_bad_double_separator_rows<'a, S>(
+	roomuserid_joined: &'a database::Map,
+	stream: S,
+	batch: &mut database::Batch<'a>,
+) -> Result<usize>
+where
+	S: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
+	pin_mut!(stream);
+	let mut iter_count: usize = 0;
+	while let Some(row) = stream.next().await {
+		let (key, value) = row.map_err(|e| {
+			err!(Database("Failed to scan roomuserid_joined while fixing double separators: {e}"))
+		})?;
+		let mut key = key.to_vec();
+		iter_count = iter_count.saturating_add(1);
+		debug_info!(%iter_count);
+		let first_sep_index = key
+			.iter()
+			.position(|&i| i == 0xFF)
+			.expect("found 0xFF delim");
+
+		if key
+			.iter()
+			.get(first_sep_index..=first_sep_index.saturating_add(1))
+			.copied()
+			.collect_vec()
+			== vec![0xFF, 0xFF]
+		{
+			debug_warn!("Found bad key: {key:?}");
+			roomuserid_joined.batch_delete(batch, &key);
+
+			key.remove(first_sep_index);
+			debug_warn!("Fixed key: {key:?}");
+			roomuserid_joined.batch_put(batch, &key, value);
+		}
+	}
+	Ok(iter_count)
+}
+
 async fn fix_bad_double_separator_in_state_cache(services: &Services) -> Result<()> {
+	let db = &services.db;
+	match db["global"].exists_blocking(b"fix_bad_double_separator_in_state_cache") {
+		| Ok(()) => return Ok(()),
+		| Err(e) if e.is_not_found() => {},
+		| Err(e) => return Err(e),
+	}
+
 	info!("Fixing bad double separator in state_cache roomuserid_joined");
 
-	let db = &services.db;
-	let roomuserid_joined = &db["roomuserid_joined"];
+	let roomuserid_joined = db["roomuserid_joined"].clone();
 	let _cork = db.cork_and_sync();
 
-	let mut iter_count: usize = 0;
-	roomuserid_joined
-		.raw_stream()
-		.ignore_err()
-		.ready_for_each(|(key, value)| {
-			let mut key = key.to_vec();
-			iter_count = iter_count.saturating_add(1);
-			debug_info!(%iter_count);
-			let first_sep_index = key
-				.iter()
-				.position(|&i| i == 0xFF)
-				.expect("found 0xFF delim");
-
-			if key
-				.iter()
-				.get(first_sep_index..=first_sep_index.saturating_add(1))
-				.copied()
-				.collect_vec()
-				== vec![0xFF, 0xFF]
-			{
-				debug_warn!("Found bad key: {key:?}");
-				roomuserid_joined.remove(&key);
-
-				key.remove(first_sep_index);
-				debug_warn!("Fixed key: {key:?}");
-				roomuserid_joined.insert(&key, value);
-			}
-		})
-		.await;
+	let mut batch = database::Batch::new();
+	fix_bad_double_separator_rows(&roomuserid_joined, roomuserid_joined.raw_stream(), &mut batch)
+		.await?;
+	db["global"].batch_put(&mut batch, b"fix_bad_double_separator_in_state_cache", b"");
+	roomuserid_joined.try_apply_batch(batch).map_err(|e| {
+		err!(Database("Failed to commit roomuserid_joined double-separator repair: {e}"))
+	})?;
 
 	db.db.sort()?;
-	db["global"].insert(b"fix_bad_double_separator_in_state_cache", []);
 
 	info!("Finished fixing");
 	Ok(())
@@ -3058,6 +3270,344 @@ mod tests {
 			assert!(is_marked(db));
 			assert_eq!(timeline_rows(db), canonical_timeline());
 		}
+	}
+
+	fn marker_present(db: &database::Database, marker: &[u8]) -> bool {
+		match db["global"].exists_blocking(marker) {
+			| Ok(()) => true,
+			| Err(e) if e.is_not_found() => false,
+			| Err(e) => panic!("failed to read marker: {e}"),
+		}
+	}
+
+	fn test_pdu_json(event_id: &str, room_id: &str) -> Vec<u8> {
+		let room_id = RoomId::parse(room_id).unwrap();
+		let event_id = slipstream::EventId::parse(event_id).unwrap();
+		let mut json = slipstream::CanonicalJsonObject::new();
+		json.insert(
+			"room_id".to_owned(),
+			slipstream::CanonicalJsonValue::String(room_id.as_str().to_owned()),
+		);
+		json.insert(
+			"sender".to_owned(),
+			slipstream::CanonicalJsonValue::String("@alice:test.conduwuit.local".to_owned()),
+		);
+		json.insert(
+			"type".to_owned(),
+			slipstream::CanonicalJsonValue::String("m.room.message".to_owned()),
+		);
+		json.insert(
+			"content".to_owned(),
+			slipstream::CanonicalJsonValue::Object(BTreeMap::new()),
+		);
+		json.insert(
+			"origin_server_ts".to_owned(),
+			slipstream::CanonicalJsonValue::Number(1_u64.into()),
+		);
+		json.insert("depth".to_owned(), slipstream::CanonicalJsonValue::Number(1_u64.into()));
+		json.insert("prev_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		json.insert("auth_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		let mut hashes = slipstream::CanonicalJsonObject::new();
+		hashes.insert("sha256".to_owned(), slipstream::CanonicalJsonValue::String(String::new()));
+		json.insert("hashes".to_owned(), slipstream::CanonicalJsonValue::Object(hashes));
+		let pdu = conduwuit::PduEvent::from_id_val(&event_id, json, Some(&room_id)).unwrap();
+		slipstream::codec::to_string(&pdu.to_canonical_object()).into_bytes()
+	}
+
+	#[derive(serde::Serialize)]
+	struct LegacyV18MetadataForTest {
+		short_room_id: u64,
+		is_outlier: bool,
+		origin_server_ts: u64,
+		depth: u64,
+		soft_failed: bool,
+		rejected: bool,
+		redacted_by: Option<String>,
+		short_state_hash: Option<u64>,
+	}
+
+	fn legacy_v18_metadata(soft_failed: bool, rejected: bool) -> Vec<u8> {
+		bincode::serialize(&LegacyV18MetadataForTest {
+			short_room_id: 7,
+			is_outlier: false,
+			origin_server_ts: 1,
+			depth: 1,
+			soft_failed,
+			rejected,
+			redacted_by: None,
+			short_state_hash: None,
+		})
+		.unwrap()
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn event_store_timeline_scan_failure_is_retryable() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let room = "!room:test.conduwuit.local";
+		let event1 = "$timeline1:test.conduwuit.local";
+		let event2 = "$timeline2:test.conduwuit.local";
+		let outlier = "$outlier1:test.conduwuit.local";
+		let body1 = test_pdu_json(event1, room);
+		let body2 = test_pdu_json(event2, room);
+		let outlier_body = test_pdu_json(outlier, room);
+		let pduid_pdu = database::Map::open(&db.db, "pduid_pdu").unwrap();
+		let eventid_outlierpdu = database::Map::open(&db.db, "eventid_outlierpdu").unwrap();
+		pduid_pdu.insert(&old_thread_key(7, 42), &body1);
+		pduid_pdu.insert(&old_thread_key(7, 43), &body2);
+		eventid_outlierpdu.insert(outlier.as_bytes(), &outlier_body);
+
+		let legacy = EventMetadataV20 {
+			short_room_id: 7,
+			is_outlier: false,
+			origin_server_ts: 1,
+			depth: 1,
+			status: EventStatusV20::Rejected(crate::rooms::pdu_metadata::RejectionCode::Unknown),
+			redacted_by: None,
+			short_state_hash: None,
+			deprecated_local_topo_depth: 0,
+			pdu_count: None,
+		};
+		db["eventid_metadata"].insert(event1.as_bytes(), bincode::serialize(&legacy).unwrap());
+		db["eventid_metadata"].insert(event2.as_bytes(), legacy_v18_metadata(true, true));
+
+		let mut migration = EventStoreMigration::new(&services).unwrap();
+		let error = migration
+			.migrate_timeline(failing_scan(&pduid_pdu))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("pduid_pdu"), "{error}");
+		assert!(error.contains("injected read failure"), "{error}");
+		assert!(!marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+		assert!(
+			db.deprecated("eventid_pdu")
+				.unwrap()
+				.exists_blocking(event1.as_bytes())
+				.is_ok(),
+			"the row read before the scan failure should have been copied"
+		);
+
+		migrate_event_store_to_ssot(&services).await.unwrap();
+		assert!(marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+		let eventid_pdu = db.deprecated("eventid_pdu").unwrap();
+		for event_id in [event1, event2, outlier] {
+			assert!(
+				eventid_pdu.exists_blocking(event_id.as_bytes()).is_ok(),
+				"missing migrated event {event_id}"
+			);
+		}
+		let meta = crate::rooms::timeline::EventMetadata::from_bincode(
+			&db["eventid_metadata"]
+				.get_blocking(outlier.as_bytes())
+				.unwrap(),
+		)
+		.unwrap();
+		assert!(meta.is_outlier);
+		let rejections = db.deprecated("eventid_rejections").unwrap();
+		let softfailed = db.deprecated("eventid_softfailed").unwrap();
+		for event_id in [event1, event2] {
+			let verdict = rejections.get_blocking(event_id.as_bytes()).unwrap();
+			assert_eq!(&*verdict, &[crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8()]);
+		}
+		let verdict = softfailed.get_blocking(event2.as_bytes()).unwrap();
+		assert_eq!(&*verdict, &[crate::rooms::pdu_metadata::SoftFailCode::Unknown.to_u8()]);
+		assert!(
+			softfailed
+				.get_blocking(event1.as_bytes())
+				.unwrap_err()
+				.is_not_found()
+		);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn event_store_outlier_scan_failure_is_retryable() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let room = "!room:test.conduwuit.local";
+		let timeline = "$timeline:test.conduwuit.local";
+		let outlier1 = "$outlier1:test.conduwuit.local";
+		let outlier2 = "$outlier2:test.conduwuit.local";
+		let timeline_body = test_pdu_json(timeline, room);
+		let outlier1_body = test_pdu_json(outlier1, room);
+		let outlier2_body = test_pdu_json(outlier2, room);
+		let pduid_pdu = database::Map::open(&db.db, "pduid_pdu").unwrap();
+		let eventid_outlierpdu = database::Map::open(&db.db, "eventid_outlierpdu").unwrap();
+		pduid_pdu.insert(&old_thread_key(7, 42), &timeline_body);
+		eventid_outlierpdu.insert(outlier1.as_bytes(), &outlier1_body);
+		eventid_outlierpdu.insert(outlier2.as_bytes(), &outlier2_body);
+
+		let mut migration = EventStoreMigration::new(&services).unwrap();
+		migration
+			.migrate_timeline(pduid_pdu.raw_stream())
+			.await
+			.unwrap();
+		let error = migration
+			.migrate_outliers(failing_scan(&eventid_outlierpdu))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("eventid_outlierpdu"), "{error}");
+		assert!(error.contains("injected read failure"), "{error}");
+		assert!(!marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+
+		migrate_event_store_to_ssot(&services).await.unwrap();
+		assert!(marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+		let eventid_pdu = db.deprecated("eventid_pdu").unwrap();
+		for event_id in [timeline, outlier1, outlier2] {
+			assert!(
+				eventid_pdu.exists_blocking(event_id.as_bytes()).is_ok(),
+				"missing migrated event {event_id}"
+			);
+		}
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn event_store_refuses_undecodable_pdus_without_marker() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let pduid_pdu = database::Map::open(&db.db, "pduid_pdu").unwrap();
+		pduid_pdu.insert(&old_thread_key(7, 42), b"not pdu json");
+		let error = migrate_event_store_to_ssot(&services)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("pduid_pdu"), "{error}");
+		assert!(error.contains("Failed to decode"), "{error}");
+		assert!(!marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+
+		let (_guard2, _server2, services2) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db2 = &services2.db;
+		let eventid_outlierpdu = database::Map::open(&db2.db, "eventid_outlierpdu").unwrap();
+		eventid_outlierpdu.insert(b"$outlier:test.conduwuit.local", b"not pdu json");
+		let error = migrate_event_store_to_ssot(&services2)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("eventid_outlierpdu"), "{error}");
+		assert!(error.contains("Failed to decode"), "{error}");
+		assert!(!marker_present(db2, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn topological_index_scan_failures_are_retryable() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let topo = &db["roomid_topologicalorder_pducount"];
+		let pducount = &db["room_pducount_eventid"];
+		let metadata = &db["eventid_metadata"];
+		let event1 = b"$topo1:test.conduwuit.local";
+		let event2 = b"$topo2:test.conduwuit.local";
+		topo.insert(b"old-a", b"old");
+		topo.insert(b"old-b", b"old");
+		pducount.insert(&old_thread_key(7, 42), event1);
+		pducount.insert(&old_thread_key(7, 43), event2);
+		for (event_id, depth) in [(event1, 3), (event2, 4)] {
+			let meta = crate::rooms::timeline::EventMetadata {
+				short_room_id: 7,
+				is_outlier: false,
+				origin_server_ts: 1,
+				depth,
+				redacted_by: None,
+				short_state_hash: None,
+				deprecated_local_topo_depth: 0,
+				pdu_count: None,
+			};
+			metadata.insert(event_id, bincode::serialize(&meta).unwrap());
+		}
+
+		let error = clear_topological_index_rows(topo, failing_scan(topo))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("roomid_topologicalorder_pducount"), "{error}");
+		assert!(error.contains("injected read failure"), "{error}");
+		assert!(!marker_present(db, POPULATE_TOPOLOGICAL_INDEX_MARKER));
+		assert_eq!(topo.raw_entries().unwrap().len(), 2);
+
+		let error = rebuild_topological_index_rows(topo, metadata, failing_scan(pducount))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("room_pducount_eventid"), "{error}");
+		assert!(error.contains("injected read failure"), "{error}");
+		assert!(!marker_present(db, POPULATE_TOPOLOGICAL_INDEX_MARKER));
+		assert_eq!(topo.raw_entries().unwrap().len(), 2);
+
+		populate_topological_index(&services).await.unwrap();
+		assert!(marker_present(db, POPULATE_TOPOLOGICAL_INDEX_MARKER));
+		assert_eq!(topo.raw_entries().unwrap().len(), 2);
+		assert!(topo.exists_blocking(b"old-a").unwrap_err().is_not_found());
+		assert!(topo.exists_blocking(b"old-b").unwrap_err().is_not_found());
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn topological_rebuild_refuses_unreadable_metadata_and_counts_missing() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let topo = &db["roomid_topologicalorder_pducount"];
+		let pducount = &db["room_pducount_eventid"];
+		let metadata = &db["eventid_metadata"];
+		let event = b"$badmeta:test.conduwuit.local";
+		pducount.insert(&old_thread_key(7, 42), event);
+		metadata.insert(event, b"not metadata");
+
+		let error = rebuild_topological_index_rows(topo, metadata, pducount.raw_stream())
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("eventid_metadata"), "{error}");
+		assert!(error.contains("$badmeta:test.conduwuit.local"), "{error}");
+		assert!(topo.raw_entries().unwrap().is_empty());
+
+		metadata.remove(event);
+		let (migrated, missing) =
+			rebuild_topological_index_rows(topo, metadata, pducount.raw_stream())
+				.await
+				.unwrap();
+		assert_eq!((migrated, missing), (0, 1));
+		assert!(topo.raw_entries().unwrap().is_empty());
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn state_cache_separator_scan_failure_is_retryable() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let map = &db["roomuserid_joined"];
+		let bad1 = b"!room-a:test.conduwuit.local\xff\xff@alice:test.conduwuit.local".to_vec();
+		let bad2 = b"!room-b:test.conduwuit.local\xff\xff@bob:test.conduwuit.local".to_vec();
+		let good1 = b"!room-a:test.conduwuit.local\xff@alice:test.conduwuit.local".to_vec();
+		let good2 = b"!room-b:test.conduwuit.local\xff@bob:test.conduwuit.local".to_vec();
+		map.insert(&bad1, b"one");
+		map.insert(&bad2, b"two");
+
+		let mut batch = database::Batch::new();
+		let error = fix_bad_double_separator_rows(map, failing_scan(map), &mut batch)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("roomuserid_joined"), "{error}");
+		assert!(error.contains("injected read failure"), "{error}");
+		assert!(!marker_present(db, b"fix_bad_double_separator_in_state_cache"));
+		drop(batch);
+		map.exists_blocking(&bad1).unwrap();
+		map.exists_blocking(&bad2).unwrap();
+
+		fix_bad_double_separator_in_state_cache(&services)
+			.await
+			.unwrap();
+		assert!(marker_present(db, b"fix_bad_double_separator_in_state_cache"));
+		assert_eq!(&*map.get_blocking(&good1).unwrap(), b"one");
+		assert_eq!(&*map.get_blocking(&good2).unwrap(), b"two");
+		assert!(map.exists_blocking(&bad1).unwrap_err().is_not_found());
+		assert!(map.exists_blocking(&bad2).unwrap_err().is_not_found());
 	}
 
 	#[test]

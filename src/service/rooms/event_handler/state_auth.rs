@@ -1848,7 +1848,10 @@ mod tests {
 			.pdu_roothandle_after_event(&ban.event_id)
 			.await
 			.unwrap();
-		assert!(before == after);
+		assert_eq!(
+			crate::rooms::state::root_handle_to_bytes(&before),
+			crate::rooms::state::root_handle_to_bytes(&after)
+		);
 	}
 
 	/// A forged state event is reported as unauthorized and is not applied while
@@ -2016,7 +2019,7 @@ mod tests {
 		let timeline = &services.rooms.timeline;
 		assert_eq!(
 			timeline
-				.get_mtxdb_auth_context(&room, &[message.event_id.clone()])
+				.get_mtxdb_auth_context(&room, std::slice::from_ref(&message.event_id))
 				.unwrap()
 				.len(),
 			2
@@ -2029,9 +2032,9 @@ mod tests {
 			.unwrap();
 		tx.commit().unwrap();
 
-		for starting in [&message.event_id, &c.event_id] {
+		for starting in [message.event_id.clone(), c.event_id.clone()] {
 			let error = timeline
-				.get_mtxdb_auth_context(&room, &[starting.clone()])
+				.get_mtxdb_auth_context(&room, std::slice::from_ref(&starting))
 				.unwrap_err()
 				.to_string();
 			assert!(error.contains(c.event_id.as_str()), "{error}");
@@ -2366,7 +2369,10 @@ mod tests {
 					.unwrap(),
 			);
 		}
-		assert!(roots[0] == roots[1]);
+		assert_eq!(
+			crate::rooms::state::root_handle_to_bytes(&roots[0]),
+			crate::rooms::state::root_handle_to_bytes(&roots[1])
+		);
 
 		drop(services);
 		drop(server);

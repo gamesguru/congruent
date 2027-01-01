@@ -512,9 +512,9 @@ where
 	if ids.len() <= 1 {
 		return vec![Err(Arc::new(error))];
 	}
-	let (left, right) = ids.split_at(ids.len().div_ceil(2));
+	let halves: [&[&[u8]]; 2] = ids.split_at(ids.len().div_ceil(2)).into();
 	let mut results = Vec::with_capacity(ids.len());
-	for half in [left, right] {
+	for half in halves {
 		match read_exact(half, read) {
 			| Ok(bodies) => results.extend(bodies.into_iter().map(Ok)),
 			| Err(error) => results.extend(bisect(half, error, read)),

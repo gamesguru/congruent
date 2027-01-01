@@ -664,7 +664,7 @@ mod auth_context_tests {
 			|_| None,
 		)
 		.unwrap();
-		assert!(resolved == state);
+		assert_eq!(resolved, state);
 	}
 
 	/// A sender's power is not guessed from an incomplete set of auth events.
@@ -684,12 +684,8 @@ mod auth_context_tests {
 		let create = pdu("create", "m.room.create", r#"{"creator":"@alice:example.org"}"#, "");
 		let power =
 			pdu("power", "m.room.power_levels", r#"{"users":{"@alice:example.org":50}}"#, "");
-		let topic = pdu(
-			"topic",
-			"m.room.topic",
-			"{}",
-			r#""$create:example.org","$power:example.org""#,
-		);
+		let topic =
+			pdu("topic", "m.room.topic", "{}", r#""$create:example.org","$power:example.org""#);
 		let level = |known: &[&conduwuit_core::PduEvent]| {
 			sender_power_level_from_auth(rezzy::StateResVersion::V2, &topic, |id| {
 				known
