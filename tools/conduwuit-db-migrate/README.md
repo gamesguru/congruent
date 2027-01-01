@@ -76,9 +76,14 @@ Preloading the primary PDU column family is opt-in through `--pdu-cache-mb
 `--trace-room <room_id> --trace-output <path>` writes mismatch diagnostics and
 reverse matches of mismatched legacy state digests against every replay
 pre/post-event snapshot for one room, truncating the output file and failing
-the audit on trace I/O errors. Unreadable timeline rows or event bodies are counted as inventory
-errors and do not abort the scan. The report includes phase timings, PDU
-read/preload counters, and fork/replay counters for profiling.
+the audit on trace I/O errors. `--state-output <path>` writes one JSONL record
+per replayed room event (`state_before` and `state_after` LtHash digests,
+authorization result, type/key/depth metadata) plus a final `final_state`
+record for the resolved forward-extremity tips, for migration comparison; it
+requires a single `--room` and `--jobs 1`. Unreadable timeline rows or event
+bodies are counted as inventory errors and do not abort the scan. The report
+includes phase timings, PDU preload counters, and fork/replay counters for
+profiling.
 
 ```text
 cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \

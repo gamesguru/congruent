@@ -426,7 +426,7 @@ impl Service {
 			.threadid_userids
 			.raw_keys()
 			.ignore_err()
-			.map(RawPduId::from)
+			.ready_filter_map(thread_root_id)
 			.collect::<Vec<_>>()
 			.await;
 
@@ -642,7 +642,7 @@ impl Service {
 			.threadid_userids
 			.rev_raw_keys_from(&current)
 			.ignore_err()
-			.map(RawPduId::from)
+			.ready_filter_map(thread_root_id)
 			.ready_take_while(move |pdu_id| pdu_id.shortroomid() == shortroomid.to_be_bytes())
 			.wide_filter_map(move |pdu_id| async move {
 				let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await.ok()?;
@@ -708,6 +708,15 @@ impl Service {
 			})
 			.collect()
 	}
+}
+
+/// The root of a stored thread, or `None` if the key is malformed.
+fn thread_root_id(key: &[u8]) -> Option<RawPduId> {
+	if key.len() != RawPduId::LEN {
+		warn!("Skipping a thread whose root id has {} bytes", key.len());
+		return None;
+	}
+	Some(RawPduId::from(key))
 }
 
 /// The summary of the thread an event is the root of, as it was stored.

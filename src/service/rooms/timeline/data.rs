@@ -251,6 +251,33 @@ impl Data {
 		Ok((pdu, json))
 	}
 
+	/// Fetch a batch of event bodies from one room in a single mtxdb batch
+	/// read, returning them in the requested order. A malformed body is
+	/// reported for that event only so one bad record cannot discard the rest
+	/// of the batch.
+	pub(super) fn get_room_event_pdus_batch(
+		&self,
+		room_id: &RoomId,
+		event_ids: &[OwnedEventId],
+	) -> Result<Vec<Result<Option<PduEvent>>>> {
+		let ids: Vec<&[u8]> = event_ids.iter().map(OwnedEventId::as_bytes).collect();
+		let raw = self
+			.mtxdb_events
+			.get_events(room_id.as_bytes(), &ids)
+			.map_err(|error| err!(Database("mtxdb event batch lookup failed: {error}")))?;
+		Ok(event_ids
+			.iter()
+			.zip(raw)
+			.map(|(event_id, body)| -> Result<Option<PduEvent>> {
+				let Some(body) = body else {
+					return Ok(None);
+				};
+				let bytes = with_event_id(event_id.as_bytes(), body)?;
+				Ok(Some(database::from_json_slice(&bytes)?))
+			})
+			.collect())
+	}
+
 	/// Directly get raw PDU bytes from the authoritative mtxdb event store.
 	pub(super) fn get_pdu_and_raw_bytes(
 		&self,

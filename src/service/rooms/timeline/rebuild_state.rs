@@ -8,6 +8,7 @@ use conduwuit_core::{
 	Result, debug, err, info,
 	info::room_version::is_msc3389,
 	matrix::{StateKey, event::Event, state_res::StateMap},
+	rt::JoinHandle,
 	warn,
 };
 use conduwuit_mtxdb::lattice::LatticeDelta;
@@ -1145,6 +1146,8 @@ impl super::Service {
 		Vec<Option<rezzy::LeanEvent>>,
 		TimelineReadDiagnostics,
 	)> {
+		const PDU_BATCH: usize = 4096;
+
 		info!("rebuild_state: streaming events in topological order...");
 		let start = Instant::now();
 
@@ -1180,111 +1183,161 @@ impl super::Service {
 				.unwrap_or(RoomVersionId::V1)
 		};
 
-		for eid in sorted {
-			let count = entries.get(&eid).map(|entry| entry.0);
+		for chunk in sorted.chunks(PDU_BATCH) {
+			let verdicts = self.services.pdu_metadata.get_verdicts(chunk.iter())?;
+			let flagged: HashSet<OwnedEventId> = chunk
+				.iter()
+				.zip(verdicts)
+				.filter_map(|(event_id, verdict)| {
+					verdict
+						.is_some_and(|value| value.rejection.is_some())
+						.then(|| event_id.clone())
+				})
+				.collect();
+			let mut references: Vec<OwnedEventId> = Vec::new();
+			let mut joins: Vec<OwnedUserId> = Vec::new();
 			let db = self.db.clone();
 			let runtime = self.services.server.runtime().clone();
-			let lookup_id = eid.clone();
+			let room = room_id.to_owned();
+			let ids = chunk.to_vec();
 			let lookup = runtime
-				.spawn_blocking(move || db.get_from_eventid_pdu(&lookup_id))
+				.spawn_blocking(move || db.get_room_event_pdus_batch(&room, &ids))
 				.await;
-			let (pdu, _json) = match lookup {
-				| Ok(Ok(pair)) => pair,
+			let batch = match lookup {
+				| Ok(Ok(batch)) => batch,
 				| Ok(Err(e)) if read_only => {
-					diagnostics.record_index_error(&format!(
-						"rebuild_state: PDU body unreadable for {eid}: {e}"
-					));
+					for eid in chunk {
+						diagnostics.record_index_error(&format!(
+							"rebuild_state: PDU batch unreadable for {eid}: {e}"
+						));
+					}
 					continue;
 				},
 				| Err(e) if read_only => {
-					diagnostics.record_index_error(&format!(
-						"rebuild_state: blocking PDU read failed for {eid}: {e}"
-					));
+					for eid in chunk {
+						diagnostics.record_index_error(&format!(
+							"rebuild_state: blocking PDU batch read failed for {eid}: {e}"
+						));
+					}
 					continue;
 				},
-				| Ok(Err(e)) => {
+				| Ok(Err(e)) => return Err(e),
+				| Err(e) =>
 					return Err(conduwuit::err!(Database(
-						"rebuild_state: missing PDU {eid}: {e}"
-					)));
-				},
-				| Err(e) => {
-					return Err(conduwuit::err!(Database(
-						"rebuild_state: blocking PDU read failed for {eid}: {e}"
-					)));
-				},
+						"rebuild_state: blocking PDU batch read failed: {e}"
+					))),
 			};
-			let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
-			let auth: Vec<OwnedEventId> = pdu.auth_events().map(ToOwned::to_owned).collect();
-			let is_state = pdu.state_key().is_some();
-			let state_key = pdu
-				.state_key()
-				.map(|sk| (pdu.kind().to_string(), sk.to_owned()));
-			let depth = pdu.depth();
+			for (eid, result) in chunk.iter().cloned().zip(batch) {
+				let count = entries.get(&eid).map(|entry| entry.0);
+				let pdu = match result {
+					| Ok(Some(pdu)) => pdu,
+					| Ok(None) => {
+						if read_only {
+							diagnostics.record_index_error(&format!(
+								"rebuild_state: PDU body unreadable for {eid}: event not found \
+								 in mtxdb"
+							));
+							continue;
+						}
+						return Err(conduwuit::err!(Database(
+							"rebuild_state: missing PDU {eid}: event not found in mtxdb"
+						)));
+					},
+					| Err(e) if read_only => {
+						diagnostics.record_index_error(&format!(
+							"rebuild_state: PDU body unreadable for {eid}: {e}"
+						));
+						continue;
+					},
+					| Err(e) => {
+						return Err(conduwuit::err!(Database(
+							"rebuild_state: PDU body unreadable for {eid}: {e}"
+						)));
+					},
+				};
+				let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
+				let auth: Vec<OwnedEventId> = pdu.auth_events().map(ToOwned::to_owned).collect();
+				let is_state = pdu.state_key().is_some();
+				let state_key = pdu
+					.state_key()
+					.map(|sk| (pdu.kind().to_string(), sk.to_owned()));
+				let depth = pdu.depth();
 
-			// Timeline events are authoritative; clear any stale rejection flags.
-			if !read_only {
-				self.services.pdu_metadata.unmark_event_rejected(&eid)?;
-			}
-
-			if *pdu.kind() == TimelineEventType::RoomCreate {
-				if let Ok(create_content) = slipstream::codec::from_str::<
-					slipstream::events::room::create::RoomCreateEventContent,
-				>(pdu.content().get())
-				{
-					room_version = create_content.room_version;
-				} else {
-					warn!(
-						"rebuild_state: create event {eid} could not be parsed for room \
-						 version; using cached room version {room_version}"
-					);
+				// Timeline events are authoritative; clear any stale rejection flags.
+				// Skip the read-modify-write commit when the event carries no verdict
+				// record.
+				if !read_only && flagged.contains(&eid) {
+					self.services.pdu_metadata.unmark_event_rejected(&eid)?;
 				}
-			}
 
-			// Derive the DAG-only caches in the same pass. These are pure
-			// functions of the event bodies, so imports can omit them.
-			if !read_only && *pdu.kind() == TimelineEventType::RoomMember {
-				if let Some(Ok(user_id)) = pdu.state_key().map(OwnedUserId::parse) {
-					if pdu
-						.get_content::<slipstream::events::room::member::RoomMemberEventContent>()
-						.is_ok_and(|content| {
-							content.membership
-								== slipstream::events::room::member::MembershipState::Join
-						}) {
-						self.services
-							.state_cache
-							.mark_as_once_joined(&user_id, room_id);
+				if *pdu.kind() == TimelineEventType::RoomCreate {
+					if let Ok(create_content) = slipstream::codec::from_str::<
+						slipstream::events::room::create::RoomCreateEventContent,
+					>(pdu.content().get())
+					{
+						room_version = create_content.room_version;
+					} else {
+						warn!(
+							"rebuild_state: create event {eid} could not be parsed for room \
+							 version; using cached room version {room_version}"
+						);
 					}
 				}
-			}
 
-			if !read_only {
-				if let Some(count) = count {
-					if let Ok(content) = pdu.get_content::<super::ExtractRelatesToEventId>() {
-						if let Ok(related_count) =
-							self.get_pdu_count(&content.relates_to.event_id).await
-						{
-							self.services
-								.pdu_metadata
-								.add_relation(count, related_count);
+				// Derive the DAG-only caches in the same pass. These are pure
+				// functions of the event bodies, so imports can omit them.
+				if !read_only && *pdu.kind() == TimelineEventType::RoomMember {
+					if let Some(Ok(user_id)) = pdu.state_key().map(OwnedUserId::parse) {
+						if pdu
+							.get_content::<slipstream::events::room::member::RoomMemberEventContent>(
+							)
+							.is_ok_and(|content| {
+								content.membership
+									== slipstream::events::room::member::MembershipState::Join
+							}) {
+							joins.push(user_id);
 						}
 					}
 				}
 
-				if !prev.is_empty() {
-					self.services
-						.pdu_metadata
-						.mark_as_referenced(room_id, prev.iter().map(AsRef::as_ref));
-				}
-			}
+				if !read_only {
+					if let Some(count) = count {
+						if let Ok(content) = pdu.get_content::<super::ExtractRelatesToEventId>() {
+							match self.get_pdu_count(&content.relates_to.event_id).await {
+								| Ok(related_count) => {
+									self.services
+										.pdu_metadata
+										.try_add_relation(count, related_count)?;
+								},
+								// A dangling relation target is not a cache write failure.
+								| Err(e) if e.is_not_found() => {},
+								| Err(e) => return Err(e),
+							}
+						}
+					}
 
-			events_meta.push((eid.clone(), prev, auth, state_key, depth));
-			// Keep state event PDUs for fork resolution; the read-only audit
-			// also needs full events to recheck authorization.
-			state_pdus.push(if is_state || read_only {
-				Some(pdu_to_lean(&pdu, room_id))
-			} else {
-				None
-			});
+					references.extend(prev.iter().cloned());
+				}
+
+				events_meta.push((eid.clone(), prev, auth, state_key, depth));
+				// Keep state event PDUs for fork resolution; the read-only audit
+				// also needs full events to recheck authorization.
+				state_pdus.push(if is_state || read_only {
+					Some(pdu_to_lean(&pdu, room_id))
+				} else {
+					None
+				});
+			}
+			if !references.is_empty() {
+				self.services
+					.pdu_metadata
+					.mark_as_referenced_batch(room_id, references.iter().map(AsRef::as_ref))?;
+			}
+			if !joins.is_empty() {
+				self.services
+					.state_cache
+					.mark_as_once_joined_batch(room_id, &joins)?;
+			}
 		}
 
 		let state_count = state_pdus.iter().filter(|p| p.is_some()).count();
@@ -1518,12 +1571,12 @@ fn stream_state(
 	events: &HashMap<String, rezzy::LeanEvent>,
 	version: rezzy::StateResVersion,
 	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
-) {
+) -> Result<()> {
 	if is_msc3389(room_version) {
 		let rules = rezzy::unstable::msc3389::Msc3389;
-		stream_state_with(rules, target_ids, events, version, tx);
+		stream_state_with(rules, target_ids, events, version, tx)
 	} else {
-		stream_state_with(rezzy::basespec::rules::Stable, target_ids, events, version, tx);
+		stream_state_with(rezzy::basespec::rules::Stable, target_ids, events, version, tx)
 	}
 }
 
@@ -1533,24 +1586,92 @@ fn stream_state_with<R: rezzy::basespec::rules::Rules>(
 	events: &HashMap<String, rezzy::LeanEvent>,
 	version: rezzy::StateResVersion,
 	tx: &tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>,
-) {
+) -> Result<()> {
 	let target_refs: Vec<&String> = target_ids.iter().collect();
 	// Empty (`""`) state-key sentinel for the `(EventType, K)` lookups
 	let empty_key = String::new();
-	let result =
-		rezzy::StreamingInputs::with_rules(rules, &target_refs, events, version, &empty_key)
-			.try_compute_optimized(|id, update| {
-				let owned_update = match update {
-					| rezzy::StateUpdate::New { state, hash } =>
-						StateUpdateOwned::New { state, hash: Box::new(*hash) },
-					| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
-						StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
-				};
-				tx.blocking_send((id, owned_update))
-					.map_err(|_| "state output channel closed")
-			});
-	if result == Err(rezzy::StateComputationError::CycleDetected) {
-		warn!("streaming state computation detected cycle; results incomplete");
+	rezzy::StreamingInputs::with_rules(rules, &target_refs, events, version, &empty_key)
+		.try_compute_optimized(|id, update| {
+			let owned_update = match update {
+				| rezzy::StateUpdate::New { state, hash } =>
+					StateUpdateOwned::New { state, hash: Box::new(*hash) },
+				| rezzy::StateUpdate::Unchanged { parent_event_id, .. } =>
+					StateUpdateOwned::Unchanged { parent_event_id: parent_event_id.clone() },
+			};
+			tx.blocking_send((id, owned_update))
+				.map_err(|_| "state output channel closed")
+		})
+		.map_err(|e| err!(Database("rebuild_state: state computation failed: {e}")))
+}
+
+/// Consumer side of the state producer task.
+///
+/// A closed channel alone says nothing about why the producer stopped. It also
+/// closes when the resolver panics, so every target must be received explicitly
+/// and the producer must be joined before its output counts as complete.
+struct StateUpdates {
+	rx: tokio::sync::mpsc::Receiver<(String, StateUpdateOwned)>,
+	producer: JoinHandle<Result<()>>,
+	/// Updates received ahead of the event that needs them.
+	pending: HashMap<String, StateUpdateOwned>,
+}
+
+impl StateUpdates {
+	fn new(
+		rx: tokio::sync::mpsc::Receiver<(String, StateUpdateOwned)>,
+		producer: JoinHandle<Result<()>>,
+	) -> Self {
+		Self { rx, producer, pending: HashMap::new() }
+	}
+
+	/// The update for `event_id`. Fails if the producer stopped without one.
+	async fn take(&mut self, event_id: &str) -> Result<StateUpdateOwned> {
+		if let Some(update) = self.pending.remove(event_id) {
+			return Ok(update);
+		}
+		while let Some((resolved_id, update)) = self.rx.recv().await {
+			if resolved_id == event_id {
+				return Ok(update);
+			}
+			self.pending.insert(resolved_id, update);
+		}
+
+		self.join().await?;
+		Err(err!(Database("rebuild_state: no state was computed for {event_id}")))
+	}
+
+	/// Confirms that the producer succeeded and that all its output was used.
+	async fn finish(mut self) -> Result<()> {
+		// Drain first: the producer blocks on a full channel.
+		while let Some((resolved_id, update)) = self.rx.recv().await {
+			self.pending.insert(resolved_id, update);
+		}
+		self.join().await?;
+
+		if let Some(event_id) = self.pending.keys().next() {
+			return Err(err!(Database(
+				"rebuild_state: {} computed states were never used, including {event_id}",
+				self.pending.len()
+			)));
+		}
+		Ok(())
+	}
+
+	async fn join(&mut self) -> Result<()> {
+		match (&mut self.producer).await {
+			| Ok(result) => result,
+			| Err(e) if e.is_panic() => {
+				let panic = e.into_panic();
+				// `panic!` with format arguments carries a `String`.
+				let reason = panic
+					.downcast_ref::<String>()
+					.map(String::as_str)
+					.or_else(|| panic.downcast_ref::<&str>().copied())
+					.unwrap_or("unknown panic");
+				Err(err!(Database("rebuild_state: state resolution panicked: {reason}")))
+			},
+			| Err(e) => Err(err!(Database("rebuild_state: state resolution stopped: {e}"))),
+		}
 	}
 }
 
@@ -1630,14 +1751,14 @@ impl super::Service {
 			ctx.events_meta.len(),
 		);
 
-		let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+		let (tx, rx) = tokio::sync::mpsc::channel(100);
 
 		// Spawn synchronous rezzy pipeline on a blocking thread
 		let lean_events_moved = lean_events;
 		let room_version = ctx.room_version.clone();
-		drop(self.services.server.runtime().spawn_blocking(move || {
-			stream_state(&room_version, &target_ids_owned, &lean_events_moved, version, &tx);
-		}));
+		let producer = self.services.server.runtime().spawn_blocking(move || {
+			stream_state(&room_version, &target_ids_owned, &lean_events_moved, version, &tx)
+		});
 
 		// ── Consume stream and write a HAMT root for each event ──
 		// Root handle for the empty state; events whose parent has no computed
@@ -1653,7 +1774,7 @@ impl super::Service {
 		let mut groups_deduped = 0_usize;
 		let mut processed = 0_usize;
 		let total_events = ctx.events_meta.len();
-		let mut pending_updates: HashMap<String, StateUpdateOwned> = HashMap::new();
+		let mut updates = StateUpdates::new(rx, producer);
 
 		// ── Instrumentation counters ──
 		let mut n_unchanged = 0_usize;
@@ -1665,8 +1786,8 @@ impl super::Service {
 		let mut t_save = std::time::Duration::ZERO;
 		let mut t_write = std::time::Duration::ZERO;
 		let mut t_recv_wait = std::time::Duration::ZERO;
-		let mut _t_last_recv = Instant::now();
-		let mut pdu_root_entries: Vec<(u64, Vec<u8>)> = Vec::with_capacity(4096);
+		// Published only once the producer is known to have succeeded.
+		let mut pdu_root_entries: Vec<(u64, Vec<u8>)> = Vec::with_capacity(total_events);
 
 		for (eid, prev, _, state_key, _) in &ctx.events_meta {
 			processed = processed.saturating_add(1);
@@ -1685,28 +1806,9 @@ impl super::Service {
 
 			let is_rezzy_target = state_key.is_some() || prev.len() != 1;
 			let root = if is_rezzy_target {
-				let owned_update = if let Some(update) = pending_updates.remove(eid.as_str()) {
-					update
-				} else {
-					loop {
-						let t0 = Instant::now();
-						let Some((resolved_id, update)) = rx.recv().await else {
-							break StateUpdateOwned::Unchanged {
-								parent_event_id: prev
-									.first()
-									.map(|id| format!("{id}"))
-									.unwrap_or_default(),
-							};
-						};
-						t_recv_wait = t_recv_wait.saturating_add(t0.elapsed());
-						_t_last_recv = Instant::now();
-
-						if resolved_id == eid.as_str() {
-							break update;
-						}
-						pending_updates.insert(resolved_id, update);
-					}
-				};
+				let t0 = Instant::now();
+				let owned_update = updates.take(eid.as_str()).await?;
+				t_recv_wait = t_recv_wait.saturating_add(t0.elapsed());
 
 				match owned_update {
 					| StateUpdateOwned::Unchanged { parent_event_id } => {
@@ -1715,10 +1817,12 @@ impl super::Service {
 						groups_deduped = groups_deduped.saturating_add(1);
 						// Look up parent's root by string key to avoid OwnedEventId parsing
 						let parent_eid = OwnedEventId::parse(parent_event_id.as_str())?;
-						let result = event_root
-							.get(&parent_eid)
-							.cloned()
-							.unwrap_or_else(|| empty_root.clone());
+						let result = event_root.get(&parent_eid).cloned().ok_or_else(|| {
+							err!(Database(
+								"rebuild_state: {eid} inherits state from {parent_eid}, which \
+								 has no computed root"
+							))
+						})?;
 						t_unchanged = t_unchanged.saturating_add(t0.elapsed());
 						result
 					},
@@ -1818,10 +1922,6 @@ impl super::Service {
 			let shorteventid = sei_cache.get(eid).copied().unwrap_or(0);
 			if shorteventid != 0 {
 				pdu_root_entries.push((shorteventid, rooms::state::root_handle_to_bytes(&root)));
-				if pdu_root_entries.len() >= 4096 {
-					self.write_roothandle_entries(&pdu_root_entries)?;
-					pdu_root_entries.clear();
-				}
 			}
 			t_write = t_write.saturating_add(tw0.elapsed());
 
@@ -1835,8 +1935,9 @@ impl super::Service {
 			}
 		}
 
-		if !pdu_root_entries.is_empty() {
-			self.write_roothandle_entries(&pdu_root_entries)?;
+		updates.finish().await?;
+		for entries in pdu_root_entries.chunks(4096) {
+			self.write_roothandle_entries(entries)?;
 		}
 
 		drop(cork.take());
@@ -2247,7 +2348,7 @@ mod tests {
 			let events = forked_room::events(id);
 			let targets = [forked_room::MERGE.to_owned()];
 			let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-			stream_state(&room_version, &targets, &events, version, &tx);
+			stream_state(&room_version, &targets, &events, version, &tx).unwrap();
 
 			let (_, update) = rx.try_recv().unwrap();
 			let StateUpdateOwned::New { state, .. } = update else {
@@ -2257,6 +2358,76 @@ mod tests {
 			assert_eq!(topic.map(String::as_str), Some(forked_room::WINNER), "version {id}");
 			assert_eq!(state.len(), 4, "version {id}");
 		}
+	}
+
+	fn updates_from<F>(producer: F) -> StateUpdates
+	where
+		F: FnOnce(tokio::sync::mpsc::Sender<(String, StateUpdateOwned)>) -> Result<()>
+			+ Send
+			+ 'static,
+	{
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		let handle =
+			conduwuit_core::rt::RuntimeHandle::new().spawn_blocking(move || producer(tx));
+		StateUpdates::new(rx, handle)
+	}
+
+	fn unchanged() -> StateUpdateOwned {
+		StateUpdateOwned::Unchanged { parent_event_id: "$parent".to_owned() }
+	}
+
+	#[test]
+	fn a_producer_panic_fails_the_targets_it_never_reached() {
+		smol::block_on(async {
+			let missing = "$missing";
+			let mut updates = updates_from(move |tx| {
+				tx.blocking_send(("$a".to_owned(), unchanged())).unwrap();
+				panic!("events_map missing {missing}");
+			});
+
+			updates.take("$a").await.unwrap();
+			let Err(e) = updates.take("$b").await else {
+				panic!("an unresolved target must not get a fallback state");
+			};
+			assert!(e.to_string().contains("events_map missing $missing"), "{e}");
+		});
+	}
+
+	#[test]
+	fn a_producer_panic_after_the_last_target_fails_completion() {
+		smol::block_on(async {
+			let mut updates = updates_from(|tx| {
+				tx.blocking_send(("$a".to_owned(), unchanged())).unwrap();
+				panic!("late failure");
+			});
+
+			updates.take("$a").await.unwrap();
+			assert!(updates.finish().await.is_err());
+		});
+	}
+
+	#[test]
+	fn a_producer_that_skips_a_target_fails() {
+		smol::block_on(async {
+			let mut updates = updates_from(|_tx| Ok(()));
+			assert!(updates.take("$a").await.is_err());
+		});
+	}
+
+	#[test]
+	fn out_of_order_updates_complete() {
+		smol::block_on(async {
+			let mut updates = updates_from(|tx| {
+				for id in ["$b", "$a"] {
+					tx.blocking_send((id.to_owned(), unchanged())).unwrap();
+				}
+				Ok(())
+			});
+
+			updates.take("$a").await.unwrap();
+			updates.take("$b").await.unwrap();
+			updates.finish().await.unwrap();
+		});
 	}
 
 	#[test]

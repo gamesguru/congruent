@@ -386,11 +386,17 @@ impl Map {
 	}
 
 	pub fn apply_batch(&self, batch: Batch<'_>) {
+		self.try_apply_batch(batch).expect("database batch error");
+	}
+
+	/// Apply a batch and return storage failures instead of panicking.
+	pub fn try_apply_batch(&self, batch: Batch<'_>) -> Result<()> {
 		let Batch { ops, wakes } = batch;
-		self.db.commit_batch(ops).expect("database batch error");
+		self.db.commit_batch(ops)?;
 		for (map, key) in wakes {
 			map.watchers.wake(&key);
 		}
+		Ok(())
 	}
 
 	fn raw_items(&self, mode: crate::util::IteratorMode<'_>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

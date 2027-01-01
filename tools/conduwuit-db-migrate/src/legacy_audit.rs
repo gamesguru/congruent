@@ -269,6 +269,18 @@ struct ForensicTrace {
 	writer: Mutex<BufWriter<File>>,
 }
 
+struct StateReplayRecord {
+	event_id: String,
+	event_type: String,
+	state_key: Option<String>,
+	sender: String,
+	depth: u64,
+	prev_count: usize,
+	allowed: bool,
+	state_before: [u8; 32],
+	state_after: [u8; 32],
+}
+
 struct TraceSnapshot {
 	digest: [u8; 32],
 	event_id: String,
@@ -1713,6 +1725,7 @@ fn audit_room(
 	short_room: u64,
 	samples_limit: usize,
 	trace: Option<&ForensicTrace>,
+	state_output: Option<&Path>,
 ) -> AuditResult<RoomResult> {
 	let room_id = maps
 		.short_room_to_room
@@ -1721,6 +1734,8 @@ fn audit_room(
 		.unwrap_or_else(|| format!("!unknown-{short_room:016x}"));
 	let trace = trace.filter(|trace| trace.matches(&room_id));
 	let mut result = RoomResult::new(short_room, room_id.clone());
+	let mut state_records: Option<Vec<StateReplayRecord>> = state_output
+		.map(|_| Vec::with_capacity(maps.timeline.get(&short_room).map_or(0, HashSet::len)));
 	let timeline_ids: Vec<String> = maps
 		.timeline
 		.get(&short_room)
@@ -1880,6 +1895,21 @@ fn audit_room(
 	let mut trace_mismatch_legacy: BTreeMap<[u8; 32], Vec<(String, u64)>> = BTreeMap::new();
 
 	let replay_started = Instant::now();
+	let state_tips = state_output.map(|_| {
+		let mut has_child: HashSet<&str> = HashSet::new();
+		for event in events.values() {
+			for parent in &event.prev_events {
+				if timeline_set.contains(parent) {
+					has_child.insert(parent.as_str());
+				}
+			}
+		}
+		order
+			.iter()
+			.filter(|event_id| !has_child.contains(event_id.as_str()))
+			.cloned()
+			.collect::<Vec<String>>()
+	});
 	for event_id in order {
 		let Some(event) = events.get(&event_id) else {
 			continue;
@@ -2036,6 +2066,19 @@ fn audit_room(
 				};
 				let state_before_digest = node_before.digest;
 				let state_after_digest = node_after.digest;
+				if let Some(records) = state_records.as_mut() {
+					records.push(StateReplayRecord {
+						event_id: event_id.clone(),
+						event_type: event.event_type.clone(),
+						state_key: event.state_key.clone(),
+						sender: event.sender.clone(),
+						depth: event.depth,
+						prev_count: event.prev_events.len(),
+						allowed,
+						state_before: state_before_digest,
+						state_after: state_after_digest,
+					});
+				}
 				state_after.insert(event_id.clone(), node_after);
 				if trace.is_some() {
 					for (digest, relation) in
@@ -2398,6 +2441,89 @@ fn audit_room(
 	}
 	if let Some(error) = trace_error {
 		return Err(format!("forensic trace failed: {error}").into());
+	}
+	if let (Some(path), Some(records)) = (state_output, state_records) {
+		let tips = state_tips.unwrap_or_default();
+		let mut tip_nodes: Vec<ReplayNode> = Vec::new();
+		let mut missing_tip = false;
+		for tip in &tips {
+			match state_after.get(tip) {
+				| Some(node) => tip_nodes.push(node.clone()),
+				| None => {
+					missing_tip = true;
+					break;
+				},
+			}
+		}
+		let final_state = if missing_tip || tip_nodes.is_empty() {
+			None
+		} else if tip_nodes.len() == 1 {
+			Some(Ok(tip_nodes[0].digest))
+		} else {
+			let states: Vec<SharedState<String>> =
+				tip_nodes.iter().map(|node| node.state.clone()).collect();
+			Some(
+				resolve_fork(&states, &events, state_res_version, is_msc3389, &mut auth_context)
+					.map(|resolved| ReplayNode::from_state(resolved).digest),
+			)
+		};
+		let mut writer = BufWriter::new(File::create(path).map_err(|error| {
+			format!("cannot create state output {}: {error}", path.display())
+		})?);
+		for record in records {
+			let state_key = match &record.state_key {
+				| Some(key) => format!("\"{}\"", json_escape(key)),
+				| None => "null".to_owned(),
+			};
+			writeln!(
+				writer,
+				r#"{{"event_id":"{}","event_type":"{}","state_key":{},"sender":"{}","depth":{},"prev_count":{},"allowed":{},"state_before":"{}","state_after":"{}"}}"#,
+				json_escape(&record.event_id),
+				json_escape(&record.event_type),
+				state_key,
+				json_escape(&record.sender),
+				record.depth,
+				record.prev_count,
+				record.allowed,
+				hex(&record.state_before),
+				hex(&record.state_after),
+			)
+			.map_err(|error| {
+				format!("cannot write state output {}: {error}", path.display())
+			})?;
+		}
+		match final_state {
+			| Some(Ok(digest)) => {
+				let tips_json = tips
+					.iter()
+					.map(|tip| format!("\"{}\"", json_escape(tip)))
+					.collect::<Vec<_>>()
+					.join(",");
+				writeln!(
+					writer,
+					r#"{{"kind":"final_state","event_id":null,"event_type":null,"state_key":null,"tips":[{}],"state_after":"{}"}}"#,
+					tips_json,
+					hex(&digest),
+				)
+				.map_err(|error| {
+					format!("cannot write state output {}: {error}", path.display())
+				})?;
+			},
+			| Some(Err(error)) => {
+				writeln!(
+					writer,
+					r#"{{"kind":"final_state","event_id":null,"event_type":null,"state_key":null,"tips":[],"state_after":null,"error":"{}"}}"#,
+					json_escape(&error),
+				)
+				.map_err(|error| {
+					format!("cannot write state output {}: {error}", path.display())
+				})?;
+			},
+			| None => {},
+		}
+		writer
+			.flush()
+			.map_err(|error| format!("cannot flush state output {}: {error}", path.display()))?;
 	}
 
 	result.metrics.auth_context_cache_hits = auth_context.hits;
@@ -2778,6 +2904,7 @@ struct AuditCliOptions {
 	pdu_cache_mb: usize,
 	trace_room: Option<String>,
 	trace_output: Option<String>,
+	state_output: Option<String>,
 	checkpoint: Option<String>,
 	resume: bool,
 }
@@ -2793,6 +2920,7 @@ impl Default for AuditCliOptions {
 			pdu_cache_mb: DEFAULT_PDU_CACHE_MB,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: None,
 			resume: false,
 		}
@@ -2808,6 +2936,7 @@ struct AuditConfig<'a> {
 	pdu_cache_bytes: usize,
 	trace_room: Option<&'a str>,
 	trace_output: Option<&'a Path>,
+	state_output: Option<&'a Path>,
 	checkpoint: Option<&'a Path>,
 	resume: bool,
 }
@@ -2833,7 +2962,8 @@ fn usage() -> ! {
 	eprintln!(
 		"usage: conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
 		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--pdu-cache-mb <n>] \
-		 [--trace-room <room_id> --trace-output <jsonl>] [--checkpoint <jsonl> [--resume]]"
+		 [--trace-room <room_id> --trace-output <jsonl>] [--state-output <jsonl>] [--checkpoint \
+		 <jsonl> [--resume]]"
 	);
 	std::process::exit(2);
 }
@@ -2906,6 +3036,14 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 				);
 				index += 1;
 			},
+			| "--state-output" => {
+				options.state_output = Some(
+					args.get(index)
+						.cloned()
+						.ok_or("--state-output needs a value")?,
+				);
+				index += 1;
+			},
 			| "--checkpoint" => {
 				options.checkpoint = Some(
 					args.get(index)
@@ -2928,6 +3066,12 @@ pub fn audit_cli(args: &[String]) -> AuditResult<()> {
 	}
 	if options.trace_room.is_some() != options.trace_output.is_some() {
 		return Err("--trace-room and --trace-output must be used together".into());
+	}
+	if options.state_output.is_some() && options.room_filter.is_none() {
+		return Err("--state-output requires --room".into());
+	}
+	if options.state_output.is_some() && options.jobs != 1 {
+		return Err("--state-output requires --jobs 1".into());
 	}
 	if options.resume && options.checkpoint.is_none() {
 		return Err("--resume requires --checkpoint".into());
@@ -2963,6 +3107,7 @@ fn audit(rocks_path: &Path, options: AuditCliOptions) -> AuditResult<()> {
 		pdu_cache_bytes: options.pdu_cache_mb.saturating_mul(1024 * 1024),
 		trace_room: options.trace_room.as_deref(),
 		trace_output,
+		state_output: options.state_output.as_deref().map(Path::new),
 		checkpoint,
 		resume: options.resume,
 	};
@@ -2987,6 +3132,7 @@ fn audit_database(
 		pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 		trace_room: None,
 		trace_output: None,
+		state_output: None,
 		checkpoint: None,
 		resume: false,
 	})
@@ -3001,6 +3147,12 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 	}
 	if config.trace_room.is_some() != config.trace_output.is_some() {
 		return Err("--trace-room and --trace-output must be used together".into());
+	}
+	if config.state_output.is_some() && config.room_filter.is_none() {
+		return Err("--state-output requires --room".into());
+	}
+	if config.state_output.is_some() && config.jobs != 1 {
+		return Err("--state-output requires --jobs 1".into());
 	}
 	let forensic_trace = match (config.trace_room, config.trace_output) {
 		| (Some(room_id), Some(path)) => Some(ForensicTrace::new(room_id, path)?),
@@ -3114,6 +3266,7 @@ fn audit_database_config(db: &DB, config: &AuditConfig<'_>) -> AuditResult<Repor
 							short_room,
 							config.samples_limit,
 							trace,
+							config.state_output,
 						)
 						.map_err(|error| {
 							format!("room audit failed for {short_room:016x}: {error}")
@@ -3881,6 +4034,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: None,
 			resume: false,
 		})
@@ -3911,6 +4065,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: None,
 			resume: false,
 		})
@@ -3931,6 +4086,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: false,
 		})
@@ -3949,6 +4105,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: true,
 		})
@@ -3977,6 +4134,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: None,
 			trace_output: None,
+			state_output: None,
 			checkpoint: Some(&checkpoint),
 			resume: true,
 		})
@@ -4004,6 +4162,7 @@ mod tests {
 			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
 			trace_room: Some("!room-a:test"),
 			trace_output: Some(&trace_path),
+			state_output: None,
 			checkpoint: None,
 			resume: false,
 		})
@@ -4066,6 +4225,62 @@ mod tests {
 				.get("first_mismatch")
 				.and_then(|value| value.as_str()),
 			Some("$a_topic:test")
+		);
+
+		let state_path = base.join("state-room-a.jsonl");
+		audit_database_config(&db, &AuditConfig {
+			room_filter: Some("!room-a:test"),
+			selected_rooms: None,
+			samples_limit: 10,
+			suspects_path: None,
+			jobs: 1,
+			pdu_cache_bytes: DEFAULT_PDU_CACHE_BYTES,
+			trace_room: None,
+			trace_output: None,
+			state_output: Some(&state_path),
+			checkpoint: None,
+			resume: false,
+		})
+		.unwrap();
+		let state_lines = std::fs::read_to_string(&state_path)
+			.unwrap()
+			.lines()
+			.map(|line| rezzy::JsonValue::parse(line).unwrap())
+			.collect::<Vec<_>>();
+		assert_eq!(state_lines.len(), 8);
+		assert_eq!(
+			state_lines[7].get("kind").and_then(|value| value.as_str()),
+			Some("final_state")
+		);
+		assert!(
+			state_lines[7]
+				.get("state_after")
+				.and_then(|value| value.as_str())
+				.is_some()
+		);
+		assert_eq!(
+			state_lines[0]
+				.get("event_id")
+				.and_then(|value| value.as_str()),
+			Some("$a_create:test")
+		);
+		assert_eq!(
+			state_lines[0]
+				.get("allowed")
+				.and_then(|value| value.as_bool()),
+			Some(true)
+		);
+		assert!(
+			state_lines[0]
+				.get("state_before")
+				.and_then(|value| value.as_str())
+				.is_some()
+		);
+		assert!(
+			state_lines[0]
+				.get("state_after")
+				.and_then(|value| value.as_str())
+				.is_some()
 		);
 
 		drop(db);

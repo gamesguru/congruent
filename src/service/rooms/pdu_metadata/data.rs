@@ -8,7 +8,7 @@ use conduwuit::{
 	utils::{TryReadyExt, stream::TryIgnore, string_from_bytes, u64_from_u8},
 	warn,
 };
-use database::{Interfix, Map};
+use database::{Batch, Interfix, Map, serialize_key};
 use futures::{Stream, StreamExt, TryStreamExt};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
@@ -70,6 +70,13 @@ impl Data {
 		self.tofrom_relation.aput_raw::<BUFSIZE, _, _>(key, []);
 	}
 
+	/// Fallible variant used by rebuild, where a failed derived-cache write must
+	/// fail the operation instead of panicking or being ignored.
+	pub(super) fn try_add_relation(&self, from: u64, to: u64) -> Result<()> {
+		let key: &[u64] = &[to, from];
+		self.tofrom_relation.try_put::<&[u64], [u8; 0]>(key, [])
+	}
+
 	pub(super) fn get_relations_checked<'a>(
 		&'a self,
 		user_id: &'a UserId,
@@ -123,6 +130,29 @@ impl Data {
 			let key = (room_id, prev);
 			self.referencedevents.put_raw(key, []);
 		}
+	}
+
+	/// Batch variant of [`Self::mark_as_referenced`]: one metadata commit per
+	/// batch instead of one per predecessor edge.
+	pub(super) fn mark_as_referenced_batch<'a, I>(
+		&self,
+		room_id: &RoomId,
+		event_ids: I,
+	) -> Result<()>
+	where
+		I: IntoIterator<Item = &'a EventId>,
+	{
+		let mut batch = Batch::new();
+		let mut any = false;
+		for prev in event_ids {
+			let key = serialize_key((room_id, prev)).expect("failed to serialize edge key");
+			self.referencedevents.batch_put(&mut batch, &key, []);
+			any = true;
+		}
+		if any {
+			self.referencedevents.try_apply_batch(batch)?;
+		}
+		Ok(())
 	}
 
 	pub(super) async fn is_event_referenced(&self, room_id: &RoomId, event_id: &EventId) -> bool {

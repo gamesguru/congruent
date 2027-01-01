@@ -1,4 +1,8 @@
-use std::{cmp, collections::HashMap, future::ready};
+use std::{
+	cmp,
+	collections::{BTreeMap, HashMap},
+	future::ready,
+};
 
 use conduwuit::{
 	Err, Event, Pdu, Result, debug, debug_info, debug_warn, err, error, info,
@@ -172,6 +176,7 @@ async fn fresh(services: &Services) -> Result<()> {
 	db["global"].insert(POPULATE_TOPOLOGICAL_INDEX_MARKER, []);
 	db["global"].insert(POPULATE_SHORTPREVEVENTS_MARKER, []);
 	db["global"].insert(UNIFY_RAW_PDU_ID_MARKER, []);
+	db["global"].insert(UNIFY_THREAD_ROOT_ID_MARKER, []);
 	db["global"].insert(RECOUNT_THREADS_MARKER, []);
 
 	// Create the admin room and server user on first run
@@ -396,6 +401,18 @@ async fn migrate(services: &Services) -> Result<()> {
 		unify_raw_pdu_id_16_byte(services)
 			.await
 			.map_err(|e| err!("Failed to run 'unify_raw_pdu_id_16_byte': {e}"))?;
+	}
+
+	// Has its own marker because databases that already ran the migration above
+	// still have `threadid_userids` keys in the old layout.
+	if db["global"]
+		.get(UNIFY_THREAD_ROOT_ID_MARKER)
+		.await
+		.is_not_found()
+	{
+		info!("Running migration 'unify_thread_root_id_16_byte'");
+		unify_thread_root_id_16_byte(services)
+			.map_err(|e| err!("Failed to run 'unify_thread_root_id_16_byte': {e}"))?;
 	}
 
 	if db["global"]
@@ -730,36 +747,33 @@ async fn migrate_private_read_receipts(services: &Services) -> Result<()> {
 			legacy_key.push(0xFF);
 			legacy_key.extend_from_slice(user_id.as_bytes());
 
-			let event: slipstream::events::receipt::ReceiptEvent =
-				if let Some(legacy_event_map) = &legacy_event_map {
-					if let Ok(event_bytes) = legacy_event_map.get(&legacy_key).await {
-						with_event = with_event.saturating_add(1);
-						slipstream::codec::from_slice(&event_bytes).unwrap_or_else(|_| {
-							slipstream::events::receipt::ReceiptEvent {
-								content: slipstream::events::receipt::ReceiptEventContent(
-									std::collections::BTreeMap::new(),
-								),
-								room_id: room_id.clone(),
-							}
-						})
-					} else {
-						count_only = count_only.saturating_add(1);
+			let event: slipstream::events::receipt::ReceiptEvent = if let Some(legacy_event_map) =
+				&legacy_event_map
+			{
+				if let Ok(event_bytes) = legacy_event_map.get(&legacy_key).await {
+					with_event = with_event.saturating_add(1);
+					slipstream::codec::from_slice(&event_bytes).unwrap_or_else(|_| {
 						slipstream::events::receipt::ReceiptEvent {
 							content: slipstream::events::receipt::ReceiptEventContent(
-								std::collections::BTreeMap::new(),
+								BTreeMap::new(),
 							),
 							room_id: room_id.clone(),
 						}
-					}
+					})
 				} else {
 					count_only = count_only.saturating_add(1);
 					slipstream::events::receipt::ReceiptEvent {
-						content: slipstream::events::receipt::ReceiptEventContent(
-							std::collections::BTreeMap::new(),
-						),
+						content: slipstream::events::receipt::ReceiptEventContent(BTreeMap::new()),
 						room_id: room_id.clone(),
 					}
-				};
+				}
+			} else {
+				count_only = count_only.saturating_add(1);
+				slipstream::events::receipt::ReceiptEvent {
+					content: slipstream::events::receipt::ReceiptEventContent(BTreeMap::new()),
+					room_id: room_id.clone(),
+				}
+			};
 
 			let update_count = if let Some(legacy_update_map) = &legacy_update_map {
 				if let Ok(update_bytes) = legacy_update_map.get(&legacy_key).await {
@@ -2497,6 +2511,127 @@ async fn unify_raw_pdu_id_16_byte(services: &Services) -> Result<()> {
 	Ok(())
 }
 
+const UNIFY_THREAD_ROOT_ID_MARKER: &[u8] = b"unify_thread_root_id_16_byte";
+
+/// Thread participants by canonical root key, and the old keys they replace.
+struct ThreadRootRewrite {
+	rows: BTreeMap<[u8; 16], Vec<u8>>,
+	replaced: Vec<Vec<u8>>,
+	merged: usize,
+	malformed: usize,
+}
+
+/// Plans the rewrite of `threadid_userids` keys into the canonical layout.
+///
+/// Unlike the timeline rows, this map may hold canonical keys already, written
+/// since the timeline was migrated. The length of a key does not tell them
+/// apart, but its count does: an old normal count is small and positive, so its
+/// first byte is zero, which as a canonical key would be a backfilled count near
+/// `i64::MIN`. Canonical backfilled counts start with `0x7F`.
+fn plan_thread_root_rewrite(entries: &[(Vec<u8>, Vec<u8>)]) -> ThreadRootRewrite {
+	let mut plan = ThreadRootRewrite {
+		rows: BTreeMap::new(),
+		replaced: Vec::new(),
+		merged: 0,
+		malformed: 0,
+	};
+	let canonical: HashMap<&[u8], &[u8]> = entries
+		.iter()
+		.map(|(key, users)| (key.as_slice(), users.as_slice()))
+		.collect();
+
+	for (key, users) in entries {
+		let is_old = key.len() == 24 || (key.len() == 16 && key[8] == 0);
+		if !is_old {
+			if key.len() != 16 {
+				plan.malformed = plan.malformed.saturating_add(1);
+			}
+			continue;
+		}
+		let Some(new_key) = migrate_raw_pdu_key(key) else {
+			plan.malformed = plan.malformed.saturating_add(1);
+			continue;
+		};
+
+		plan.replaced.push(key.clone());
+		let existing = plan.rows.get(&new_key).cloned().or_else(|| {
+			canonical
+				.get(new_key.as_slice())
+				.map(|users| users.to_vec())
+		});
+		let row = match existing {
+			| Some(existing) => {
+				plan.merged = plan.merged.saturating_add(1);
+				merge_participants(&existing, users)
+			},
+			| None => users.clone(),
+		};
+		plan.rows.insert(new_key, row);
+	}
+
+	plan
+}
+
+/// Appends the participants in `old` that `current` lacks.
+fn merge_participants(current: &[u8], old: &[u8]) -> Vec<u8> {
+	let mut users: Vec<&[u8]> = current.split(|byte| *byte == 0xFF).collect();
+	for user in old.split(|byte| *byte == 0xFF) {
+		if !users.contains(&user) {
+			users.push(user);
+		}
+	}
+	users.join(&[0xFF][..])
+}
+
+/// Rewrites the thread root ids that `unify_raw_pdu_id_16_byte` left behind.
+fn unify_thread_root_id_16_byte(services: &Services) -> Result<()> {
+	let db = &services.db;
+	let threadid_userids = db["threadid_userids"].clone();
+	let room_pducount_eventid = db["room_pducount_eventid"].clone();
+
+	let plan = plan_thread_root_rewrite(&threadid_userids.raw_entries()?);
+
+	let mut unmatched = 0_usize;
+	for key in plan.rows.keys() {
+		match room_pducount_eventid.exists_blocking(key) {
+			| Ok(()) => {},
+			| Err(e) if e.is_not_found() => unmatched = unmatched.saturating_add(1),
+			| Err(e) => return Err(e),
+		}
+	}
+
+	// The rewrites and the marker commit together, so an interrupted start sees
+	// either the old keys or the finished result.
+	let _cork = db.cork_and_sync();
+	let mut batch = database::Batch::new();
+	for key in &plan.replaced {
+		threadid_userids.batch_delete(&mut batch, key);
+	}
+	for (key, users) in &plan.rows {
+		threadid_userids.batch_put(&mut batch, key, users);
+	}
+	if !plan.replaced.is_empty() {
+		// An earlier recount could not find the threads under the old keys.
+		db["global"].batch_delete(&mut batch, RECOUNT_THREADS_MARKER);
+	}
+	db["global"].batch_put(&mut batch, UNIFY_THREAD_ROOT_ID_MARKER, b"");
+	threadid_userids.try_apply_batch(batch)?;
+
+	info!(
+		"Thread root id unification complete. Rewrote {} keys, merged {}.",
+		plan.replaced.len(),
+		plan.merged
+	);
+	if unmatched > 0 || plan.malformed > 0 {
+		warn!(
+			"{unmatched} rewritten threads have a root that is not in the timeline and stay \
+			 hidden; {} malformed thread keys were left alone.",
+			plan.malformed
+		);
+	}
+	Ok(())
+}
+
 // MSC4500 LtHash accumulator migration, renumbered from the augmented-HAMT
 // branch's v19 to v22 so it can coexist with the v19-v21 set above.
 async fn db_lt_22(services: &Services) -> Result<()> {
@@ -2792,6 +2927,69 @@ mod tests {
 			"an old 24-byte backfilled key converts to the canonical 16-byte key"
 		);
 		assert_eq!(migrate_raw_pdu_key(&[0_u8; 17]), None);
+	}
+
+	fn thread_key(room: u64, count: i64) -> [u8; 16] {
+		let mut key = [0_u8; 16];
+		key[..8].copy_from_slice(&room.to_be_bytes());
+		key[8..].copy_from_slice(&conduwuit::matrix::pdu::Count::offset_binary_encoding(
+			count.to_be_bytes(),
+		));
+		key
+	}
+
+	fn old_thread_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = room.to_be_bytes().to_vec();
+		if count < 0 {
+			key.extend_from_slice(&[0_u8; 8]);
+		}
+		key.extend_from_slice(&count.to_be_bytes());
+		key
+	}
+
+	#[test]
+	fn thread_roots_in_both_old_layouts_are_rewritten() {
+		let entries = [
+			(old_thread_key(7, 1_635_228), b"@a:x".to_vec()),
+			(old_thread_key(7, -574_162), b"@b:x".to_vec()),
+		];
+
+		let plan = plan_thread_root_rewrite(&entries);
+		assert_eq!(plan.replaced.len(), 2);
+		assert_eq!(plan.rows[&thread_key(7, 1_635_228)], b"@a:x");
+		assert_eq!(plan.rows[&thread_key(7, -574_162)], b"@b:x");
+		assert_eq!((plan.merged, plan.malformed), (0, 0));
+	}
+
+	#[test]
+	fn canonical_thread_roots_are_left_alone() {
+		let entries = [
+			(thread_key(7, 42).to_vec(), b"@a:x".to_vec()),
+			(thread_key(7, -42).to_vec(), b"@b:x".to_vec()),
+		];
+
+		let plan = plan_thread_root_rewrite(&entries);
+		assert!(plan.replaced.is_empty());
+		assert!(plan.rows.is_empty());
+	}
+
+	#[test]
+	fn colliding_thread_roots_keep_every_participant() {
+		let entries = [
+			(old_thread_key(7, 42), b"@a:x\xFF@b:x".to_vec()),
+			(thread_key(7, 42).to_vec(), b"@b:x\xFF@c:x".to_vec()),
+		];
+
+		let plan = plan_thread_root_rewrite(&entries);
+		assert_eq!(plan.merged, 1);
+		assert_eq!(plan.rows[&thread_key(7, 42)], b"@b:x\xFF@c:x\xFF@a:x");
+	}
+
+	#[test]
+	fn malformed_thread_roots_are_reported() {
+		let plan = plan_thread_root_rewrite(&[(vec![0_u8; 17], b"@a:x".to_vec())]);
+		assert_eq!(plan.malformed, 1);
+		assert!(plan.replaced.is_empty());
 	}
 
 	#[test]

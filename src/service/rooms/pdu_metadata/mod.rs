@@ -317,10 +317,17 @@ impl crate::Service for Service {
 
 impl Service {
 	pub fn add_relation(&self, from: PduCount, to: PduCount) {
+		let _ = self.try_add_relation(from, to);
+	}
+
+	/// Fallible relation-index write for rebuilds, where a storage error must
+	/// not be silently dropped or turned into a panic.
+	pub fn try_add_relation(&self, from: PduCount, to: PduCount) -> Result<()> {
 		match (from, to) {
-			| (PduCount::Normal(f), PduCount::Normal(t)) => self.db.add_relation(f, t),
+			| (PduCount::Normal(f), PduCount::Normal(t)) => self.db.try_add_relation(f, t),
 			| _ => {
 				// TODO: Relations with backfilled pdus
+				Ok(())
 			},
 		}
 	}
@@ -409,6 +416,13 @@ impl Service {
 		I: Iterator<Item = &'a EventId>,
 	{
 		self.db.mark_as_referenced(room_id, event_ids);
+	}
+
+	pub fn mark_as_referenced_batch<'a, I>(&self, room_id: &RoomId, event_ids: I) -> Result<()>
+	where
+		I: IntoIterator<Item = &'a EventId>,
+	{
+		self.db.mark_as_referenced_batch(room_id, event_ids)
 	}
 
 	#[inline]
