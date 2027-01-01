@@ -2874,8 +2874,8 @@ mod tests {
 			state_key: state_key.map(str::to_owned),
 			sender: "@alice:test.conduwuit.local".to_owned(),
 			content: rezzy::JsonValue::parse(content).unwrap(),
-			prev_events: prev.iter().map(|id| id.to_string()).collect(),
-			auth_events: auth.iter().map(|id| id.to_string()).collect(),
+			prev_events: prev.iter().map(ToString::to_string).collect(),
+			auth_events: auth.iter().map(ToString::to_string).collect(),
 			depth,
 			room_id: Some(rezzy::RoomId::new(room_id.as_str())),
 			..Default::default()
