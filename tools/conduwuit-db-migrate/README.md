@@ -110,6 +110,11 @@ checks, while retaining source soft-fail verdicts. Pre-v20 boolean flags in
 codes when present. Legacy cached keys are exported as permanent keys; no notary
 payload is synthesized.
 
+Only `eventid_pduid` and `room_pducount_eventid` place an event in the timeline.
+A `pduid_pdu` body that neither mentions is exported without a position, and its
+source key and old position are listed in `unindexed-events.ndjson`. That file is
+a report, not an import input. If both indexes are empty the export is refused.
+
 ```text
 cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
   list /run/media/shane/shane4tb-ent/vps/wombatx/var/lib/conduwuit

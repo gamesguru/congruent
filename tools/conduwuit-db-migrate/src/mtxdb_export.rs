@@ -419,6 +419,53 @@ fn check_indexed_rooms(
 	refuse_contradictions(&contradictions)
 }
 
+/// A `pduid_pdu` body that neither timeline index mentions.
+///
+/// Only its key suggests where it once was, and reordering a room left such
+/// keys behind, so this is kept as evidence and never used as a position.
+struct UnindexedBody {
+	event_id: String,
+	room_id: String,
+	source_key: Vec<u8>,
+	legacy_position: IndexPosition,
+}
+
+/// Reported next to the room files. The name must not end in `.jsonl`, because
+/// the whole directory is imported as `*.jsonl`.
+const UNINDEXED_REPORT: &str = "unindexed-events.ndjson";
+
+/// Writes where each unindexed body came from, and which event the index has at
+/// its old position, if any.
+fn write_unindexed_report(
+	path: &Path,
+	bodies: &[UnindexedBody],
+	index_positions: &HashMap<String, IndexPosition>,
+) -> ExportResult<()> {
+	let holders: HashMap<IndexPosition, &str> = index_positions
+		.iter()
+		.map(|(id, position)| (*position, id.as_str()))
+		.collect();
+	let mut writer = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+	for body in bodies {
+		let mut record = Object::new();
+		record.insert("event_id".into(), Value::String(body.event_id.clone()));
+		record.insert("room_id".into(), Value::String(body.room_id.clone()));
+		record.insert("source_table".into(), Value::String("pduid_pdu".into()));
+		record.insert("source_key".into(), Value::String(hex(&body.source_key)));
+		record.insert(
+			"legacy_stream_ordering".into(),
+			codec::to_value(&body.legacy_position.count),
+		);
+		if let Some(holder) = holders.get(&body.legacy_position) {
+			record.insert("position_held_by".into(), Value::String((*holder).to_owned()));
+		}
+		writer.write_all(codec::to_string(&Value::Object(record)).as_bytes())?;
+		writer.write_all(b"\n")?;
+	}
+	writer.flush()?;
+	Ok(())
+}
+
 fn refuse_contradictions(contradictions: &[String]) -> Result<(), String> {
 	const SHOWN: usize = 10;
 	if contradictions.is_empty() {
@@ -1169,24 +1216,27 @@ pub fn export(
 		add(event);
 	}
 	// Legacy layout: timeline PDUs were keyed by their packed PDU id.
+	let mut unindexed_bodies: Vec<UnindexedBody> = Vec::new();
 	for (pdu_id, raw) in rows(&db, "pduid_pdu")? {
 		// The PDU body is authoritative for its event ID. The eventid_pduid /
 		// room_pducount_eventid indexes can be stale in old databases, so never
 		// use a secondary index as the fallback identity. These rows are
 		// timeline PDUs, so pass the fallback as None.
-		let (mut event, mismatch) = parse_pdu(&raw, None, &mut event_to_room)
+		let (event, mismatch) = parse_pdu(&raw, None, &mut event_to_room)
 			.map_err(|error| format!("bad pduid_pdu row {}: {error}", hex(&pdu_id)))?;
 		// The server never rewrote this legacy table, even in databases whose
 		// index tables use the newer encoding.
-		let body_position = decode_stream_ordering("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
-		timeline_ids.insert(event.id.clone());
-		if event.stream_ordering.is_none() {
-			// Reordering a room moved its index rows but not these keys, so a
-			// key here can name a position that now belongs to another event.
-			event.stream_ordering = event_to_stream_order
-				.get(&event.id)
-				.copied()
-				.or(Some(body_position));
+		let legacy_position = IndexPosition::decode("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
+		// Reordering a room moved its index rows but not these keys, so a key
+		// here can name a position that now belongs to another event. Only the
+		// indexes, which `add` applies, place an event in the timeline.
+		if !index_positions.contains_key(&event.id) {
+			unindexed_bodies.push(UnindexedBody {
+				event_id: event.id.clone(),
+				room_id: event.room.clone(),
+				source_key: pdu_id,
+				legacy_position,
+			});
 		}
 		id_mismatches += usize::from(mismatch);
 		add(event);
@@ -1204,6 +1254,14 @@ pub fn export(
 		outlier_ids.insert(event.id.clone());
 		id_mismatches += usize::from(mismatch);
 		add(event);
+	}
+	if index_positions.is_empty() && !unindexed_bodies.is_empty() {
+		return Err(format!(
+			"pduid_pdu has {} events, but eventid_pduid and room_pducount_eventid are empty; \
+			 rebuild the timeline indexes before exporting",
+			unindexed_bodies.len()
+		)
+		.into());
 	}
 	if id_mismatches > 0 {
 		eprintln!(
@@ -1224,15 +1282,29 @@ pub fn export(
 			 includes them"
 		);
 	}
-	let unpositioned_outliers = events
+	// Another copy of the event may have been placed through a stale index key.
+	unindexed_bodies.retain(|body| {
+		events
+			.get(&body.room_id)
+			.and_then(|by_id| by_id.get(&body.event_id))
+			.is_some_and(|event| event.stream_ordering.is_none())
+	});
+	if !unindexed_bodies.is_empty() {
+		eprintln!(
+			"warning: {} pduid_pdu bodies are in no timeline index; exported without a timeline \
+			 position and listed in {UNINDEXED_REPORT}",
+			unindexed_bodies.len()
+		);
+	}
+	let unpositioned = events
 		.values()
 		.flat_map(BTreeMap::values)
 		.filter(|event| event.stream_ordering.is_none())
 		.count();
-	if unpositioned_outliers > 0 {
+	if unpositioned > 0 {
 		eprintln!(
-			"note: {unpositioned_outliers} outlier events have no timeline position and stay \
-			 out of the timeline index"
+			"note: {unpositioned} events, including outliers, have no timeline position and \
+			 stay out of the timeline index"
 		);
 	}
 	if events.is_empty() {
@@ -1255,6 +1327,10 @@ pub fn export(
 			.as_millis()
 			.try_into()?;
 		let keys = write_keys(&db, &stage.join("server-keys.jsonl"), &observed, exported_at_ms)?;
+		if !unindexed_bodies.is_empty() {
+			let report = stage.join(UNINDEXED_REPORT);
+			write_unindexed_report(&report, &unindexed_bodies, &index_positions)?;
+		}
 		fs::rename(&stage, out_dir)?;
 		eprintln!(
 			"Exported {total} room events and {keys} signing-key records to {}",
@@ -1925,6 +2001,10 @@ mod tests {
 			.unwrap();
 		db.put_cf(cf("pduid_pdu"), old_backfilled_count_key(7, -5), body("$pduid_backfilled"))
 			.unwrap();
+		// No index mentions this one or the two above, and the index gives its
+		// old position to `$normal`.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 42), body("$displaced"))
+			.unwrap();
 
 		db.put_cf(cf("roomid_shortroomid"), room, 7_u64.to_be_bytes())
 			.unwrap();
@@ -2003,10 +2083,9 @@ mod tests {
 					.and_then(Value::as_str)
 					.unwrap()
 					.to_owned();
-				let position = record
-					.get("stream_ordering")
-					.and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|n| n as i64)))
-					.unwrap();
+				let position = record.get("stream_ordering").and_then(|value| {
+					value.as_i64().or_else(|| value.as_u64().map(|n| n as i64))
+				});
 				// The original body survives, and a status the source never
 				// recorded stays absent rather than being exported as false.
 				let text = record
@@ -2020,17 +2099,69 @@ mod tests {
 				}
 				positions.insert(id, position);
 			}
+			// Events that no index mentions are kept, but not in the timeline.
 			let expected = BTreeMap::from([
-				("$backfilled".to_owned(), -7_i64),
-				("$moved".to_owned(), -20_i64),
-				("$normal".to_owned(), 42_i64),
-				("$occupant".to_owned(), 30_i64),
-				("$pduid_backfilled".to_owned(), -5_i64),
-				("$pduid_normal".to_owned(), 17_i64),
-				("$renumbered".to_owned(), 50_i64),
+				("$backfilled".to_owned(), Some(-7_i64)),
+				("$displaced".to_owned(), None),
+				("$moved".to_owned(), Some(-20)),
+				("$normal".to_owned(), Some(42)),
+				("$occupant".to_owned(), Some(30)),
+				("$pduid_backfilled".to_owned(), None),
+				("$pduid_normal".to_owned(), None),
+				("$renumbered".to_owned(), Some(50)),
 			]);
 			assert_eq!(positions, expected, "{label}");
+
+			let report = fs::read_to_string(out1.join(UNINDEXED_REPORT)).unwrap();
+			let mut reported = BTreeMap::new();
+			for line in report.lines() {
+				let record = Value::parse_bytes(line.as_bytes()).unwrap();
+				let text = |field: &str| {
+					record
+						.get(field)
+						.and_then(Value::as_str)
+						.map(ToOwned::to_owned)
+				};
+				assert_eq!(text("source_table").as_deref(), Some("pduid_pdu"), "{label}");
+				assert_eq!(text("room_id").as_deref(), Some("!room:example.org"), "{label}");
+				let values = (text("source_key").unwrap(), text("position_held_by"));
+				reported.insert(text("event_id").unwrap(), values);
+			}
+			let expected = BTreeMap::from([
+				(
+					"$displaced".to_owned(),
+					(hex(&old_normal_count_key(7, 42)), Some("$normal".to_owned())),
+				),
+				("$pduid_backfilled".to_owned(), (hex(&old_backfilled_count_key(7, -5)), None)),
+				("$pduid_normal".to_owned(), (hex(&old_normal_count_key(7, 17)), None)),
+			]);
+			assert_eq!(reported, expected, "{label}");
 			let _ = fs::remove_dir_all(&root);
 		}
+	}
+
+	#[test]
+	fn bodies_without_any_timeline_index_are_refused() {
+		let root = std::env::temp_dir()
+			.join(format!("mtxdb-export-missing-indexes-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&root);
+		fs::create_dir_all(&root).unwrap();
+		let rocks = root.join("rocks");
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &rocks, ["pduid_pdu"]).unwrap();
+		let body = br#"{"event_id":"$a","room_id":"!room:example.org","type":"m.room.message","content":{},"prev_events":[],"auth_events":[]}"#;
+		db.put_cf(db.cf_handle("pduid_pdu").unwrap(), old_normal_count_key(7, 1), body)
+			.unwrap();
+		drop(db);
+
+		let out = root.join("out");
+		let error = export(&rocks, &out, Some("example.org"))
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("rebuild the timeline indexes"), "{error}");
+		assert!(!out.exists());
+		let _ = fs::remove_dir_all(&root);
 	}
 }
