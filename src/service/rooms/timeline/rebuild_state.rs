@@ -307,6 +307,14 @@ fn timeline_has_cycle(events_meta: &[EventMeta], event_set: &HashSet<OwnedEventI
 #[inline]
 fn to_usize(v: u32) -> usize { usize::try_from(v).expect("u32 fits in usize") }
 
+/// Verdict flags for the timeline events being replayed.
+#[derive(Default)]
+struct RebuildVerdicts {
+	rejected_ids: HashSet<OwnedEventId>,
+	soft_failed_ids: HashSet<OwnedEventId>,
+	rejection_codes: HashMap<OwnedEventId, u8>,
+}
+
 /// Shared context threaded through all phases of rebuild_state.
 /// Metadata carries everything needed for the walk; state event PDUs
 /// are kept in-memory so fork resolution never hits RocksDB.
@@ -325,6 +333,11 @@ struct RebuildCtx {
 	/// State event PDUs indexed by the same u32 as eid_to_idx.
 	/// `None` for message events (never needed for resolution).
 	state_pdus: Vec<Option<rezzy::LeanEvent>>,
+	/// Events carrying a rejection or soft-fail verdict. Rejected events never
+	/// contribute state; soft-failed events participate normally but are kept
+	/// out of the forward extremities when nothing builds on them.
+	rejected_ids: HashSet<OwnedEventId>,
+	soft_failed_ids: HashSet<OwnedEventId>,
 }
 
 impl RebuildCtx {
@@ -345,8 +358,8 @@ impl RebuildCtx {
 	}
 
 	/// Whether fork resolution for a merge depends on an incomplete auth chain
-	/// or on event records whose rejected/soft-failed status replay tracks
-	/// separately. Such a merge and its descendants must be unverifiable.
+	/// or on rejected event records which replay excludes from state. Such a
+	/// merge and its descendants must be unverifiable.
 	fn fork_resolution_untrusted(
 		&self,
 		merge_event_id: &OwnedEventId,
@@ -411,22 +424,26 @@ impl super::Service {
 	/// by full PduEvent JSON. For a 60K-event room this uses ~50MB instead of
 	/// the previous ~4GB.
 	///
-	/// Timeline events are authoritative, so a successful rebuild clears their
-	/// rejections, except of events rejected again while it ran. They are cleared
-	/// last, once the rebuilt state is published.
-	///
-	/// A rebuild that fails before publishing the state clears no verdict. One
-	/// that fails while clearing has already published the state and may have
-	/// cleared some of the rejections, because each verdict bucket commits
-	/// separately. Running the rebuild again clears the rest.
+	/// Rejected events are excluded from state resolution. Soft-failed events
+	/// participate in resolution normally, but are left out when choosing the
+	/// room's latest events if nothing builds on them. Soft-fail verdicts are
+	/// never cleared. A rejection is cleared only when the event passes
+	/// authorization again against the rebuilt state with its full auth
+	/// context; missing context keeps the rejection.
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
-		// Before the verdicts are read, so that no later rejection is missed.
+		// Before verdicts are read, so rejections landing during the rebuild are
+		// not cleared.
 		let rejection_watch = self.services.pdu_metadata.watch_rejections();
 
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
-		let (events_meta, room_version, state_pdus, _diagnostics, rejections) =
+		let (events_meta, room_version, state_pdus, _diagnostics, verdicts) =
 			self.rebuild_stream_events(room_id, false).await?;
+		let RebuildVerdicts {
+			rejected_ids,
+			soft_failed_ids,
+			rejection_codes,
+		} = verdicts;
 		eprintln!("[rebuild_state] Phase 1 done: {} events", events_meta.len());
 
 		let event_set: HashSet<OwnedEventId> =
@@ -456,6 +473,8 @@ impl super::Service {
 			auth_chain_bitmaps,
 			auth_chain_incomplete,
 			state_pdus,
+			rejected_ids,
+			soft_failed_ids,
 		};
 
 		// Phase 3+4: In-memory state walk with eviction + inline DB writes
@@ -463,6 +482,18 @@ impl super::Service {
 		let (event_root, current_root) =
 			Box::pin(self.rebuild_walk_and_write(room_id, &ctx)).await?;
 		eprintln!("[rebuild_state] Phase 3+4 done: {} roots computed", event_root.len());
+
+		// Reauthorize rejected events against the state before them. They were
+		// excluded from the walk, so their own root is the state before them.
+		let mut reauthorized = HashMap::new();
+		for (event_id, code) in &rejection_codes {
+			if self
+				.reauthorizes_rejected_event(room_id, event_id, &ctx, &event_root)
+				.await
+			{
+				reauthorized.insert(event_id.clone(), *code);
+			}
+		}
 
 		// Phase 5: Final multi-head extremity merge
 		eprintln!("[rebuild_state] Phase 5: merge extremities...");
@@ -483,16 +514,117 @@ impl super::Service {
 			&state_lock,
 			&[],
 		)?;
-		// The state is published by now. A failure here may leave only some of the
-		// rejections cleared; rerunning the rebuild clears the rest.
 		self.services
 			.pdu_metadata
-			.clear_rejections(&rejections, &rejection_watch)?;
+			.clear_rejections(&reauthorized, &rejection_watch)?;
 		self.services.state_cache.update_joined_count(room_id).await;
 		self.services.state.clear_state_rebuild_pending(room_id);
 
 		eprintln!("[rebuild_state] Phase 6 done: state applied");
 		Ok(())
+	}
+
+	fn load_rebuilt_state(
+		&self,
+		room_id: &RoomId,
+		root: &rezzy::hamt::RootHandle,
+		room_version: &RoomVersionId,
+	) -> Result<StateMap<OwnedEventId>> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
+		let structural_key = rooms::state_hamt::room_structural_key(room_id);
+		let leaves = self.services.state_hamt.store.collect_entries_batched(
+			room_id.as_bytes(),
+			&structural_key,
+			&root.structural_hash,
+		)?;
+		leaves
+			.into_iter()
+			.map(|(key, value)| {
+				self.services
+					.state_hamt
+					.parse_entry_in(room_version, &key, &value)
+			})
+			.collect()
+	}
+
+	async fn reauthorizes_rejected_event(
+		&self,
+		room_id: &RoomId,
+		event_id: &OwnedEventId,
+		ctx: &RebuildCtx,
+		event_root: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
+	) -> bool {
+		let Some(root) = event_root.get(event_id) else {
+			return false;
+		};
+		let Ok(state) = self.load_rebuilt_state(room_id, root, &ctx.room_version) else {
+			return false;
+		};
+		let Ok(pdu) = self.get_pdu_in_room(room_id, event_id) else {
+			return false;
+		};
+		let Ok(content) = rezzy::JsonValue::parse(pdu.content.get()) else {
+			return false;
+		};
+		let create_key = (StateEventType::RoomCreate, StateKey::from(String::new()));
+		let Some(create_id) = state.get(&create_key).cloned() else {
+			return false;
+		};
+
+		let mut starting_ids = vec![event_id.clone(), create_id];
+		let mut required = Vec::new();
+		for (kind, state_key) in rezzy::auth::auth_types_for_event(
+			pdu.kind.as_ref(),
+			pdu.sender.as_str(),
+			pdu.state_key(),
+			&content,
+			ctx.state_res_version,
+			rooms::auth_adapter::auth_selection_version(&ctx.room_version),
+		) {
+			let kind = StateEventType::from(kind.as_str());
+			let state_key = StateKey::from(state_key);
+			let Some(id) = state.get(&(kind.clone(), state_key.clone())) else {
+				continue;
+			};
+			if !starting_ids.contains(id) {
+				starting_ids.push(id.clone());
+			}
+			required.push((kind, state_key, id.clone()));
+		}
+
+		let Ok(events) = self.get_mtxdb_auth_context(room_id, &starting_ids) else {
+			debug!(
+				%event_id,
+				"rebuild_state: keeping rejection; auth context is incomplete"
+			);
+			return false;
+		};
+		let context: HashMap<OwnedEventId, conduwuit::PduEvent> = events
+			.into_iter()
+			.map(|event| (event.event_id.clone(), event))
+			.collect();
+		let Some(create_pdu) = context.get(&starting_ids[1]) else {
+			return false;
+		};
+		let mut auth_events = HashMap::new();
+		for (kind, state_key, id) in required {
+			let Some(auth_pdu) = context.get(&id) else {
+				return false;
+			};
+			if auth_pdu.kind != TimelineEventType::from(kind.clone())
+				|| auth_pdu.state_key() != Some(state_key.as_str())
+			{
+				return false;
+			}
+			auth_events.insert((kind, state_key), auth_pdu.clone());
+		}
+		let provider = rooms::auth_adapter::PduStateProvider::from_ruma_map(&auth_events)
+			.with_create_event(Some(create_pdu));
+		rooms::auth_adapter::rezzy_auth_check(&pdu, &provider, &ctx.room_version)
 	}
 
 	/// Reads the timeline and checks stored per-event state roots against state
@@ -851,29 +983,8 @@ impl super::Service {
 		room_id: &RoomId,
 		collect_repair: bool,
 	) -> Result<ReplayData> {
-		let (events_meta, room_version, mut state_pdus, diagnostics, _) =
+		let (events_meta, room_version, state_pdus, diagnostics, verdicts) =
 			self.rebuild_stream_events(room_id, true).await?;
-
-		// Replay tracks rejected and soft-failed events separately from the raw
-		// event records. Reflect those flags in the records used for fork
-		// resolution too, and keep the affected event IDs so a merge whose auth
-		// context uses one is treated as unverifiable.
-		let mut rejected_ids = HashSet::new();
-		let mut soft_failed_ids = HashSet::new();
-		for (i, (eid, ..)) in events_meta.iter().enumerate() {
-			let rejected = self.services.pdu_metadata.is_event_rejected(eid)?;
-			let soft_failed = self.services.pdu_metadata.is_event_soft_failed(eid)?;
-			if rejected {
-				rejected_ids.insert(eid.clone());
-			}
-			if soft_failed {
-				soft_failed_ids.insert(eid.clone());
-			}
-			if let Some(Some(lean)) = state_pdus.get_mut(i) {
-				lean.rejected = rejected;
-				lean.soft_fail = soft_failed;
-			}
-		}
 
 		let event_set: HashSet<OwnedEventId> =
 			events_meta.iter().map(|(eid, ..)| eid.clone()).collect();
@@ -890,6 +1001,8 @@ impl super::Service {
 			auth_chain_bitmaps,
 			auth_chain_incomplete,
 			state_pdus,
+			rejected_ids: verdicts.rejected_ids,
+			soft_failed_ids: verdicts.soft_failed_ids,
 		};
 
 		let mut lean_events: HashMap<String, rezzy::LeanEvent> =
@@ -909,13 +1022,12 @@ impl super::Service {
 					..Default::default()
 				}
 			};
-			lean.rejected = rejected_ids.contains(eid);
-			lean.soft_fail = soft_failed_ids.contains(eid);
+			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
 
-		let mut untrusted_fork_events: HashSet<OwnedEventId> =
-			rejected_ids.union(&soft_failed_ids).cloned().collect();
+		let mut untrusted_fork_events: HashSet<OwnedEventId> = ctx.rejected_ids.clone();
 
 		let empty_hash = rezzy::incremental::LtHash::default().digest();
 		let mut state_after: HashMap<OwnedEventId, rezzy::SharedState<String>> =
@@ -972,8 +1084,8 @@ impl super::Service {
 				let refs: Vec<&StateMap<OwnedEventId>> = fork_states.iter().collect();
 				let untrusted = ctx.fork_resolution_untrusted(eid, &refs, &untrusted_fork_events);
 				// A merge whose fork resolution depends on an incomplete auth chain
-				// or rejected/soft-failed records is not trusted; do not let its
-				// output feed any later state association either.
+				// or rejected records is not trusted; do not let its output feed
+				// any later state association either.
 				let resolved = if untrusted {
 					StateMap::new()
 				} else {
@@ -993,7 +1105,7 @@ impl super::Service {
 			let early_taint = if untrusted_fork
 				|| prev_taint == ReplayTaint::Untrusted
 				|| (prev_taint == ReplayTaint::MissingPredecessor
-					&& (rejected_ids.contains(eid) || soft_failed_ids.contains(eid)))
+					&& ctx.rejected_ids.contains(eid))
 			{
 				Some(ReplayTaint::Untrusted)
 			} else if missing_parent || prev_taint == ReplayTaint::MissingPredecessor {
@@ -1008,20 +1120,17 @@ impl super::Service {
 				let event = lean_events
 					.get(eid.as_str())
 					.expect("every event has a LeanEvent");
-				if rejected_ids.contains(eid) {
+				if ctx.rejected_ids.contains(eid) {
 					Some(AuditAuthOutcome::Denied)
 				} else {
-					let outcome =
-						audit_auth_check(event, &state_before, &lean_events, &ctx.room_version);
-					if soft_failed_ids.contains(eid)
-						&& !matches!(outcome, AuditAuthOutcome::Denied)
-					{
-						// Exclude or quarantine a soft-failed event without turning
-						// the soft-fail marker into an authorization rejection.
-						Some(AuditAuthOutcome::Unverifiable)
-					} else {
-						Some(outcome)
-					}
+					// Soft-failed events are auth-checked and replayed like any
+					// other event; their verdict is preserved separately.
+					Some(audit_auth_check(
+						event,
+						&state_before,
+						&lean_events,
+						&ctx.room_version,
+					))
 				}
 			};
 
@@ -1161,8 +1270,8 @@ impl super::Service {
 	// Now extracts auth_events and event_type directly, eliminating the need
 	// for Phase 2 (prefetch).
 	//
-	// Never writes verdicts. The last element holds the rejection codes of the
-	// timeline events, for the caller to clear after a successful rebuild.
+	// Never writes verdicts. The last element holds the verdict flags observed
+	// for the timeline events, so replay and resolution agree on them.
 
 	async fn rebuild_stream_events(
 		&self,
@@ -1173,7 +1282,7 @@ impl super::Service {
 		RoomVersionId,
 		Vec<Option<rezzy::LeanEvent>>,
 		TimelineReadDiagnostics,
-		HashMap<OwnedEventId, u8>,
+		RebuildVerdicts,
 	)> {
 		// Small in tests, so that they cross batch boundaries.
 		const PDU_BATCH: usize = if cfg!(test) { 4 } else { 4096 };
@@ -1199,7 +1308,7 @@ impl super::Service {
 
 		let mut events_meta: Vec<EventMeta> = Vec::new();
 		let mut state_pdus: Vec<Option<rezzy::LeanEvent>> = Vec::new();
-		let mut rejections: HashMap<OwnedEventId, u8> = HashMap::new();
+		let mut verdict_flags = RebuildVerdicts::default();
 		let mut room_version = if read_only {
 			self.services
 				.short
@@ -1215,15 +1324,7 @@ impl super::Service {
 		};
 
 		for chunk in sorted.chunks(PDU_BATCH) {
-			let verdicts = self.services.pdu_metadata.get_verdicts(chunk.iter())?;
-			rejections.extend(
-				chunk
-					.iter()
-					.zip(verdicts)
-					.filter_map(|(event_id, verdict)| {
-						verdict?.rejection.map(|code| (event_id.clone(), code))
-					}),
-			);
+			let chunk_verdicts = self.services.pdu_metadata.get_verdicts(chunk.iter())?;
 			let mut references: Vec<OwnedEventId> = Vec::new();
 			let mut joins: Vec<OwnedUserId> = Vec::new();
 			let db = self.db.clone();
@@ -1259,7 +1360,7 @@ impl super::Service {
 					return Err(conduwuit::err!(Database("rebuild_state: {e} for {eid}")));
 				}
 			}
-			for (eid, result) in chunk.iter().cloned().zip(batch) {
+			for ((eid, result), verdict) in chunk.iter().cloned().zip(batch).zip(chunk_verdicts) {
 				let count = entries.get(&eid).map(|entry| entry.0);
 				let pdu = match result {
 					| Ok(pdu) => pdu,
@@ -1268,6 +1369,18 @@ impl super::Service {
 						continue;
 					},
 				};
+				let rejection = verdict.as_ref().and_then(|value| value.rejection);
+				let rejected = rejection.is_some();
+				let soft_failed = verdict
+					.as_ref()
+					.is_some_and(|value| value.soft_fail.is_some());
+				if let Some(code) = rejection {
+					verdict_flags.rejected_ids.insert(eid.clone());
+					verdict_flags.rejection_codes.insert(eid.clone(), code);
+				}
+				if soft_failed {
+					verdict_flags.soft_failed_ids.insert(eid.clone());
+				}
 				let prev: Vec<OwnedEventId> = pdu.prev_events().map(ToOwned::to_owned).collect();
 				let auth: Vec<OwnedEventId> = pdu.auth_events().map(ToOwned::to_owned).collect();
 				let is_state = pdu.state_key().is_some();
@@ -1329,7 +1442,10 @@ impl super::Service {
 				// Keep state event PDUs for fork resolution; the read-only audit
 				// also needs full events to recheck authorization.
 				state_pdus.push(if is_state || read_only {
-					Some(pdu_to_lean(&pdu, room_id))
+					let mut lean = pdu_to_lean(&pdu, room_id);
+					lean.rejected = rejected;
+					lean.soft_fail = soft_failed;
+					Some(lean)
 				} else {
 					None
 				});
@@ -1354,7 +1470,7 @@ impl super::Service {
 			start.elapsed(),
 			room_version,
 		);
-		Ok((events_meta, room_version, state_pdus, diagnostics, rejections))
+		Ok((events_meta, room_version, state_pdus, diagnostics, verdict_flags))
 	}
 
 	// ── Phase 2b: Pre-compute auth chains bottom-up ──
@@ -1690,6 +1806,55 @@ impl StateUpdates {
 	}
 }
 
+/// The room's latest events, ignoring soft-failed leaves. Soft-failed events
+/// still contribute to the state of later events, but a soft-failed event with
+/// no non-soft-failed descendant is not a forward extremity.
+fn latest_event_ids<'a>(
+	events_meta: &'a [EventMeta],
+	event_set: &HashSet<OwnedEventId>,
+	soft_failed_ids: &HashSet<OwnedEventId>,
+) -> Vec<&'a OwnedEventId> {
+	let mut lone_children: HashMap<&'a OwnedEventId, usize> =
+		events_meta.iter().map(|(eid, ..)| (eid, 0_usize)).collect();
+	let prev_by_id: HashMap<&'a OwnedEventId, &'a [OwnedEventId]> = events_meta
+		.iter()
+		.map(|(eid, prev, ..)| (eid, prev.as_slice()))
+		.collect();
+	for (_, prev_events, ..) in events_meta {
+		for parent in prev_events {
+			if event_set.contains(parent)
+				&& let Some(count) = lone_children.get_mut(parent)
+			{
+				*count = count.saturating_add(1);
+			}
+		}
+	}
+
+	let mut queue: Vec<&'a OwnedEventId> = lone_children
+		.iter()
+		.filter_map(|(&eid, &count)| (count == 0).then_some(eid))
+		.collect();
+	let mut latest = Vec::new();
+	while let Some(eid) = queue.pop() {
+		if !soft_failed_ids.contains(eid) {
+			latest.push(eid);
+			continue;
+		}
+		let Some(parents) = prev_by_id.get(eid) else {
+			continue;
+		};
+		for parent in *parents {
+			if let Some(count) = lone_children.get_mut(parent) {
+				*count = count.saturating_sub(1);
+				if *count == 0 {
+					queue.push(parent);
+				}
+			}
+		}
+	}
+	latest
+}
+
 impl super::Service {
 	// ── Phase 3+4: Batch state computation via rezzy + inline DB writes ──
 	//
@@ -1726,7 +1891,7 @@ impl super::Service {
 			HashMap::with_capacity(ctx.events_meta.len());
 
 		for (i, (eid, prev, auth, _state_key, depth)) in ctx.events_meta.iter().enumerate() {
-			let lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
+			let mut lean = if let Some(Some(lean_ev)) = ctx.state_pdus.get(i) {
 				// State event: full LeanEvent with content for resolution
 				lean_ev.clone()
 			} else {
@@ -1742,6 +1907,8 @@ impl super::Service {
 					..Default::default()
 				}
 			};
+			lean.rejected = ctx.rejected_ids.contains(eid);
+			lean.soft_fail = ctx.soft_failed_ids.contains(eid);
 			lean_events.insert(eid.to_string(), lean);
 		}
 		debug!(
@@ -2110,7 +2277,11 @@ impl super::Service {
 		let mut auth_context: HashMap<String, rezzy::LeanEvent> = HashMap::new();
 		for &idx in &all_needed_indices {
 			if let Some(Some(lean_ev)) = ctx.state_pdus.get(to_usize(idx)) {
-				auth_context.insert(ctx.idx_to_eid[to_usize(idx)].to_string(), lean_ev.clone());
+				let eid = &ctx.idx_to_eid[to_usize(idx)];
+				let mut lean = lean_ev.clone();
+				lean.rejected = ctx.rejected_ids.contains(eid);
+				lean.soft_fail = ctx.soft_failed_ids.contains(eid);
+				auth_context.insert(eid.to_string(), lean);
 			}
 		}
 		eprintln!(
@@ -2215,40 +2386,28 @@ impl super::Service {
 		room_id: &RoomId,
 		ctx: &RebuildCtx,
 		event_root: &HashMap<OwnedEventId, rezzy::hamt::RootHandle>,
-		current_root: rezzy::hamt::RootHandle,
+		_current_root: rezzy::hamt::RootHandle,
 	) -> Result<rezzy::hamt::RootHandle> {
-		let mut has_children: HashSet<&OwnedEventId> = HashSet::new();
-		for (_, prev_events, ..) in &ctx.events_meta {
-			for parent in prev_events {
-				if ctx.event_set.contains(parent) {
-					has_children.insert(parent);
-				}
-			}
-		}
-
-		let extremity_roots: Vec<rezzy::hamt::RootHandle> = ctx
-			.events_meta
+		let latest = latest_event_ids(&ctx.events_meta, &ctx.event_set, &ctx.soft_failed_ids);
+		let extremity_roots: Vec<rezzy::hamt::RootHandle> = latest
 			.iter()
-			.map(|(eid, ..)| eid)
-			.filter(|eid| !has_children.contains(eid))
-			.filter_map(|eid| event_root.get(eid).cloned())
+			.filter_map(|eid| event_root.get(*eid).cloned())
 			.collect::<HashSet<_>>()
 			.into_iter()
 			.collect();
+		let num_extremities = latest.len();
 
-		let num_extremities = ctx
-			.events_meta
-			.iter()
-			.map(|(eid, ..)| eid)
-			.filter(|eid| !has_children.contains(eid))
-			.count();
-
-		if extremity_roots.len() <= 1 {
+		if extremity_roots.len() == 1 {
 			eprintln!(
 				"[rebuild_state] Phase 5: {num_extremities} extremities, all share 1 root — \
 				 skip merge",
 			);
-			return Ok(current_root);
+			return Ok(extremity_roots[0].clone());
+		}
+		if extremity_roots.is_empty() {
+			return Err(err!(Database(
+				"rebuild_state: no eligible forward extremities for {room_id}"
+			)));
 		}
 
 		eprintln!(
@@ -2263,11 +2422,7 @@ impl super::Service {
 		let mut fork_states: Vec<StateMap<OwnedEventId>> =
 			Vec::with_capacity(extremity_roots.len());
 		for root in &extremity_roots {
-			fork_states.push(
-				self.services
-					.state_accessor
-					.load_full_state_hamt(room_id, root)?,
-			);
+			fork_states.push(self.load_rebuilt_state(room_id, root, &ctx.room_version)?);
 		}
 
 		let mut all_entries: StateMap<OwnedEventId> = StateMap::new();
@@ -2483,6 +2638,8 @@ mod tests {
 				auth_chain_bitmaps,
 				auth_chain_incomplete,
 				state_pdus: events.into_iter().map(Some).collect(),
+				rejected_ids: HashSet::new(),
+				soft_failed_ids: HashSet::new(),
 			};
 			let states: Vec<StateMap<OwnedEventId>> =
 				forked_room::states(&forked_room::events(id))

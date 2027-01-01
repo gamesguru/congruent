@@ -2005,6 +2005,40 @@ mod tests {
 		assert_eq!(report.unverifiable_samples, vec![lonely.event_id.clone()]);
 	}
 
+	/// A persisted auth chain is only usable when every event body is present.
+	#[conduwuit_macros::async_test]
+	async fn mtxdb_auth_context_refuses_missing_event_bodies() {
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let c = &create();
+		let message = &event("m", ALICE, MESSAGE, r#"{"body":""}"#, &[c], Some(c));
+		store(&services, &[c, message], None).await;
+		let timeline = &services.rooms.timeline;
+		assert_eq!(
+			timeline
+				.get_mtxdb_auth_context(&room, &[message.event_id.clone()])
+				.unwrap()
+				.len(),
+			2
+		);
+
+		let node = conduwuit_mtxdb::keys::event_record_id(c.event_id.as_bytes());
+		let collection = conduwuit_mtxdb::keys::room_event_collection_id(room.as_bytes());
+		let tx = services.mtxdb.begin_transaction();
+		tx.remove(conduwuit_mtxdb::ShardType::EventDag, collection, node)
+			.unwrap();
+		tx.commit().unwrap();
+
+		for starting in [&message.event_id, &c.event_id] {
+			let error = timeline
+				.get_mtxdb_auth_context(&room, &[starting.clone()])
+				.unwrap_err()
+				.to_string();
+			assert!(error.contains(c.event_id.as_str()), "{error}");
+			assert!(error.contains("missing"), "{error}");
+		}
+	}
+
 	/// Malformed timeline rows are counted and reported instead of silently
 	/// omitted from the inventory.
 	#[conduwuit_macros::async_test]
@@ -2311,22 +2345,13 @@ mod tests {
 		assert_failed_rebuild_keeps_verdicts(test, &chain, "injected failure").await;
 	}
 
-	/// A rebuild which succeeds clears rejections and nothing else, and doing it
-	/// again changes nothing.
+	/// A successful rebuild preserves every stored verdict and is idempotent,
+	/// including after reopening the database.
 	#[conduwuit_macros::async_test]
-	async fn state_rebuild_clears_only_rejections_and_is_idempotent() {
-		let ((_guard, _server, services), chain) = judged_chain().await;
+	async fn state_rebuild_preserves_verdicts_and_is_idempotent() {
+		let ((guard, server, services), chain) = judged_chain().await;
 		let room = room_id!("!room:test.conduwuit.local");
-		let mut expected = verdicts(&services, &chain);
-		for verdict in expected.iter_mut().flatten() {
-			verdict.rejection = None;
-		}
-		// An empty verdict is not stored.
-		for verdict in &mut expected {
-			if verdict.as_ref().is_some_and(Verdict::is_empty) {
-				*verdict = None;
-			}
-		}
+		let expected = verdicts(&services, &chain);
 
 		let mut roots = Vec::new();
 		for _ in 0..2 {
@@ -2342,6 +2367,490 @@ mod tests {
 			);
 		}
 		assert!(roots[0] == roots[1]);
+
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert_eq!(verdicts(&reopened, &chain), expected);
+		assert!(
+			reopened
+				.rooms
+				.state
+				.get_room_state_hamt(&room)
+				.await
+				.unwrap()
+				== roots[1]
+		);
+	}
+
+	/// Rejected and soft-failed state events neither change rebuilt state nor
+	/// lose their verdict, on one branch and across a fork.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_excludes_flagged_state_events() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::{RejectionCode, SoftFailCode};
+
+		for (soft_fail, fork) in [(false, false), (false, true), (true, false), (true, true)] {
+			let case = format!("soft_fail={soft_fail}, fork={fork}");
+			let (guard, server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let member = "m.room.member";
+			let topic = ("m.room.topic", Some(""));
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let bob =
+				&event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+			let accepted = &event(
+				"accepted_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"accepted"}"#,
+				&[c, alice, first, rules],
+				Some(bob),
+			);
+			let flagged = if fork {
+				event(
+					"flagged_topic",
+					BOB,
+					topic,
+					r#"{"topic":"flagged"}"#,
+					&[c, first, rules, bob],
+					Some(bob),
+				)
+			} else {
+				event(
+					"flagged_topic",
+					BOB,
+					topic,
+					r#"{"topic":"flagged"}"#,
+					&[c, first, rules, bob],
+					Some(accepted),
+				)
+			};
+			store(&services, &[c, alice, first, rules, bob, accepted, &flagged], Some(first))
+				.await;
+			let metadata = &services.rooms.pdu_metadata;
+			if soft_fail {
+				metadata
+					.mark_event_soft_failed(&flagged.event_id, SoftFailCode::Manual)
+					.unwrap();
+			} else {
+				metadata
+					.mark_event_rejected(&flagged.event_id, RejectionCode::AuthCheckFailed.tag())
+					.unwrap();
+			}
+
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			let current = services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, accepted.event_id, "{case}");
+			assert_eq!(
+				metadata.is_event_rejected(&flagged.event_id).unwrap(),
+				!soft_fail,
+				"{case}"
+			);
+			assert_eq!(
+				metadata.is_event_soft_failed(&flagged.event_id).unwrap(),
+				soft_fail,
+				"{case}"
+			);
+
+			let root = services
+				.rooms
+				.state
+				.get_room_state_hamt(&room)
+				.await
+				.unwrap();
+			let accepted_id = accepted.event_id.clone();
+			let flagged_id = flagged.event_id.clone();
+			drop(services);
+			drop(server);
+			let (_server, reopened) =
+				crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+			let current = reopened
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, accepted_id, "{case}");
+			assert_eq!(
+				reopened
+					.rooms
+					.pdu_metadata
+					.is_event_rejected(&flagged_id)
+					.unwrap(),
+				!soft_fail,
+				"{case}"
+			);
+			assert_eq!(
+				reopened
+					.rooms
+					.pdu_metadata
+					.is_event_soft_failed(&flagged_id)
+					.unwrap(),
+				soft_fail,
+				"{case}"
+			);
+			assert!(
+				reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap()
+					== root,
+				"{case}"
+			);
+		}
+	}
+
+	/// A soft-failed state event still shapes the state later events build on.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_soft_failed_state_for_later_events() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::SoftFailCode;
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let soft = &event(
+			"soft_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"soft"}"#,
+			&[c, alice, first, rules],
+			Some(rules),
+		);
+		let after = &event(
+			"after_soft",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"after"}"#,
+			&[c, alice, first, rules],
+			Some(soft),
+		);
+		store(&services, &[c, alice, first, rules, soft, after], Some(first)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_soft_failed(&soft.event_id, SoftFailCode::Manual)
+			.unwrap();
+
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		let current = services
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, soft.event_id);
+		assert!(metadata.is_event_soft_failed(&soft.event_id).unwrap());
+		assert!(!metadata.is_event_rejected(&soft.event_id).unwrap());
+		let report = services
+			.rooms
+			.timeline
+			.audit_state_associations(&room)
+			.await
+			.unwrap();
+		assert_eq!(report.index_errors, 0);
+		assert_eq!(report.malformed_entries, 0);
+		assert_eq!(report.unauthorized, 0);
+		assert_eq!(report.unverifiable, 0);
+		assert_eq!(report.verified, report.total);
+	}
+
+	/// A rejected state event stays out of the state accepted descendants build.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_excludes_rejected_state_from_accepted_descendant() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(bob),
+		);
+		let rejected = &event(
+			"rejected_topic",
+			BOB,
+			topic,
+			r#"{"topic":"rejected"}"#,
+			&[c, first, rules, bob],
+			Some(accepted),
+		);
+		let after = &event(
+			"after_rejected",
+			ALICE,
+			MESSAGE,
+			r#"{"body":"after"}"#,
+			&[c, alice, first, rules],
+			Some(rejected),
+		);
+		store(
+			&services,
+			&[c, alice, first, rules, bob, accepted, rejected, after],
+			Some(first),
+		)
+		.await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_rejected(&rejected.event_id, RejectionCode::AuthCheckFailed.tag())
+			.unwrap();
+
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		let current = services
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted.event_id);
+		assert!(metadata.is_event_rejected(&rejected.event_id).unwrap());
+		let root = services
+			.rooms
+			.state
+			.get_room_state_hamt(&room)
+			.await
+			.unwrap();
+		let accepted_id = accepted.event_id.clone();
+		let rejected_id = rejected.event_id.clone();
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		let current = reopened
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted_id);
+		assert!(
+			reopened
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&rejected_id)
+				.unwrap()
+		);
+		assert!(
+			reopened
+				.rooms
+				.state
+				.get_room_state_hamt(&room)
+				.await
+				.unwrap()
+				== root
+		);
+	}
+
+	/// A room whose every timeline event is soft-failed has no eligible extremity.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_fails_without_an_eligible_extremity() {
+		use crate::rooms::pdu_metadata::SoftFailCode;
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		store(&services, &[c, alice], Some(c)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		for event in [c, alice] {
+			metadata
+				.mark_event_soft_failed(&event.event_id, SoftFailCode::Manual)
+				.unwrap();
+		}
+
+		let error = services
+			.rooms
+			.timeline
+			.rebuild_state(&room)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("no eligible forward extremities"), "{error}");
+	}
+
+	/// A valid rejected event is cleared after passing authorization again.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_reauthorizes_rejected_event() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(rules),
+		);
+		let rejected = &event(
+			"rejected_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"rejected"}"#,
+			&[c, alice, first, rules],
+			Some(accepted),
+		);
+		store(&services, &[c, alice, first, rules, accepted, rejected], Some(first)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_rejected(&rejected.event_id, RejectionCode::AuthCheckFailed.tag())
+			.unwrap();
+
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		assert!(!metadata.is_event_rejected(&rejected.event_id).unwrap());
+		let current = services
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted.event_id);
+
+		let rejected_id = rejected.event_id.clone();
+		drop(current);
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert!(
+			!reopened
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&rejected_id)
+				.unwrap()
+		);
+	}
+
+	/// Missing auth context keeps a rejection instead of reauthorizing it.
+	#[conduwuit_macros::async_test]
+	async fn state_rebuild_keeps_rejection_when_auth_context_is_missing() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		let (guard, server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(rules),
+		);
+		let extra = event("extra_auth", ALICE, LEVELS, &power(ALICE, ""), &[c], Some(c));
+		let body = codec::to_string(&extra.to_canonical_object());
+		let adapter = conduwuit_mtxdb::events::EventAdapter::new(services.mtxdb.clone());
+		adapter
+			.write_event_with_edges(
+				room.as_bytes(),
+				extra.event_id.as_bytes(),
+				body.as_bytes(),
+				&[c.event_id.as_bytes()],
+				&[c.event_id.as_bytes()],
+			)
+			.unwrap();
+		drop(adapter);
+		let rejected = &with_auth_events(
+			&event(
+				"rejected_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"rejected"}"#,
+				&[c, alice, first, rules],
+				Some(accepted),
+			),
+			&[
+				c.event_id.as_str(),
+				alice.event_id.as_str(),
+				first.event_id.as_str(),
+				rules.event_id.as_str(),
+				extra.event_id.as_str(),
+			],
+		);
+		store(&services, &[c, alice, first, rules, accepted, rejected], Some(first)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_rejected(&rejected.event_id, RejectionCode::AuthCheckFailed.tag())
+			.unwrap();
+
+		// Leave the auth edges in place but remove the extra auth event body.
+		let node = conduwuit_mtxdb::keys::event_record_id(extra.event_id.as_bytes());
+		let collection = conduwuit_mtxdb::keys::room_event_collection_id(room.as_bytes());
+		let tx = services.mtxdb.begin_transaction();
+		tx.remove(conduwuit_mtxdb::ShardType::EventDag, collection, node)
+			.unwrap();
+		tx.commit().unwrap();
+
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+		assert!(metadata.is_event_rejected(&rejected.event_id).unwrap());
+		let current = services
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted.event_id);
+
+		let rejected_id = rejected.event_id.clone();
+		drop(current);
+		drop(services);
+		drop(server);
+		let (_server, reopened) =
+			crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+		assert!(
+			reopened
+				.rooms
+				.pdu_metadata
+				.is_event_rejected(&rejected_id)
+				.unwrap()
+		);
 	}
 
 	/// An event rejected for another reason during the rebuild stays rejected.
@@ -2371,7 +2880,9 @@ mod tests {
 	async fn clearing_rejections_skips_events_rejected_again_for_the_same_reason() {
 		let ((_guard, _server, services), chain) = judged_chain().await;
 		let metadata = &services.rooms.pdu_metadata;
-		metadata.mark_event_rejected(&chain[7].event_id, "test").unwrap();
+		metadata
+			.mark_event_rejected(&chain[7].event_id, "test")
+			.unwrap();
 
 		let watch = metadata.watch_rejections();
 		let before = verdicts(&services, &chain);
@@ -2382,8 +2893,12 @@ mod tests {
 				Some((event.event_id.clone(), verdict.as_ref()?.rejection?))
 			})
 			.collect();
-		metadata.mark_event_rejected(&chain[1].event_id, "test").unwrap();
-		metadata.mark_events_rejected(&[&chain[5].event_id], "test").unwrap();
+		metadata
+			.mark_event_rejected(&chain[1].event_id, "test")
+			.unwrap();
+		metadata
+			.mark_events_rejected(&[&chain[5].event_id], "test")
+			.unwrap();
 		assert_eq!(verdicts(&services, &chain), before);
 
 		metadata.clear_rejections(&read, &watch).unwrap();
@@ -2392,7 +2907,9 @@ mod tests {
 		assert!(!metadata.is_event_rejected(&chain[7].event_id).unwrap());
 
 		// Rejections from before a rebuild do not hold up the next one.
-		metadata.clear_rejections(&read, &metadata.watch_rejections()).unwrap();
+		metadata
+			.clear_rejections(&read, &metadata.watch_rejections())
+			.unwrap();
 		assert!(!metadata.is_event_rejected(&chain[1].event_id).unwrap());
 	}
 
@@ -3232,8 +3749,8 @@ mod tests {
 		}
 	}
 
-	/// Rejected and soft-failed records used by fork resolution must make the
-	/// merge and its descendants unverifiable instead of trusting raw records.
+	/// Rejected records used by fork resolution make the merge and its
+	/// descendants unverifiable; soft-failed records resolve normally.
 	#[conduwuit_macros::async_test]
 	async fn state_repair_marks_merges_with_untrusted_records_unverifiable() {
 		use crate::rooms::pdu_metadata::{RejectionCode, SoftFailCode};
@@ -3348,29 +3865,41 @@ mod tests {
 				.repair_state_associations(&room)
 				.await
 				.unwrap();
-			assert_eq!(report.repaired, 0, "soft_fail={soft_fail}");
-			assert!(
-				services
-					.rooms
-					.state
-					.is_state_association_quarantined(&merge.event_id),
-				"soft_fail={soft_fail}: merge must be quarantined"
-			);
-			assert!(
-				services
-					.rooms
-					.state
-					.is_state_association_quarantined(&after.event_id),
-				"soft_fail={soft_fail}: merge descendant must be quarantined"
-			);
-			assert!(
-				report.audit.unverifiable_samples.contains(&merge.event_id),
-				"soft_fail={soft_fail}: merge must be unverifiable"
-			);
-			assert!(
-				report.audit.unverifiable_samples.contains(&after.event_id),
-				"soft_fail={soft_fail}: descendant must be unverifiable"
-			);
+			if soft_fail {
+				assert_eq!(report.repaired, 2, "soft_fail=true");
+				assert!(
+					!services
+						.rooms
+						.state
+						.is_state_association_quarantined(&merge.event_id)
+				);
+				assert!(
+					!services
+						.rooms
+						.state
+						.is_state_association_quarantined(&after.event_id)
+				);
+				assert!(!report.audit.unverifiable_samples.contains(&merge.event_id));
+				assert!(!report.audit.unverifiable_samples.contains(&after.event_id));
+			} else {
+				assert_eq!(report.repaired, 0, "soft_fail=false");
+				assert!(
+					services
+						.rooms
+						.state
+						.is_state_association_quarantined(&merge.event_id),
+					"merge must be quarantined"
+				);
+				assert!(
+					services
+						.rooms
+						.state
+						.is_state_association_quarantined(&after.event_id),
+					"merge descendant must be quarantined"
+				);
+				assert!(report.audit.unverifiable_samples.contains(&merge.event_id));
+				assert!(report.audit.unverifiable_samples.contains(&after.event_id));
+			}
 		}
 	}
 
@@ -3470,8 +3999,8 @@ mod tests {
 		assert!(!services.rooms.state.is_state_repair_blocked(&room));
 	}
 
-	/// Soft-failed events stay excluded/quarantined but are not reported as
-	/// authorization failures or given a permanent rejection marker.
+	/// Soft-failed events replay like other events and keep their verdict
+	/// without being reported as authorization failures or rejected.
 	#[conduwuit_macros::async_test]
 	async fn state_repair_keeps_soft_failed_events_unrejected() {
 		use crate::rooms::pdu_metadata::SoftFailCode;
@@ -3497,9 +4026,9 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(report.audit.unauthorized, 0);
-		assert!(report.audit.unverifiable_samples.contains(&soft.event_id));
+		assert!(!report.audit.unverifiable_samples.contains(&soft.event_id));
 		assert!(
-			services
+			!services
 				.rooms
 				.state
 				.is_state_association_quarantined(&soft.event_id)
