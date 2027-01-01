@@ -316,12 +316,8 @@ impl crate::Service for Service {
 }
 
 impl Service {
-	pub fn add_relation(&self, from: PduCount, to: PduCount) {
-		let _ = self.try_add_relation(from, to);
-	}
-
-	/// Fallible relation-index write for rebuilds, where a storage error must
-	/// not be silently dropped or turned into a panic.
+	/// Records that `from` relates to `to`. A storage error is returned, never
+	/// dropped or turned into a panic.
 	pub fn try_add_relation(&self, from: PduCount, to: PduCount) -> Result<()> {
 		match (from, to) {
 			| (PduCount::Normal(f), PduCount::Normal(t)) => self.db.try_add_relation(f, t),

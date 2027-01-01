@@ -882,11 +882,26 @@ where
 	// their relation / thread. We need some kind of way to trigger when we receive
 	// this event, and potentially a way to rebuild the table entirely.
 
+	// The event is already stored, and a redelivery would be dropped as a
+	// duplicate before reaching this point. Failing here would skip the remaining
+	// steps without repairing the relation, so report the error and carry on.
+	let add_relation = |related_id: &EventId, related_pducount| {
+		if let Err(e) = self
+			.services
+			.pdu_metadata
+			.try_add_relation(pdu_count, related_pducount)
+		{
+			error!(
+				event_id = %pdu.event_id(),
+				%related_id,
+				"failed to store event relation: {e}"
+			);
+		}
+	};
+
 	if let Ok(content) = pdu.get_content::<ExtractRelatesToEventId>() {
 		if let Ok(related_pducount) = self.get_pdu_count(&content.relates_to.event_id).await {
-			self.services
-				.pdu_metadata
-				.add_relation(pdu_count, related_pducount);
+			add_relation(&content.relates_to.event_id, related_pducount);
 		}
 	}
 
@@ -896,9 +911,7 @@ where
 				// We need to do it again here, because replies don't have
 				// event_id as a top level field
 				if let Ok(related_pducount) = self.get_pdu_count(&in_reply_to.event_id).await {
-					self.services
-						.pdu_metadata
-						.add_relation(pdu_count, related_pducount);
+					add_relation(&in_reply_to.event_id, related_pducount);
 				}
 			},
 			| Relation::Thread(thread) => {

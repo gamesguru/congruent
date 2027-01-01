@@ -1,4 +1,4 @@
-use std::{mem::size_of, sync::Arc};
+use std::sync::Arc;
 
 use conduwuit::{
 	Result,
@@ -63,15 +63,7 @@ impl Data {
 		}
 	}
 
-	pub(super) fn add_relation(&self, from: u64, to: u64) {
-		const BUFSIZE: usize = size_of::<u64>() * 2;
-
-		let key: &[u64] = &[to, from];
-		self.tofrom_relation.aput_raw::<BUFSIZE, _, _>(key, []);
-	}
-
-	/// Fallible variant used by rebuild, where a failed derived-cache write must
-	/// fail the operation instead of panicking or being ignored.
+	/// Returns storage errors, so that no caller loses a relation silently.
 	pub(super) fn try_add_relation(&self, from: u64, to: u64) -> Result<()> {
 		let key: &[u64] = &[to, from];
 		self.tofrom_relation.try_put::<&[u64], [u8; 0]>(key, [])
