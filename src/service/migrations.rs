@@ -3466,7 +3466,7 @@ mod tests {
 
 	#[conduwuit_macros::async_test]
 	async fn event_store_refuses_undecodable_pdus_without_marker() {
-		let (_guard, _server, services) =
+		let (guard, server, services) =
 			crate::rooms::state::tests::setup_test_services_with("").await;
 		let db = &services.db;
 		let pduid_pdu = database::Map::open(&db.db, "pduid_pdu").unwrap();
@@ -3479,6 +3479,10 @@ mod tests {
 		assert!(error.contains("Failed to decode"), "{error}");
 		assert!(!marker_present(db, MIGRATE_EVENT_STORE_TO_SSOT_MARKER));
 
+		// The guard holds the lock which the next setup waits for.
+		drop(services);
+		drop(server);
+		drop(guard);
 		let (_guard2, _server2, services2) =
 			crate::rooms::state::tests::setup_test_services_with("").await;
 		let db2 = &services2.db;
