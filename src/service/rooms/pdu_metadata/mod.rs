@@ -155,6 +155,19 @@ impl RejectionCode {
 		)
 	}
 
+	/// Whether this rejection reason can be reconsidered by explicitly
+	/// rechecking the event against its full authorization context.
+	///
+	/// Failed signatures, malformed events, structural auth failures and
+	/// cascading rejections cannot be resolved by re-running authorization;
+	/// those stay rejected. An auth-check failure or a rejection caused by
+	/// missing or unresolved local context may pass once the complete state
+	/// before the event and all auth-event bodies are available.
+	#[must_use]
+	pub const fn is_reauthorizable(self) -> bool {
+		self.is_retryable() || matches!(self, Self::AuthCheckFailed)
+	}
+
 	/// Build the reason string to persist: this variant's stable tag,
 	/// followed by a free-text detail for admin/debug readability (e.g. the
 	/// specific event ID involved). Only the tag is ever matched back by
@@ -599,6 +612,19 @@ impl Service {
 			.db
 			.get_rejection_code(event_id)?
 			.map(|code| code.tag().to_owned()))
+	}
+
+	/// Read the event's rejection reason as a typed code.
+	pub fn get_rejection_code(&self, event_id: &EventId) -> Result<Option<RejectionCode>> {
+		self.db.get_rejection_code(event_id)
+	}
+
+	/// Restore a rejection which was cleared by a failed reauthorization attempt.
+	/// A concurrent rejection is never overwritten.
+	pub fn restore_event_rejection(&self, event_id: &EventId, code: RejectionCode) -> Result<()> {
+		self.services.short.leanevent_cache.invalidate(event_id);
+		self.db.restore_rejection_if_absent(event_id, code)?;
+		self.release_pins_if_permanent(event_id)
 	}
 
 	pub fn get_redacted_by(&self, event_id: &EventId) -> Result<Option<OwnedEventId>> {

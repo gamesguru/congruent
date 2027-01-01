@@ -449,6 +449,20 @@ impl Data {
 		self.update_verdict(event_id, |v| v.rejection = None)
 	}
 
+	pub(super) fn restore_rejection_if_absent(
+		&self,
+		event_id: &EventId,
+		code: RejectionCode,
+	) -> Result<()> {
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(&[event_id]);
+		self.update_verdict(event_id, |verdict| {
+			if verdict.rejection.is_none() {
+				verdict.rejection = Some(code.to_u8());
+			}
+		})
+	}
+
 	pub(super) fn clear_rejections(
 		&self,
 		rejections: &std::collections::HashMap<OwnedEventId, u8>,

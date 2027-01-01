@@ -2379,8 +2379,7 @@ mod tests {
 				.state
 				.get_room_state_hamt(&room)
 				.await
-				.unwrap()
-				== roots[1]
+				.unwrap() == roots[1]
 		);
 	}
 
@@ -2507,8 +2506,7 @@ mod tests {
 					.state
 					.get_room_state_hamt(&room)
 					.await
-					.unwrap()
-					== root,
+					.unwrap() == root,
 				"{case}"
 			);
 		}
@@ -2602,53 +2600,29 @@ mod tests {
 			("soft-failed leaf", &[("a", None, Accepted), ("b", Some(0), SoftFailed)], "a"),
 			(
 				"soft-failed chain",
-				&[
-					("a", None, Accepted),
-					("b", Some(0), SoftFailed),
-					("c", Some(1), SoftFailed),
-				],
+				&[("a", None, Accepted), ("b", Some(0), SoftFailed), ("c", Some(1), SoftFailed)],
 				"a",
 			),
 			(
 				"accepted after soft-failed",
-				&[
-					("a", None, Accepted),
-					("b", Some(0), SoftFailed),
-					("m", Some(1), Accepted),
-				],
+				&[("a", None, Accepted), ("b", Some(0), SoftFailed), ("m", Some(1), Accepted)],
 				"b",
 			),
-			(
-				"soft-failed branch",
-				&[("a", None, Accepted), ("b", None, SoftFailed)],
-				"a",
-			),
+			("soft-failed branch", &[("a", None, Accepted), ("b", None, SoftFailed)], "a"),
 			// Going back to the older topic would make it win over the newer one.
 			(
 				"soft-failed beside accepted",
-				&[
-					("z", None, Accepted),
-					("a", Some(0), Accepted),
-					("m", Some(0), SoftFailed),
-				],
+				&[("z", None, Accepted), ("a", Some(0), Accepted), ("m", Some(0), SoftFailed)],
 				"a",
 			),
 			(
 				"rejected beside accepted",
-				&[
-					("z", None, Accepted),
-					("a", Some(0), Accepted),
-					("m", Some(0), Rejected),
-				],
+				&[("z", None, Accepted), ("a", Some(0), Accepted), ("m", Some(0), Rejected)],
 				"a",
 			),
 			(
 				"accepted after rejected",
-				&[
-					("a", None, Accepted),
-					("b", Some(0), Rejected),
-					("m", Some(1), Accepted),
-				],
+				&[("a", None, Accepted), ("b", Some(0), Rejected), ("m", Some(1), Accepted)],
 				"a",
 			),
 		];
@@ -2657,14 +2631,17 @@ mod tests {
 			let room = room_id!("!room:test.conduwuit.local");
 			let (guard, server, services) = setup_test_services_with("").await;
 			let c = create();
-			let alice = event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[&c], Some(&c));
-			let levels = event("first", ALICE, LEVELS, &power(ALICE, ""), &[&c, &alice], Some(&alice));
+			let alice =
+				event("alice", ALICE, ("m.room.member", Some(ALICE)), JOIN, &[&c], Some(&c));
+			let levels =
+				event("first", ALICE, LEVELS, &power(ALICE, ""), &[&c, &alice], Some(&alice));
 			let mut all = vec![c, alice, levels];
 			for (name, parent, _) in history {
 				let kind = if name.starts_with('m') { MESSAGE } else { TOPIC };
 				let content = r#"{"body":"","topic":""}"#;
 				let parent = &all[parent.map_or(2, |parent| parent.saturating_add(3))];
-				let next = event(name, ALICE, kind, content, &[&all[0], &all[1], &all[2]], Some(parent));
+				let next =
+					event(name, ALICE, kind, content, &[&all[0], &all[1], &all[2]], Some(parent));
 				all.push(next);
 			}
 			store(&services, &all.iter().collect::<Vec<_>>(), None).await;
@@ -2676,7 +2653,10 @@ mod tests {
 						.mark_event_soft_failed(&event.event_id, SoftFailCode::Manual)
 						.unwrap(),
 					| Rejected => metadata
-						.mark_event_rejected(&event.event_id, RejectionCode::AuthCheckFailed.tag())
+						.mark_event_rejected(
+							&event.event_id,
+							RejectionCode::AuthCheckFailed.tag(),
+						)
 						.unwrap(),
 				}
 			}
@@ -2703,8 +2683,14 @@ mod tests {
 						"{case}"
 					);
 					assert_eq!(verdicts(&services, &all), judged, "{case}");
-					let mut roots =
-						vec![services.rooms.state.get_room_state_hamt(&room).await.unwrap()];
+					let mut roots = vec![
+						services
+							.rooms
+							.state
+							.get_room_state_hamt(&room)
+							.await
+							.unwrap(),
+					];
 					for event in &all {
 						roots.push(
 							services
@@ -2736,7 +2722,8 @@ mod tests {
 					.unwrap();
 				assert_eq!(report.mismatched, 0, "{case}");
 				for (event, (_, parent, flag)) in all[3..].iter().zip(history) {
-					let after_rejected = parent.is_some_and(|parent| history[parent].2 == Rejected);
+					let after_rejected =
+						parent.is_some_and(|parent| history[parent].2 == Rejected);
 					let verified = *flag == Accepted && !after_rejected;
 					let unsure = report.unverifiable_samples.contains(&event.event_id)
 						|| report.unauthorized_samples.contains(&event.event_id);
@@ -2757,7 +2744,12 @@ mod tests {
 		let c = &create();
 		let message = &event("m", ALICE, MESSAGE, r#"{"body":""}"#, &[c], Some(c));
 		store(&services, &[c, message], Some(c)).await;
-		let before = services.rooms.state.get_room_state_hamt(&room).await.unwrap();
+		let before = services
+			.rooms
+			.state
+			.get_room_state_hamt(&room)
+			.await
+			.unwrap();
 		let metadata = &services.rooms.pdu_metadata;
 		metadata.mark_event_rejected(&c.event_id, "test").unwrap();
 		metadata
@@ -2772,7 +2764,15 @@ mod tests {
 			.unwrap_err()
 			.to_string();
 		assert!(error.contains("no accepted forward extremity"), "{error}");
-		assert!(before == services.rooms.state.get_room_state_hamt(&room).await.unwrap());
+		assert!(
+			before
+				== services
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap()
+		);
 	}
 
 	/// A rejected state event stays out of the state accepted descendants build.
@@ -2867,8 +2867,7 @@ mod tests {
 				.state
 				.get_room_state_hamt(&room)
 				.await
-				.unwrap()
-				== root
+				.unwrap() == root
 		);
 	}
 
@@ -2915,7 +2914,8 @@ mod tests {
 			let topic = ("m.room.topic", Some(""));
 			let c = &create();
 			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
-			let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
 			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
 			let accepted = &event(
 				"accepted_topic",
@@ -2952,7 +2952,14 @@ mod tests {
 					.await
 					.unwrap();
 				assert_eq!(current.event_id, accepted.event_id);
-				roots.push(services.rooms.state.get_room_state_hamt(&room).await.unwrap());
+				roots.push(
+					services
+						.rooms
+						.state
+						.get_room_state_hamt(&room)
+						.await
+						.unwrap(),
+				);
 			}
 
 			drop(services);
@@ -2960,15 +2967,30 @@ mod tests {
 			let (_server, reopened) =
 				crate::rooms::state::tests::reopen_test_services(guard.path(), "");
 			assert_eq!(verdicts(&reopened, std::slice::from_ref(rejected)), judged);
-			roots.push(reopened.rooms.state.get_room_state_hamt(&room).await.unwrap());
+			roots.push(
+				reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap(),
+			);
 			reopened.rooms.timeline.rebuild_state(&room).await.unwrap();
 			assert_eq!(verdicts(&reopened, std::slice::from_ref(rejected)), judged);
-			roots.push(reopened.rooms.state.get_room_state_hamt(&room).await.unwrap());
+			roots.push(
+				reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap(),
+			);
 			assert!(roots.iter().all(|root| *root == roots[0]));
 		}
 	}
 
-	/// A rebuild keeps a rejection when an auth event is missing.
+	/// A rebuild or reauthorization attempt keeps a rejection when an auth event
+	/// is missing.
 	#[conduwuit_macros::async_test]
 	async fn state_rebuild_keeps_rejection_when_auth_context_is_missing() {
 		use slipstream::events::StateEventType;
@@ -3044,6 +3066,15 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(current.event_id, accepted.event_id);
+		assert!(
+			!services
+				.rooms
+				.timeline
+				.reauthorize_rejected_event(&room, &rejected.event_id)
+				.await
+				.unwrap()
+		);
+		assert!(metadata.is_event_rejected(&rejected.event_id).unwrap());
 
 		let rejected_id = rejected.event_id.clone();
 		drop(current);
@@ -3058,6 +3089,272 @@ mod tests {
 				.is_event_rejected(&rejected_id)
 				.unwrap()
 		);
+	}
+
+	/// Explicit reauthorization clears only eligible rejections after a complete
+	/// auth-context recheck, then publishes state matching later rebuilds.
+	#[conduwuit_macros::async_test]
+	async fn reauthorization_clears_eligible_rejection_and_is_repeatable() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		for code in [RejectionCode::AuthCheckFailed, RejectionCode::MissingAuthEvent] {
+			let (guard, server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let member = "m.room.member";
+			let topic = ("m.room.topic", Some(""));
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let accepted = &event(
+				"accepted_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"accepted"}"#,
+				&[c, alice, first, rules],
+				Some(rules),
+			);
+			let rejected = &event(
+				"rejected_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"rejected"}"#,
+				&[c, alice, first, rules],
+				Some(accepted),
+			);
+			store(&services, &[c, alice, first, rules, accepted, rejected], Some(first)).await;
+			let metadata = &services.rooms.pdu_metadata;
+			metadata
+				.mark_event_rejected(&rejected.event_id, code.tag())
+				.unwrap();
+
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			assert_eq!(metadata.get_rejection_code(&rejected.event_id).unwrap(), Some(code));
+
+			assert!(
+				services
+					.rooms
+					.timeline
+					.reauthorize_rejected_event(&room, &rejected.event_id)
+					.await
+					.unwrap()
+			);
+			assert_eq!(metadata.get_rejection_code(&rejected.event_id).unwrap(), None);
+			let current = services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, rejected.event_id);
+
+			// A second explicit call is a no-op.
+			assert!(
+				!services
+					.rooms
+					.timeline
+					.reauthorize_rejected_event(&room, &rejected.event_id)
+					.await
+					.unwrap()
+			);
+
+			let mut roots = Vec::new();
+			for _ in 0..2 {
+				services.rooms.timeline.rebuild_state(&room).await.unwrap();
+				let current = services
+					.rooms
+					.state_accessor
+					.room_state_get(&room, &StateEventType::RoomTopic, "")
+					.await
+					.unwrap();
+				assert_eq!(current.event_id, rejected.event_id);
+				assert_eq!(metadata.get_rejection_code(&rejected.event_id).unwrap(), None);
+				roots.push(
+					services
+						.rooms
+						.state
+						.get_room_state_hamt(&room)
+						.await
+						.unwrap(),
+				);
+			}
+			assert!(roots.iter().all(|root| *root == roots[0]));
+
+			let rejected_id = rejected.event_id.clone();
+			drop(services);
+			drop(server);
+			let (_server, reopened) =
+				crate::rooms::state::tests::reopen_test_services(guard.path(), "");
+			let current = reopened
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, rejected_id);
+			assert_eq!(
+				reopened
+					.rooms
+					.pdu_metadata
+					.get_rejection_code(&rejected_id)
+					.unwrap(),
+				None
+			);
+			assert!(
+				reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap() == roots[0]
+			);
+			reopened.rooms.timeline.rebuild_state(&room).await.unwrap();
+			assert!(
+				reopened
+					.rooms
+					.state
+					.get_room_state_hamt(&room)
+					.await
+					.unwrap() == roots[0]
+			);
+		}
+	}
+
+	/// Explicit reauthorization keeps a rejection when the event still fails
+	/// authorization against the state before it.
+	#[conduwuit_macros::async_test]
+	async fn reauthorization_keeps_rejection_when_auth_fails() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let topic = ("m.room.topic", Some(""));
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let accepted = &event(
+			"accepted_topic",
+			ALICE,
+			topic,
+			r#"{"topic":"accepted"}"#,
+			&[c, alice, first, rules],
+			Some(rules),
+		);
+		let rejected = &event(
+			"rejected_topic",
+			BOB,
+			topic,
+			r#"{"topic":"rejected"}"#,
+			&[c, first, rules, bob],
+			Some(accepted),
+		);
+		store(&services, &[c, alice, first, rules, bob, accepted, rejected], Some(first)).await;
+		let metadata = &services.rooms.pdu_metadata;
+		metadata
+			.mark_event_rejected(&rejected.event_id, RejectionCode::AuthCheckFailed.tag())
+			.unwrap();
+		services.rooms.timeline.rebuild_state(&room).await.unwrap();
+
+		assert!(
+			!services
+				.rooms
+				.timeline
+				.reauthorize_rejected_event(&room, &rejected.event_id)
+				.await
+				.unwrap()
+		);
+		assert!(metadata.is_event_rejected(&rejected.event_id).unwrap());
+		let current = services
+			.rooms
+			.state_accessor
+			.room_state_get(&room, &StateEventType::RoomTopic, "")
+			.await
+			.unwrap();
+		assert_eq!(current.event_id, accepted.event_id);
+	}
+
+	/// Explicit reauthorization never clears permanent failure classes, even
+	/// when the event itself would pass authorization.
+	#[conduwuit_macros::async_test]
+	async fn reauthorization_never_clears_permanent_rejections() {
+		use slipstream::events::StateEventType;
+
+		use crate::rooms::pdu_metadata::RejectionCode;
+
+		let ineligible = [
+			RejectionCode::SignatureVerificationFailed,
+			RejectionCode::InvalidPduFormat,
+			RejectionCode::DependsOnRejectedAuthEvent,
+			RejectionCode::DuplicateAuthEventKey,
+			RejectionCode::MissingCreateEvent,
+			RejectionCode::Unknown,
+		];
+		for code in ineligible {
+			assert!(!code.is_reauthorizable(), "{}", code.tag());
+			let (_guard, _server, services) = setup_test_services_with("").await;
+			let room = room_id!("!room:test.conduwuit.local");
+			let member = "m.room.member";
+			let topic = ("m.room.topic", Some(""));
+			let c = &create();
+			let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+			let first =
+				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+			let accepted = &event(
+				"accepted_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"accepted"}"#,
+				&[c, alice, first, rules],
+				Some(rules),
+			);
+			let rejected = &event(
+				"rejected_topic",
+				ALICE,
+				topic,
+				r#"{"topic":"rejected"}"#,
+				&[c, alice, first, rules],
+				Some(accepted),
+			);
+			store(&services, &[c, alice, first, rules, accepted, rejected], Some(first)).await;
+			let metadata = &services.rooms.pdu_metadata;
+			metadata
+				.mark_event_rejected(&rejected.event_id, code.tag())
+				.unwrap();
+
+			assert!(
+				!services
+					.rooms
+					.timeline
+					.reauthorize_rejected_event(&room, &rejected.event_id)
+					.await
+					.unwrap(),
+				"{}",
+				code.tag()
+			);
+			assert_eq!(
+				metadata.get_rejection_code(&rejected.event_id).unwrap(),
+				Some(code),
+				"{}",
+				code.tag()
+			);
+			services.rooms.timeline.rebuild_state(&room).await.unwrap();
+			let current = services
+				.rooms
+				.state_accessor
+				.room_state_get(&room, &StateEventType::RoomTopic, "")
+				.await
+				.unwrap();
+			assert_eq!(current.event_id, accepted.event_id, "{}", code.tag());
+		}
 	}
 
 	/// An event rejected for another reason during the rebuild stays rejected.

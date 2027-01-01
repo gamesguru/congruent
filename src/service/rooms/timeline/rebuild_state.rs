@@ -427,6 +427,39 @@ impl super::Service {
 	/// Neither counts as one of the room's latest events. A rebuild does not
 	/// change verdicts: being in the timeline does not make up for a rejection.
 	pub async fn rebuild_state(&self, room_id: &RoomId) -> Result<()> {
+		let ctx = self.build_rebuild_ctx(room_id).await?;
+
+		// Phase 3+4: In-memory state walk with eviction + inline DB writes
+		eprintln!("[rebuild_state] Phase 3+4: walk and write...");
+		let event_root = Box::pin(self.rebuild_walk_and_write(room_id, &ctx)).await?;
+		eprintln!("[rebuild_state] Phase 3+4 done: {} roots computed", event_root.len());
+
+		// Phase 5: Final multi-head extremity merge
+		eprintln!("[rebuild_state] Phase 5: merge extremities...");
+		let current_root = self.rebuild_merge_extremities(room_id, &ctx, &event_root)?;
+		eprintln!("[rebuild_state] Phase 5 done");
+
+		// Phase 6: Apply final state. This mirrors the legacy `force_state_quiet`
+		// admin bypass: commit the rebuilt root and refresh the joined count
+		// without running the full added/removed cache delta (`force_state`
+		// would resolve and fan out every state event, which can fail on state
+		// events that only exist as outliers). Callers that need the derived
+		// membership cache rebuilt run `reconcile_membership` afterwards.
+		let state_lock = self.services.state.mutex.lock(room_id).await;
+		self.services.state.set_room_state_hamt_after_rebuild(
+			room_id,
+			&current_root,
+			&state_lock,
+			&[],
+		)?;
+		self.services.state_cache.update_joined_count(room_id).await;
+		self.services.state.clear_state_rebuild_pending(room_id);
+
+		eprintln!("[rebuild_state] Phase 6 done: state applied");
+		Ok(())
+	}
+
+	async fn build_rebuild_ctx(&self, room_id: &RoomId) -> Result<RebuildCtx> {
 		// Phase 1: Stream events and extract metadata + keep state PDUs
 		eprintln!("[rebuild_state] Phase 1: streaming events...");
 		let (events_meta, room_version, state_pdus, _diagnostics, verdicts) =
@@ -450,7 +483,7 @@ impl super::Service {
 			Self::rebuild_auth_chains(&events_meta);
 		eprintln!("[rebuild_state] Phase 2b done: {} chains", auth_chain_bitmaps.len());
 
-		let ctx = RebuildCtx {
+		Ok(RebuildCtx {
 			state_res_version: rooms::auth_adapter::try_state_res_version(&room_version)?,
 			room_version,
 			events_meta,
@@ -462,37 +495,151 @@ impl super::Service {
 			state_pdus,
 			rejected_ids: verdicts.rejected_ids,
 			soft_failed_ids: verdicts.soft_failed_ids,
+		})
+	}
+
+	/// Explicitly reconsider one rejected timeline event. The stored reason must
+	/// be one which an authorization recheck can resolve; failed signatures and
+	/// other permanent failures are left untouched. The event is checked against
+	/// the complete state and auth context before the event, and a rejection is
+	/// cleared only if the event is allowed. The room state is then rebuilt so
+	/// later rebuilds see the same verdict and state.
+	///
+	/// Returns `true` only when this call cleared the rejection and published the
+	/// matching rebuilt state.
+	pub async fn reauthorize_rejected_event(
+		&self,
+		room_id: &RoomId,
+		event_id: &OwnedEventId,
+	) -> Result<bool> {
+		let metadata = &self.services.pdu_metadata;
+		// Watch before reading the verdict so a concurrent re-rejection is not
+		// cleared by this attempt.
+		let watch = metadata.watch_rejections();
+		let Some(code) = metadata.get_rejection_code(event_id)? else {
+			return Ok(false);
+		};
+		if !code.is_reauthorizable() {
+			debug!(
+				%event_id,
+				code = code.tag(),
+				"reauthorize: rejection reason cannot be cleared by auth recheck"
+			);
+			return Ok(false);
+		}
+
+		let ctx = self.build_rebuild_ctx(room_id).await?;
+		if !ctx.event_set.contains(event_id) {
+			debug!(%event_id, "reauthorize: event is not in the timeline");
+			return Ok(false);
+		}
+		let event_root = Box::pin(self.rebuild_walk_and_write(room_id, &ctx)).await?;
+		let Some(root) = event_root.get(event_id) else {
+			return Ok(false);
+		};
+		let state = self.load_rebuilt_state(room_id, root, &ctx.room_version)?;
+		let pdu = self.get_pdu_in_room(room_id, event_id)?;
+		if !self.reauthorization_auth_passes(room_id, event_id, &pdu, &state, &ctx) {
+			return Ok(false);
+		}
+
+		let mut rejections = HashMap::new();
+		rejections.insert(event_id.clone(), code.to_u8());
+		metadata.clear_rejections(&rejections, &watch)?;
+		if metadata.get_rejection_code(event_id)?.is_some() {
+			debug!(%event_id, "reauthorize: rejection changed during check; keeping it");
+			return Ok(false);
+		}
+
+		match Box::pin(self.rebuild_state(room_id)).await {
+			| Ok(()) => {
+				if metadata.get_rejection_code(event_id)?.is_some() {
+					// A concurrent rejection landed while rebuilding. Rebuild again so
+					// the published state agrees with the stored verdict.
+					Box::pin(self.rebuild_state(room_id)).await?;
+					return Ok(false);
+				}
+				Ok(true)
+			},
+			| Err(error) => {
+				if let Err(restore_error) = metadata.restore_event_rejection(event_id, code) {
+					warn!(
+						%event_id,
+						?restore_error,
+						"reauthorize: failed to restore rejection after rebuild failure"
+					);
+				}
+				Err(error)
+			},
+		}
+	}
+
+	fn reauthorization_auth_passes(
+		&self,
+		room_id: &RoomId,
+		event_id: &OwnedEventId,
+		pdu: &conduwuit::PduEvent,
+		state: &StateMap<OwnedEventId>,
+		ctx: &RebuildCtx,
+	) -> bool {
+		let Ok(content) = rezzy::JsonValue::parse(pdu.content.get()) else {
+			return false;
+		};
+		let create_key = (StateEventType::RoomCreate, StateKey::from(String::new()));
+		let Some(create_id) = state.get(&create_key).cloned() else {
+			return false;
 		};
 
-		// Phase 3+4: In-memory state walk with eviction + inline DB writes
-		eprintln!("[rebuild_state] Phase 3+4: walk and write...");
-		let event_root = Box::pin(self.rebuild_walk_and_write(room_id, &ctx)).await?;
-		eprintln!("[rebuild_state] Phase 3+4 done: {} roots computed", event_root.len());
+		let mut starting_ids = vec![event_id.clone(), create_id];
+		let mut required = Vec::new();
+		for (kind, state_key) in rezzy::auth::auth_types_for_event(
+			pdu.kind.as_ref(),
+			pdu.sender.as_str(),
+			pdu.state_key(),
+			&content,
+			ctx.state_res_version,
+			rooms::auth_adapter::auth_selection_version(&ctx.room_version),
+		) {
+			let kind = StateEventType::from(kind.as_str());
+			let state_key = StateKey::from(state_key);
+			let Some(id) = state.get(&(kind.clone(), state_key.clone())) else {
+				continue;
+			};
+			if !starting_ids.contains(id) {
+				starting_ids.push(id.clone());
+			}
+			required.push((kind, state_key, id.clone()));
+		}
 
-		// Phase 5: Final multi-head extremity merge
-		eprintln!("[rebuild_state] Phase 5: merge extremities...");
-		let current_root =
-			self.rebuild_merge_extremities(room_id, &ctx, &event_root)?;
-		eprintln!("[rebuild_state] Phase 5 done");
-
-		// Phase 6: Apply final state. This mirrors the legacy `force_state_quiet`
-		// admin bypass: commit the rebuilt root and refresh the joined count
-		// without running the full added/removed cache delta (`force_state`
-		// would resolve and fan out every state event, which can fail on state
-		// events that only exist as outliers). Callers that need the derived
-		// membership cache rebuilt run `reconcile_membership` afterwards.
-		let state_lock = self.services.state.mutex.lock(room_id).await;
-		self.services.state.set_room_state_hamt_after_rebuild(
-			room_id,
-			&current_root,
-			&state_lock,
-			&[],
-		)?;
-		self.services.state_cache.update_joined_count(room_id).await;
-		self.services.state.clear_state_rebuild_pending(room_id);
-
-		eprintln!("[rebuild_state] Phase 6 done: state applied");
-		Ok(())
+		let Ok(events) = self.get_mtxdb_auth_context(room_id, &starting_ids) else {
+			debug!(
+				%event_id,
+				"reauthorize: keeping rejection; auth context is incomplete"
+			);
+			return false;
+		};
+		let context: HashMap<OwnedEventId, conduwuit::PduEvent> = events
+			.into_iter()
+			.map(|event| (event.event_id.clone(), event))
+			.collect();
+		let Some(create_pdu) = context.get(&starting_ids[1]) else {
+			return false;
+		};
+		let mut auth_events = HashMap::new();
+		for (kind, state_key, id) in required {
+			let Some(auth_pdu) = context.get(&id) else {
+				return false;
+			};
+			if auth_pdu.kind != TimelineEventType::from(kind.clone())
+				|| auth_pdu.state_key() != Some(state_key.as_str())
+			{
+				return false;
+			}
+			auth_events.insert((kind, state_key), auth_pdu.clone());
+		}
+		let provider = rooms::auth_adapter::PduStateProvider::from_ruma_map(&auth_events)
+			.with_create_event(Some(create_pdu));
+		rooms::auth_adapter::rezzy_auth_check(pdu, &provider, &ctx.room_version)
 	}
 
 	/// Loads a root the rebuild computed, using the room version of the rebuild.
