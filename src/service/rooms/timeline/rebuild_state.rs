@@ -506,7 +506,10 @@ impl super::Service {
 		}
 		// Messages were only needed for authorization.
 		for event in &mut state_pdus {
-			if event.as_ref().is_some_and(|event| event.state_key.is_none()) {
+			if event
+				.as_ref()
+				.is_some_and(|event| event.state_key.is_none())
+			{
 				*event = None;
 			}
 		}

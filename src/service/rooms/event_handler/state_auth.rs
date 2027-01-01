@@ -3026,7 +3026,8 @@ mod tests {
 			let first =
 				&event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
 			let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
-			let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+			let bob =
+				&event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
 			// Bob gives himself power, and then uses it.
 			let grab = &event("grab", BOB, LEVELS, &power(BOB, ""), &[c, first, bob], Some(bob));
 			let forged = &event(
@@ -3057,7 +3058,10 @@ mod tests {
 			if case == "rejected" {
 				for event in [grab, forged, tip] {
 					metadata
-						.mark_event_rejected(&event.event_id, RejectionCode::AuthCheckFailed.tag())
+						.mark_event_rejected(
+							&event.event_id,
+							RejectionCode::AuthCheckFailed.tag(),
+						)
 						.unwrap();
 				}
 			}
