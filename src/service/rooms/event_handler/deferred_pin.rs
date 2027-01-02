@@ -382,7 +382,7 @@ impl Service {
 		let mut due_events = Vec::new();
 		let mut due_releases = Vec::new();
 		{
-			let mut stream = self.db.deferred_pins.stream::<'_, String, DeferredPin>();
+			let mut stream = self.db.deferred_pins.stream::<String, DeferredPin>();
 			while let Some(item) = stream.next().await {
 				match item {
 					| Ok((key, record)) if retry_due(&record, now, wake_origins, initial_pass) =>

@@ -338,7 +338,7 @@ impl Service {
 			.aliasid_alias
 			.stream_prefix_raw(&prefix)
 			.ignore_err()
-			.ready_filter_map(|(key, value)| (value == alias_full).then_some(key.to_vec()))
+			.ready_filter_map(|(key, value)| (value == alias_full).then_some(key))
 			.collect()
 			.await;
 

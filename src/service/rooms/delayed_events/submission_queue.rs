@@ -114,7 +114,7 @@ async fn load_scheduled_events(service: &Service, queue: &mut SubmissionQueue) {
 	let mut stream = service
 		.db
 		.delayid_scheduleddelayedevent
-		.stream::<'_, String, ScheduledDelayedEvent>()
+		.stream::<String, ScheduledDelayedEvent>()
 		.ignore_err();
 
 	let mut loaded_events = Vec::new();

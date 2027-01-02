@@ -1308,7 +1308,7 @@ where
 		while batch_entries.len() < BATCH_SIZE {
 			match stream.next().await {
 				| Some(Ok((pdu_id_bytes, event_id_bytes))) => {
-					batch_entries.push((pdu_id_bytes.to_vec(), event_id_bytes.to_vec()));
+					batch_entries.push((pdu_id_bytes.clone(), event_id_bytes.clone()));
 				},
 				| Some(Err(e)) => {
 					return Err(err!(Database(
@@ -1490,7 +1490,7 @@ async fn populate_pdu_count_in_metadata(services: &Services) -> Result<()> {
 		while batch_entries.len() < BATCH_SIZE {
 			match stream.next().await {
 				| Some(Ok((event_id_bytes, pdu_id_bytes))) => {
-					batch_entries.push((event_id_bytes.to_vec(), pdu_id_bytes.to_vec()));
+					batch_entries.push((event_id_bytes.clone(), pdu_id_bytes.clone()));
 				},
 				| Some(Err(e)) => {
 					return Err(err!(Database(
@@ -1727,7 +1727,7 @@ where
 		let (key, value) = row.map_err(|e| {
 			err!(Database("Failed to scan roomuserid_joined while fixing double separators: {e}"))
 		})?;
-		let mut key = key.to_vec();
+		let mut key = key.clone();
 		iter_count = iter_count.saturating_add(1);
 		debug_info!(%iter_count);
 		let first_sep_index = key

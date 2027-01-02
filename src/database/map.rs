@@ -567,9 +567,9 @@ impl Map {
 		self.stream_rows(prefix.to_vec(), None, crate::util::Direction::Forward)
 	}
 
-	pub fn stream<'a, K, V>(
-		&'a self,
-	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V>
+	pub fn stream<K, V>(
+		&self,
+	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + '_ + use<'_, K, V>
 	where
 		K: DbDeOwned + Send + 'static,
 		V: DbDeOwned + Send + 'static,
@@ -605,9 +605,9 @@ impl Map {
 			.map(keyval::result_deserialize::<K, V>)
 	}
 
-	pub fn rev_stream<'a, K, V>(
-		&'a self,
-	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V>
+	pub fn rev_stream<K, V>(
+		&self,
+	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + '_ + use<'_, K, V>
 	where
 		K: DbDeOwned + Send + 'static,
 		V: DbDeOwned + Send + 'static,
@@ -867,7 +867,7 @@ impl Map {
 		}
 	}
 
-	pub fn keys<'a, K>(&'a self) -> impl Stream<Item = Result<Key<'static, K>>> + Send + 'a
+	pub fn keys<K>(&self) -> impl Stream<Item = Result<Key<'static, K>>> + Send + '_
 	where
 		K: DbDeOwned + Send + 'static,
 	{

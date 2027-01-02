@@ -855,7 +855,7 @@ fn repeated_range_streams_do_not_accumulate_memory() {
 		let key = |n: usize| {
 			let mut key = Vec::with_capacity(16);
 			key.extend_from_slice(b"room0001");
-			key.extend_from_slice(&(n as u64).to_be_bytes());
+			key.extend_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
 			key
 		};
 		let mut batch = crate::Batch::new();
@@ -911,7 +911,7 @@ fn chunked_rows_stop_early_and_report_errors() {
 		fetch(from, limit)
 	});
 	assert!(rows.by_ref().take(8).all(|row| row.is_ok()));
-	assert!(rows.next().unwrap().is_err());
+	rows.next().unwrap().unwrap_err();
 	assert!(rows.next().is_none());
 
 	// An empty range yields no rows and does not read past it.

@@ -350,7 +350,7 @@ impl RedbEngine {
 				if lower.as_slice() < prefix_start.as_slice() {
 					lower.clone_from(&prefix_start);
 				}
-				(lower, prefix_upper.clone())
+				(lower, prefix_upper)
 			},
 			| Direction::Reverse => {
 				let upper = from.map_or_else(
@@ -365,7 +365,7 @@ impl RedbEngine {
 						}
 					},
 				);
-				(prefix_start.clone(), upper)
+				(prefix_start, upper)
 			},
 		};
 		if upper
