@@ -703,17 +703,7 @@ impl Map {
 	where
 		P: AsRef<[u8]> + ?Sized + Sync + 'a,
 	{
-		let prefix = prefix.as_ref().to_vec();
-		async move {
-			self.raw_items()
-				.map(|items| {
-					items
-						.into_iter()
-						.filter(|(key, _)| key.starts_with(&prefix))
-						.count()
-				})
-				.unwrap_or_default()
-		}
+		self.count_rows(prefix.as_ref())
 	}
 
 	pub fn stream_raw_from<'a, K, V, P>(
@@ -942,22 +932,22 @@ impl Map {
 	}
 
 	pub fn count(self: &Arc<Self>) -> impl Future<Output = usize> + Send {
-		future::ready(self.raw_items().map_or(0, |items| items.len()))
+		self.count_rows(&[])
 	}
 
 	pub fn count_prefix<P>(&self, prefix: &P) -> impl Future<Output = usize> + Send
 	where
 		P: AsRef<[u8]> + ?Sized + Sync,
 	{
-		let prefix = prefix.as_ref().to_vec();
-		async move {
-			self.raw_items().map_or(0, |items| {
-				items
-					.into_iter()
-					.filter(|(key, _)| key.starts_with(&prefix))
-					.count()
-			})
-		}
+		self.count_rows(prefix.as_ref())
+	}
+
+	/// Counts the rows whose key starts with `prefix`, without keeping them. This
+	/// is zero if they cannot be read.
+	fn count_rows(&self, prefix: &[u8]) -> impl Future<Output = usize> + Send + use<> {
+		self.stream_rows(prefix.to_vec(), None, crate::util::Direction::Forward)
+			.try_fold(0_usize, |count, _| future::ready(Ok(count.saturating_add(1))))
+			.map(Result::unwrap_or_default)
 	}
 
 	pub fn compact_blocking(&self, _options: compact::Options) -> Result { Ok(()) }

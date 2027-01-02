@@ -36,12 +36,8 @@ pub(super) async fn process(subcommand: PresenceCommand, context: &Context<'_>) 
 		},
 		| PresenceCommand::PresenceSince { since } => {
 			let timer = std::time::Instant::now();
-			let results: Vec<(_, _, _)> = services
-				.presence
-				.presence_since(since)
-				.map(|(user_id, count, bytes)| (user_id, count, bytes.clone()))
-				.collect()
-				.await;
+			let results: Vec<(_, _, _)> =
+				services.presence.presence_since(since).collect().await;
 			let query_time = timer.elapsed();
 
 			write!(context, "Query completed in {query_time:?}:\n\n```rs\n{results:#?}\n```")

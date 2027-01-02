@@ -755,6 +755,11 @@ fn range_streams_read_in_chunks() {
 				.await
 				.unwrap();
 			assert_eq!(reverse, expected, "reverse over {count} rows");
+
+			assert_eq!(map.count().await, count);
+			assert_eq!(map.count_prefix(b"k").await, count);
+			assert_eq!(map.count_prefix(b"k0000").await, count.min(10));
+			assert_eq!(map.raw_count_prefix(b"l").await, 0);
 		}
 
 		let map = &db["global"];

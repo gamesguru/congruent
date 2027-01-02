@@ -832,7 +832,7 @@ impl Data {
 		let keys = self
 			.roomid_topologicalorder_pducount
 			.raw_stream_prefix(&prefix)
-			.map_ok(|(key, _)| key.clone())
+			.map_ok(|(key, _)| key)
 			.try_collect::<Vec<_>>()
 			.await?;
 
