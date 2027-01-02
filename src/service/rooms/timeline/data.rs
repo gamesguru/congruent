@@ -3991,8 +3991,7 @@ mod tests {
 		);
 		json.insert("hashes".to_owned(), slipstream::CanonicalJsonValue::Object(hashes));
 
-		let pdu = conduwuit::PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap();
-		pdu
+		conduwuit::PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap()
 	}
 
 	#[conduwuit_macros::async_test]
