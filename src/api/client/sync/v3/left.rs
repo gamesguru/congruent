@@ -219,11 +219,21 @@ pub(super) async fn load_left_room(
 						departure.departed.event_id == leave_membership_event.event_id
 					})
 				else {
-					return Ok((
-						TimelinePdus::default(),
-						vec![leave_membership_event.clone()],
-						None,
-					));
+					// Clients look for the end of an invite or a knock in the timeline. It is
+					// the only event in there, as the rest is not theirs to see.
+					let mut timeline = TimelinePdus::default();
+					if last_sync_end_count.is_none_or(|count| count < left_count) {
+						let count = services
+							.rooms
+							.timeline
+							.get_pdu_count(&leave_membership_event.event_id)
+							.await?;
+						timeline
+							.pdus
+							.push_back((count, leave_membership_event.clone()));
+					}
+
+					return Ok((timeline, vec![leave_membership_event.clone()], None));
 				};
 
 				let last_sync_end_root_handle = if last_sync_end_root_handle.is_none()
@@ -644,18 +654,20 @@ mod tests {
 		let mut filter = FilterDefinition::default();
 		filter.room.include_leave = true;
 
-		for (joins, end) in [
-			(true, MembershipState::Leave),
-			(true, MembershipState::Ban),
-			(false, MembershipState::Leave),
+		for (first, end) in [
+			(MembershipState::Join, MembershipState::Leave),
+			(MembershipState::Join, MembershipState::Ban),
+			(MembershipState::Invite, MembershipState::Leave),
+			(MembershipState::Knock, MembershipState::Leave),
 		] {
-			let room = test.room(&alice, JoinRule::Public).await;
-			let first = if joins {
-				MembershipState::Join
+			let joins = first == MembershipState::Join;
+			let rule = if first == MembershipState::Knock {
+				JoinRule::Knock
 			} else {
-				MembershipState::Invite
+				JoinRule::Public
 			};
-			let sender = if joins { &bob } else { &alice };
+			let room = test.room(&alice, rule).await;
+			let sender = if first == MembershipState::Invite { &alice } else { &bob };
 			test.membership(sender, &bob, &room, first).await;
 			let during = test.message(&alice, &room).await;
 			let left = test
@@ -696,19 +708,21 @@ mod tests {
 			.unwrap()
 			.expect("the room is synced");
 
-			let ids: Vec<OwnedEventId> = synced
+			let timeline: Vec<OwnedEventId> = synced
 				.timeline
 				.events
 				.iter()
 				.map(|event| event.get_field("event_id").unwrap().unwrap())
-				.chain(
-					synced
-						.state
-						.events
-						.iter()
-						.map(|event| event.get_field("event_id").unwrap().unwrap()),
-				)
 				.collect();
+			let state: Vec<OwnedEventId> = synced
+				.state
+				.events
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect();
+			assert!(timeline.contains(&last), "clients look for it in the timeline");
+			assert!(!state.contains(&last), "it is not in there twice");
+			let ids = [timeline, state].concat();
 
 			assert!(ids.contains(&last), "the client must learn that bob is out");
 			assert!(!ids.contains(&after) && !ids.contains(&state_after), "{joins} {end:?}");
