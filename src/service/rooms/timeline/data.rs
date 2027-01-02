@@ -2412,11 +2412,13 @@ impl Data {
 				self.legacy_seek_topo_key(room_id, until.pdu_count, &current, Direction::Backward)
 					.await?
 			} else {
-				// Resume concrete topo tokens from the top of the room's topo index, then
-				// trim by the exact token boundary below. Seeking directly from
-				// `(until.depth, until.count)` misses older events which are inserted later
-				// (e.g. backfill gap-fillers) but sort *before* the stale token.
-				Self::topo_pducount_key(&current, u64::MAX)
+				// The token key is the exact boundary for this page. A reverse range from it
+				// includes every key <= the boundary, including older events inserted later
+				// (e.g. backfill gap-fillers) that sort before the token. Starting at the top
+				// of the room and filtering down would reread all newer events for every page.
+				token_topo_key
+					.clone()
+					.expect("non-legacy token has a topo boundary key")
 			};
 
 			conduwuit::debug!(
@@ -3103,7 +3105,7 @@ impl Data {
 	}
 }
 
-fn pack_timestamp_key(shortroomid: [u8; 8], ts: u64, count: PduCount) -> [u8; 25] {
+pub(crate) fn pack_timestamp_key(shortroomid: [u8; 8], ts: u64, count: PduCount) -> [u8; 25] {
 	let mut key = [0_u8; 25];
 	key[0..8].copy_from_slice(&shortroomid);
 	key[8..16].copy_from_slice(&ts.to_be_bytes());
@@ -3151,6 +3153,7 @@ mod tests {
 	use conduwuit_core::matrix::pdu::{
 		Count as PduCount, Id as PduId, RawId as RawPduId, TopoToken,
 	};
+	use futures::{TryStreamExt, pin_mut};
 	use rezzy::{HashMap, LeanEvent, verify_pagination};
 	use slipstream::api::Direction;
 
@@ -3950,5 +3953,107 @@ mod tests {
 		}
 
 		Ok(())
+	}
+
+	fn pagination_test_pdu(
+		room_id: &slipstream::RoomId,
+		event_id: &slipstream::EventId,
+		depth: u64,
+	) -> conduwuit::PduEvent {
+		let mut json = slipstream::CanonicalJsonObject::new();
+		json.insert(
+			"room_id".to_owned(),
+			slipstream::CanonicalJsonValue::String(room_id.as_str().to_owned()),
+		);
+		json.insert(
+			"sender".to_owned(),
+			slipstream::CanonicalJsonValue::String("@alice:test.conduwuit.local".to_owned()),
+		);
+		json.insert(
+			"type".to_owned(),
+			slipstream::CanonicalJsonValue::String("m.room.message".to_owned()),
+		);
+		json.insert(
+			"content".to_owned(),
+			slipstream::CanonicalJsonValue::Object(std::collections::BTreeMap::new()),
+		);
+		json.insert(
+			"origin_server_ts".to_owned(),
+			slipstream::CanonicalJsonValue::Number(depth.into()),
+		);
+		json.insert("depth".to_owned(), slipstream::CanonicalJsonValue::Number(depth.into()));
+		json.insert("prev_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		json.insert("auth_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		let mut hashes = slipstream::CanonicalJsonObject::new();
+		hashes.insert(
+			"sha256".to_owned(),
+			slipstream::CanonicalJsonValue::String("dummy".to_owned()),
+		);
+		json.insert("hashes".to_owned(), slipstream::CanonicalJsonValue::Object(hashes));
+
+		let pdu = conduwuit::PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap();
+		pdu
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn backward_pagination_seek_includes_late_gap_filler() {
+		use conduwuit::Event as _;
+
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let room_id = slipstream::OwnedRoomId::parse("!pagination:test.conduwuit.local").unwrap();
+		services
+			.rooms
+			.short
+			.set_room_version(&room_id, &slipstream::RoomVersionId::V1)
+			.expect("set room version");
+
+		let mut tokens = HashMap::new();
+		for (event_id, depth) in [
+			("$page_m0:test.conduwuit.local", 4_u64),
+			("$page_m1:test.conduwuit.local", 5),
+			("$page_m2:test.conduwuit.local", 7),
+			("$page_m3:test.conduwuit.local", 8),
+		] {
+			let event_id = slipstream::EventId::parse(event_id).unwrap();
+			let pdu = pagination_test_pdu(&room_id, &event_id, depth);
+			let value = pdu.to_canonical_object();
+			let pdu_id = services
+				.rooms
+				.timeline
+				.force_insert_pdu(&room_id, &event_id, &pdu, &value, true)
+				.await
+				.expect("insert pagination event");
+			tokens.insert(event_id.to_string(), (depth, pdu_id.pdu_count()));
+		}
+
+		let (depth, pdu_count) = tokens["$page_m2:test.conduwuit.local"];
+		let token = TopoToken { depth, pdu_count };
+
+		// Arrives after the token was minted, but is older in topo order.
+		let missing_id =
+			slipstream::EventId::parse("$page_missing:test.conduwuit.local").unwrap();
+		let missing_pdu = pagination_test_pdu(&room_id, &missing_id, 6);
+		let missing_value = missing_pdu.to_canonical_object();
+		services
+			.rooms
+			.timeline
+			.force_insert_pdu(&room_id, &missing_id, &missing_pdu, &missing_value, true)
+			.await
+			.expect("insert gap filler");
+
+		let stream = services.rooms.timeline.topo_pdus_rev(&room_id, Some(token));
+		pin_mut!(stream);
+		let ids: Vec<String> = stream
+			.map_ok(|(_, pdu)| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(ids, [
+			"$page_m2:test.conduwuit.local",
+			"$page_missing:test.conduwuit.local",
+			"$page_m1:test.conduwuit.local",
+			"$page_m0:test.conduwuit.local",
+		]);
 	}
 }

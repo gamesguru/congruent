@@ -35,7 +35,7 @@ use crate::{Services, media, rooms::timeline::StateRebuildStatus};
 /// - If database is opened at lesser version we apply migrations up to this.
 ///   Note that named-feature migrations may also be performed when opening at
 ///   equal or lesser version. These are expected to be backward-compatible.
-pub(crate) const DATABASE_VERSION: u64 = 29;
+pub(crate) const DATABASE_VERSION: u64 = 30;
 
 /// Column families explicitly dropped in migrations. These are included
 /// in the fingerprint hash (prefixed with '-') so that a branch which
@@ -495,6 +495,13 @@ async fn migrate(services: &Services) -> Result<()> {
 		Box::pin(db_lt_29(services))
 			.await
 			.map_err(|e| err!("Failed to run v29 migrations: {e}"))?;
+	}
+
+	// Version 30 - reconstruct the per-room timestamp index from the timeline.
+	if services.globals.db.database_version().await < 30 {
+		Box::pin(db_lt_30(services))
+			.await
+			.map_err(|e| err!("Failed to run v30 migrations: {e}"))?;
 	}
 
 	if services.globals.db.database_version().await != DATABASE_VERSION {
@@ -2901,6 +2908,169 @@ async fn db_lt_29(services: &Services) -> Result<()> {
 	Ok(())
 }
 
+const TIMESTAMP_INDEX_BATCH_SIZE: usize = 10_000;
+
+/// Clears every row of the timestamp index in bounded write batches.
+async fn clear_timestamp_index_rows<S>(
+	timestamp_index: &database::Map,
+	stream: S,
+) -> Result<usize>
+where
+	S: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
+	pin_mut!(stream);
+	let mut cleared = 0_usize;
+	let mut clear_batch = database::Batch::new();
+	while let Some(row) = stream.next().await {
+		let (key, _) = row.map_err(|e| {
+			err!(Database(
+				"Failed to scan roomid_timestamp_pducount while clearing timestamp index: {e}"
+			))
+		})?;
+		timestamp_index.batch_delete(&mut clear_batch, &key);
+		cleared = cleared.saturating_add(1);
+		if cleared.is_multiple_of(TIMESTAMP_INDEX_BATCH_SIZE) {
+			let batch = std::mem::take(&mut clear_batch);
+			timestamp_index.try_apply_batch(batch).map_err(|e| {
+				err!(Database("Failed to commit a timestamp index clear batch: {e}"))
+			})?;
+		}
+	}
+	timestamp_index
+		.try_apply_batch(clear_batch)
+		.map_err(|e| err!(Database("Failed to commit timestamp index clear batch: {e}")))?;
+	Ok(cleared)
+}
+
+/// Rebuilds the timestamp index entries for the timeline rows in `stream`.
+///
+/// The timeline map (`room_pducount_eventid`) is authoritative for which events
+/// belong to a room and which PduCount they have; timestamps come from
+/// `eventid_metadata`. Returns `(indexed, missing_metadata, malformed_pdu_id)`.
+async fn rebuild_timestamp_index_rows<S>(
+	timestamp_index: &database::Map,
+	eventid_metadata: &database::Map,
+	stream: S,
+) -> Result<(usize, usize, usize)>
+where
+	S: Stream<Item = Result<KeyVal<'static>>> + Send,
+{
+	pin_mut!(stream);
+	let mut indexed = 0_usize;
+	let mut missing_metadata = 0_usize;
+	let mut malformed = 0_usize;
+	let mut batch_entries: Vec<(Vec<u8>, Vec<u8>)> =
+		Vec::with_capacity(TIMESTAMP_INDEX_BATCH_SIZE);
+	let mut write_batch = database::Batch::new();
+
+	loop {
+		batch_entries.clear();
+		while batch_entries.len() < TIMESTAMP_INDEX_BATCH_SIZE {
+			match stream.next().await {
+				| Some(Ok(entry)) => batch_entries.push(entry),
+				| Some(Err(e)) => {
+					return Err(err!(Database(
+						"Failed to scan room_pducount_eventid while rebuilding timestamp index: \
+						 {e}"
+					)));
+				},
+				| None => break,
+			}
+		}
+		if batch_entries.is_empty() {
+			break;
+		}
+
+		let meta_keys: Vec<&[u8]> = batch_entries
+			.iter()
+			.map(|(_, event_id)| event_id.as_slice())
+			.collect();
+		for (i, meta_result) in eventid_metadata
+			.get_batch_blocking(meta_keys.iter().copied())
+			.enumerate()
+		{
+			let meta_handle = match meta_result {
+				| Ok(handle) => handle,
+				| Err(e) if e.is_not_found() => {
+					missing_metadata = missing_metadata.saturating_add(1);
+					continue;
+				},
+				| Err(e) => {
+					return Err(err!(Database(
+						"Failed to read eventid_metadata while rebuilding timestamp index: {e}"
+					)));
+				},
+			};
+			let meta = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
+				.map_err(|e| {
+					err!(Database(
+						"Failed to decode eventid_metadata while rebuilding timestamp index for \
+						 {:?}: {e}",
+						String::from_utf8_lossy(&batch_entries[i].1),
+					))
+				})?;
+
+			let pdu_id_bytes = &batch_entries[i].0;
+			if pdu_id_bytes.len() != 16 {
+				malformed = malformed.saturating_add(1);
+				continue;
+			}
+			let pdu_id = crate::rooms::timeline::RawPduId::from(pdu_id_bytes.as_slice());
+			let key = crate::rooms::timeline::pack_timestamp_key(
+				pdu_id.shortroomid(),
+				meta.origin_server_ts,
+				pdu_id.pdu_count(),
+			);
+			timestamp_index.batch_put(&mut write_batch, &key, []);
+			indexed = indexed.saturating_add(1);
+			if indexed.is_multiple_of(TIMESTAMP_INDEX_BATCH_SIZE) {
+				let batch = std::mem::take(&mut write_batch);
+				timestamp_index.try_apply_batch(batch).map_err(|e| {
+					err!(Database("Failed to commit a timestamp index rebuild batch: {e}"))
+				})?;
+				info!("Rebuilt {indexed} timestamp index entries...");
+			}
+		}
+	}
+	timestamp_index
+		.try_apply_batch(write_batch)
+		.map_err(|e| err!(Database("Failed to commit timestamp index rebuild: {e}")))?;
+	Ok((indexed, missing_metadata, malformed))
+}
+
+async fn rebuild_timestamp_index(services: &Services) -> Result<(usize, usize, usize)> {
+	let db = &services.db;
+	let timestamp_index = db["roomid_timestamp_pducount"].clone();
+	let eventid_metadata = db["eventid_metadata"].clone();
+	let room_pducount_eventid = db["room_pducount_eventid"].clone();
+	let _cork = db.cork_and_sync();
+
+	let cleared =
+		clear_timestamp_index_rows(&timestamp_index, timestamp_index.raw_stream()).await?;
+	let totals = rebuild_timestamp_index_rows(
+		&timestamp_index,
+		&eventid_metadata,
+		room_pducount_eventid.raw_stream(),
+	)
+	.await?;
+	info!(
+		cleared,
+		indexed = totals.0,
+		missing_metadata = totals.1,
+		malformed_pdu_id = totals.2,
+		"Rebuilt room timestamp index from timeline"
+	);
+	Ok(totals)
+}
+
+async fn db_lt_30(services: &Services) -> Result<()> {
+	info!("Running v30 migration (rebuilding room timestamp index from timeline)...");
+	rebuild_timestamp_index(services).await?;
+	services.globals.db.bump_database_version(30);
+	info!("v30 migration completed.");
+	Ok(())
+}
+
 /// What a migration made of the rooms it rebuilt. A room counts as completed
 /// only if its current state was replayed from verified history.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -3168,7 +3338,7 @@ mod tests {
 
 	#[test]
 	fn test_schema_fingerprint_includes_version() {
-		assert_eq!(DATABASE_VERSION, 29);
+		assert_eq!(DATABASE_VERSION, 30);
 		assert_ne!(
 			compute_schema_fingerprint(DATABASE_VERSION - 1),
 			compute_schema_fingerprint(DATABASE_VERSION),
@@ -3323,6 +3493,161 @@ mod tests {
 			assert!(is_marked(db));
 			assert_eq!(timeline_rows(db), canonical_timeline());
 		}
+	}
+
+	fn timestamp_test_pdu(
+		room_id: &RoomId,
+		event_id: &slipstream::EventId,
+		origin_server_ts: u64,
+	) -> conduwuit::PduEvent {
+		let mut json = slipstream::CanonicalJsonObject::new();
+		json.insert(
+			"room_id".to_owned(),
+			slipstream::CanonicalJsonValue::String(room_id.as_str().to_owned()),
+		);
+		json.insert(
+			"sender".to_owned(),
+			slipstream::CanonicalJsonValue::String("@alice:test.conduwuit.local".to_owned()),
+		);
+		json.insert(
+			"type".to_owned(),
+			slipstream::CanonicalJsonValue::String("m.room.message".to_owned()),
+		);
+		json.insert(
+			"content".to_owned(),
+			slipstream::CanonicalJsonValue::Object(BTreeMap::new()),
+		);
+		json.insert(
+			"origin_server_ts".to_owned(),
+			slipstream::CanonicalJsonValue::Number(origin_server_ts.into()),
+		);
+		json.insert("depth".to_owned(), slipstream::CanonicalJsonValue::Number(1_u64.into()));
+		json.insert("prev_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		json.insert("auth_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		let mut hashes = slipstream::CanonicalJsonObject::new();
+		hashes.insert(
+			"sha256".to_owned(),
+			slipstream::CanonicalJsonValue::String("dummy".to_owned()),
+		);
+		json.insert("hashes".to_owned(), slipstream::CanonicalJsonValue::Object(hashes));
+
+		conduwuit::PduEvent::from_id_val(event_id, json, Some(room_id))
+			.expect("failed to create timestamp test pdu")
+	}
+
+	async fn timestamp_lookup(
+		services: &Services,
+		room_id: &RoomId,
+		ts: u64,
+		dir: slipstream::api::Direction,
+	) -> Vec<String> {
+		services
+			.rooms
+			.timeline
+			.pdus_by_timestamp(room_id, ts, dir)
+			.map_ok(|pdu| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.expect("timestamp lookup failed")
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn timestamp_index_migration_rebuilds_forward_and_backward_lookups() {
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let db = &services.db;
+		let room_id = OwnedRoomId::parse("!timestamp:test.conduwuit.local").unwrap();
+		services
+			.rooms
+			.short
+			.set_room_version(&room_id, &slipstream::RoomVersionId::V1)
+			.expect("set room version");
+
+		let specs = [
+			("$ts1:test.conduwuit.local", 1_000_u64, false),
+			("$ts2:test.conduwuit.local", 2_000_u64, false),
+			("$ts3:test.conduwuit.local", 2_000_u64, false),
+			("$ts4:test.conduwuit.local", 1_500_u64, false),
+			("$ts5:test.conduwuit.local", 3_000_u64, false),
+			("$tsback:test.conduwuit.local", 2_500_u64, true),
+		];
+		for (event_id, ts, backfill) in specs {
+			let event_id = slipstream::EventId::parse(event_id).unwrap();
+			let pdu = timestamp_test_pdu(&room_id, &event_id, ts);
+			let value = pdu.to_canonical_object();
+			services
+				.rooms
+				.timeline
+				.force_insert_pdu(&room_id, &event_id, &pdu, &value, backfill)
+				.await
+				.expect("force insert timestamp event");
+		}
+
+		// Simulate the pre-v30 state: timeline routes exist but the historical
+		// timestamp index is absent.
+		let index = &db["roomid_timestamp_pducount"];
+		index.clear().await;
+		let short = services
+			.rooms
+			.short
+			.get_shortroomid(&room_id)
+			.await
+			.unwrap();
+		let prefix = short.to_be_bytes();
+		assert!(index.raw_keys_prefix(&prefix).next().await.is_none());
+
+		services.globals.db.bump_database_version(29);
+		db_lt_30(&services).await.unwrap();
+		assert_eq!(services.globals.db.database_version().await, 30);
+
+		let forward =
+			timestamp_lookup(&services, &room_id, 1_700, slipstream::api::Direction::Forward)
+				.await;
+		assert_eq!(forward, [
+			"$ts2:test.conduwuit.local",
+			"$ts3:test.conduwuit.local",
+			"$tsback:test.conduwuit.local",
+			"$ts5:test.conduwuit.local",
+		]);
+		let backward =
+			timestamp_lookup(&services, &room_id, 1_700, slipstream::api::Direction::Backward)
+				.await;
+		assert_eq!(backward, ["$ts4:test.conduwuit.local", "$ts1:test.conduwuit.local"]);
+
+		let at_boundary =
+			timestamp_lookup(&services, &room_id, 2_000, slipstream::api::Direction::Backward)
+				.await;
+		assert_eq!(at_boundary, [
+			"$ts3:test.conduwuit.local",
+			"$ts2:test.conduwuit.local",
+			"$ts4:test.conduwuit.local",
+			"$ts1:test.conduwuit.local",
+		]);
+
+		let first: Vec<_> = index
+			.raw_entries()
+			.unwrap()
+			.into_iter()
+			.filter(|(key, _)| key.starts_with(&prefix))
+			.collect();
+		assert_eq!(first.len(), specs.len());
+
+		// Rerunning the migration is idempotent and removes stale rows.
+		index.insert(b"stale-timestamp-row", []);
+		db_lt_30(&services).await.unwrap();
+		let second: Vec<_> = index
+			.raw_entries()
+			.unwrap()
+			.into_iter()
+			.filter(|(key, _)| key.starts_with(&prefix))
+			.collect();
+		assert_eq!(second, first);
+		assert!(index.exists_blocking(b"stale-timestamp-row").is_err());
+		assert_eq!(
+			timestamp_lookup(&services, &room_id, 1_700, slipstream::api::Direction::Forward,)
+				.await,
+			forward
+		);
 	}
 
 	fn marker_present(db: &database::Database, marker: &[u8]) -> bool {

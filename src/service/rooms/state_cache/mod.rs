@@ -333,6 +333,11 @@ pub fn room_members<'a>(
 /// Invalidate user visibility cache for all users in the room.
 #[implement(Service)]
 pub async fn invalidate_user_visibility(&self, user_id: &UserId, room_id: &RoomId) {
+	// During migration and reconciliation these caches are cold; avoid scanning
+	// the room's full member list to invalidate entries that do not exist.
+	if self.user_visibility_cache.entry_count() == 0 {
+		return;
+	}
 	self.room_members(room_id)
 		.ready_for_each(|other_user| {
 			let key = if user_id < &other_user {
@@ -348,6 +353,10 @@ pub async fn invalidate_user_visibility(&self, user_id: &UserId, room_id: &RoomI
 /// Invalidate server visibility cache for the user and all servers in the room.
 #[implement(Service)]
 pub async fn invalidate_server_visibility(&self, user_id: &UserId, room_id: &RoomId) {
+	// See `invalidate_user_visibility`.
+	if self.server_visibility_cache.entry_count() == 0 {
+		return;
+	}
 	self.room_servers(room_id)
 		.ready_for_each(|server| {
 			self.server_visibility_cache

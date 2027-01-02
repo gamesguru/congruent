@@ -140,6 +140,7 @@ impl CodecDeserialize for ExtractMsc2836Relationship {
 }
 
 use self::data::Data;
+pub(crate) use self::data::pack_timestamp_key;
 pub use self::{
 	create::pdu_fits,
 	data::{PdusIterItem, TopoIterItem},
