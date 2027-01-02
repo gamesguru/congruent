@@ -228,7 +228,7 @@ impl Service {
 			.db
 			.iterate_and_clean_tokens()
 			.map(|(token, info)| ValidToken {
-				token: token.to_owned(),
+				token,
 				source: ValidTokenSource::Database(info),
 			});
 

@@ -13,7 +13,7 @@ use futures::{Stream, StreamExt, future, stream};
 
 use crate::{
 	Engine, Handle,
-	dbkey::DbKey,
+	dbkey::{DbDeOwned, DbKey},
 	keyval::{self, Key, KeyBuf, KeyVal, ValBuf},
 	ser,
 	watchers::Watchers,
@@ -399,30 +399,50 @@ impl Map {
 		Ok(())
 	}
 
-	fn raw_items(&self, mode: crate::util::IteratorMode<'_>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		self.db.scan(self.name, mode)
+	fn raw_items(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+		self.db
+			.scan_range(self.name, &[], None, crate::util::Direction::Forward, usize::MAX)
 	}
 
-	fn raw_items_from(
+	/// Rows inside `prefix` from `from` (inclusive) on in `direction`, read in
+	/// chunks while the consumer advances. Most consumers stop at the end of a
+	/// room or after a few rows, while the map goes on.
+	///
+	/// Each row is owned by its stream item and freed when the consumer drops
+	/// it. Each chunk is its own read transaction, so rows written during the
+	/// iteration may or may not be seen.
+	fn stream_rows(
+		&self,
+		prefix: Vec<u8>,
+		from: Option<Vec<u8>>,
+		direction: crate::util::Direction,
+	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<> {
+		let db = self.db.clone();
+		let name = self.name;
+		let rows = rows_in_chunks(from, move |from, limit| {
+			db.scan_range(name, &prefix, from, direction, limit)
+		});
+		stream::iter(rows)
+	}
+
+	/// Rows from `from` (inclusive) on in `direction`.
+	fn stream_rows_from(
 		&self,
 		from: &[u8],
 		direction: crate::util::Direction,
-	) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		self.db
-			.scan(self.name, crate::util::IteratorMode::From(from, direction))
+	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<> {
+		self.stream_rows(Vec::new(), Some(from.to_vec()), direction)
 	}
 
 	pub fn raw_stream(&self) -> impl Stream<Item = Result<KeyVal<'static>>> + Send {
-		materialized(self.raw_items(crate::util::IteratorMode::Start))
+		self.stream_rows(Vec::new(), None, crate::util::Direction::Forward)
 	}
 
 	/// Whether the map has no rows, without materializing the whole map.
 	pub fn is_empty(&self) -> Result<bool> { self.db.is_empty(self.name) }
 
 	/// Read the map's raw key/value rows synchronously for startup migrations.
-	pub fn raw_entries(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		self.raw_items(crate::util::IteratorMode::Start)
-	}
+	pub fn raw_entries(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> { self.raw_items() }
 
 	pub fn raw_stream_from<P>(
 		&self,
@@ -431,11 +451,11 @@ impl Map {
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
-		materialized(self.raw_items_from(from.as_ref(), crate::util::Direction::Forward))
+		self.stream_rows_from(from.as_ref(), crate::util::Direction::Forward)
 	}
 
 	pub fn rev_raw_stream(&self) -> impl Stream<Item = Result<KeyVal<'static>>> + Send {
-		materialized(self.raw_items(crate::util::IteratorMode::End))
+		self.stream_rows(Vec::new(), None, crate::util::Direction::Reverse)
 	}
 
 	pub fn rev_raw_stream_from<P>(
@@ -445,46 +465,71 @@ impl Map {
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
-		materialized(self.raw_items_from(from.as_ref(), crate::util::Direction::Reverse))
+		self.stream_rows_from(from.as_ref(), crate::util::Direction::Reverse)
 	}
 
-	pub fn raw_keys(&self) -> impl Stream<Item = Result<&'static [u8]>> + Send {
+	/// Rows starting at `from` (inclusive), bounded to keys with `prefix`.
+	pub fn raw_stream_prefix_from<A, B>(
+		&self,
+		prefix: &A,
+		from: &B,
+	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<A, B>
+	where
+		A: AsRef<[u8]> + ?Sized,
+		B: AsRef<[u8]> + ?Sized,
+	{
+		self.stream_rows(
+			prefix.as_ref().to_vec(),
+			Some(from.as_ref().to_vec()),
+			crate::util::Direction::Forward,
+		)
+	}
+
+	/// Rows in reverse from `from` (inclusive), bounded to keys with `prefix`.
+	pub fn rev_raw_stream_prefix_from<A, B>(
+		&self,
+		prefix: &A,
+		from: &B,
+	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<A, B>
+	where
+		A: AsRef<[u8]> + ?Sized,
+		B: AsRef<[u8]> + ?Sized,
+	{
+		self.stream_rows(
+			prefix.as_ref().to_vec(),
+			Some(from.as_ref().to_vec()),
+			crate::util::Direction::Reverse,
+		)
+	}
+
+	pub fn raw_keys(&self) -> impl Stream<Item = Result<Key<'static>>> + Send {
 		self.raw_stream().map(|item| item.map(|(key, _)| key))
 	}
 
 	pub fn raw_keys_prefix<P>(
 		&self,
 		prefix: &P,
-	) -> impl Stream<Item = Result<&'static [u8]>> + Send + 'static + use<P>
+	) -> impl Stream<Item = Result<Key<'static>>> + Send + 'static + use<P>
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
 		let prefix = prefix.as_ref().to_vec();
-		let items = self
-			.raw_items(crate::util::IteratorMode::Start)
-			.map(|items| {
-				items
-					.into_iter()
-					.filter(|(key, _)| key.starts_with(&prefix))
-					.collect()
-			});
-		materialized(items).map(|item| item.map(|(key, _)| key))
+		self.stream_rows(prefix, None, crate::util::Direction::Forward)
+			.map(|item| item.map(|(key, _)| key))
 	}
 
 	fn raw_keys_prefix_owned(
 		&self,
 		prefix: &[u8],
-	) -> impl Stream<Item = Result<&'static [u8]>> + Send + 'static + use<> {
-		// Seek to the prefix range; reading and leaking the whole map for every
-		// prefix query is both slow and a permanent memory cost (see
-		// `materialized`).
-		materialized(self.db.scan_prefix(self.name, prefix)).map(|item| item.map(|(key, _)| key))
+	) -> impl Stream<Item = Result<Key<'static>>> + Send + 'static + use<> {
+		self.stream_rows(prefix.to_vec(), None, crate::util::Direction::Forward)
+			.map(|item| item.map(|(key, _)| key))
 	}
 
 	pub fn keys_prefix_raw<P>(
 		&self,
 		prefix: &P,
-	) -> impl Stream<Item = Result<&'static [u8]>> + Send + '_
+	) -> impl Stream<Item = Result<Key<'static>>> + Send + '_
 	where
 		P: DbKey + ?Sized + Debug,
 	{
@@ -498,17 +543,17 @@ impl Map {
 	) -> impl Stream<Item = Result<Key<'static, K>>> + Send + 'a + use<'a, K, P>
 	where
 		P: DbKey + ?Sized + Debug,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
 	{
 		let prefix = ser::serialize_to_vec(prefix).expect("failed to serialize prefix");
 		self.raw_keys_prefix_owned(&prefix)
 			.map(keyval::result_deserialize_key::<K>)
 	}
 
-	pub fn raw_stream_prefix<'a, P>(
-		&'a self,
+	pub fn raw_stream_prefix<P>(
+		&self,
 		prefix: &P,
-	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'a
+	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<P>
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
@@ -519,17 +564,15 @@ impl Map {
 		&self,
 		prefix: &[u8],
 	) -> impl Stream<Item = Result<KeyVal<'static>>> + Send + 'static + use<> {
-		// Seek to the prefix range; reading the whole map for every prefix query
-		// is slow, and `materialized` leaks everything it returns.
-		materialized(self.db.scan_prefix(self.name, prefix))
+		self.stream_rows(prefix.to_vec(), None, crate::util::Direction::Forward)
 	}
 
 	pub fn stream<'a, K, V>(
 		&'a self,
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V>
 	where
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		self.raw_stream().map(keyval::result_deserialize::<K, V>)
 	}
@@ -540,8 +583,8 @@ impl Map {
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V, P>
 	where
 		P: DbKey + ?Sized + Debug,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		let prefix = ser::serialize_to_vec(prefix).expect("failed to serialize prefix");
 		self.raw_stream_prefix_owned(&prefix)
@@ -554,11 +597,11 @@ impl Map {
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V, P>
 	where
 		P: DbKey + ?Sized + Debug,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		let from = ser::serialize_to_vec(from).expect("failed to serialize key");
-		materialized(self.raw_items_from(&from, crate::util::Direction::Forward))
+		self.stream_rows_from(&from, crate::util::Direction::Forward)
 			.map(keyval::result_deserialize::<K, V>)
 	}
 
@@ -566,8 +609,8 @@ impl Map {
 		&'a self,
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V>
 	where
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		self.rev_raw_stream()
 			.map(keyval::result_deserialize::<K, V>)
@@ -579,11 +622,11 @@ impl Map {
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V, P>
 	where
 		P: DbKey + ?Sized + Debug,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		let from = ser::serialize_to_vec(from).expect("failed to serialize key");
-		materialized(self.raw_items_from(&from, crate::util::Direction::Reverse))
+		self.stream_rows_from(&from, crate::util::Direction::Reverse)
 			.map(keyval::result_deserialize::<K, V>)
 	}
 
@@ -616,7 +659,7 @@ impl Map {
 		P: DbKey + ?Sized + Debug,
 	{
 		let from = ser::serialize_to_vec(from).expect("failed to serialize key");
-		materialized(self.raw_items_from(&from, crate::util::Direction::Reverse))
+		self.stream_rows_from(&from, crate::util::Direction::Reverse)
 	}
 
 	pub fn rev_keys_raw_from<P>(
@@ -626,7 +669,7 @@ impl Map {
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
-		materialized(self.raw_items_from(from.as_ref(), crate::util::Direction::Reverse))
+		self.stream_rows_from(from.as_ref(), crate::util::Direction::Reverse)
 			.map(|item| item.map(|(key, _)| key))
 	}
 
@@ -662,7 +705,7 @@ impl Map {
 	{
 		let prefix = prefix.as_ref().to_vec();
 		async move {
-			self.raw_items(crate::util::IteratorMode::Start)
+			self.raw_items()
 				.map(|items| {
 					items
 						.into_iter()
@@ -679,8 +722,8 @@ impl Map {
 	) -> impl Stream<Item = Result<KeyVal<'static, K, V>>> + Send + 'a + use<'a, K, V, P>
 	where
 		P: AsRef<[u8]> + ?Sized,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
-		V: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
+		V: DbDeOwned + Send + 'static,
 	{
 		self.raw_stream_from(from)
 			.map(keyval::result_deserialize::<K, V>)
@@ -748,7 +791,7 @@ impl Map {
 		async move {
 			let keys = map.raw_keys().collect::<Vec<_>>().await;
 			for key in keys.into_iter().flatten() {
-				map.remove_raw(key);
+				map.remove_raw(&key);
 			}
 		}
 	}
@@ -826,7 +869,7 @@ impl Map {
 
 	pub fn keys<'a, K>(&'a self) -> impl Stream<Item = Result<Key<'static, K>>> + Send + 'a
 	where
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
 	{
 		self.raw_keys().map(keyval::result_deserialize_key::<K>)
 	}
@@ -866,10 +909,10 @@ impl Map {
 	) -> impl Stream<Item = Result<Key<'static, K>>> + Send + 'a
 	where
 		P: DbKey + ?Sized + Debug,
-		K: crate::dbkey::DbDe<'static> + Send + 'a,
+		K: DbDeOwned + Send + 'static,
 	{
 		let from = ser::serialize_to_vec(from).expect("failed to serialize key");
-		materialized(self.raw_items_from(&from, crate::util::Direction::Reverse))
+		self.stream_rows_from(&from, crate::util::Direction::Reverse)
 			.map(|item| item.map(|(key, _)| key))
 			.map(keyval::result_deserialize_key::<K>)
 	}
@@ -891,12 +934,7 @@ impl Map {
 	where
 		P: AsRef<[u8]> + ?Sized,
 	{
-		self.rev_raw_stream().filter({
-			let prefix = prefix.as_ref().to_vec();
-			move |item| {
-				future::ready(item.as_ref().is_ok_and(|(key, _)| key.starts_with(&prefix)))
-			}
-		})
+		self.stream_rows(prefix.as_ref().to_vec(), None, crate::util::Direction::Reverse)
 	}
 
 	pub fn rev_raw_keys(&self) -> impl Stream<Item = Result<Key<'static>>> + Send {
@@ -904,10 +942,7 @@ impl Map {
 	}
 
 	pub fn count(self: &Arc<Self>) -> impl Future<Output = usize> + Send {
-		future::ready(
-			self.raw_items(crate::util::IteratorMode::Start)
-				.map_or(0, |items| items.len()),
-		)
+		future::ready(self.raw_items().map_or(0, |items| items.len()))
 	}
 
 	pub fn count_prefix<P>(&self, prefix: &P) -> impl Future<Output = usize> + Send
@@ -916,13 +951,12 @@ impl Map {
 	{
 		let prefix = prefix.as_ref().to_vec();
 		async move {
-			self.raw_items(crate::util::IteratorMode::Start)
-				.map_or(0, |items| {
-					items
-						.into_iter()
-						.filter(|(key, _)| key.starts_with(&prefix))
-						.count()
-				})
+			self.raw_items().map_or(0, |items| {
+				items
+					.into_iter()
+					.filter(|(key, _)| key.starts_with(&prefix))
+					.count()
+			})
 		}
 	}
 
@@ -940,16 +974,61 @@ impl Display for Map {
 	fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(self.name) }
 }
 
-fn materialized(
-	items: Result<Vec<(Vec<u8>, Vec<u8>)>>,
-) -> impl Stream<Item = Result<KeyVal<'static>>> + Send {
-	let items = match items {
-		| Ok(items) => items
-			.into_iter()
-			.map(|(key, value)| Ok((leak(key), leak(value))))
-			.collect(),
-		| Err(error) => vec![Err(error)],
-	};
-	stream::iter(items)
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Iterates over the rows which `fetch(from, limit)` returns: at most `limit`
+/// rows starting at the key `from` (inclusive), in iteration order. Ends after
+/// the first error.
+pub(crate) fn rows_in_chunks<F>(
+	from: Option<Vec<u8>>,
+	mut fetch: F,
+) -> impl Iterator<Item = Result<Row>> + use<F>
+where
+	F: FnMut(Option<&[u8]>, usize) -> Result<Vec<Row>>,
+{
+	// Start small for lookups of a single row, and grow for long scans.
+	const FIRST_CHUNK: usize = 8;
+	const MAX_CHUNK: usize = 1024;
+
+	let mut next = from;
+	let mut pending = true;
+	let mut limit = FIRST_CHUNK;
+	let mut is_first_chunk = true;
+	let mut rows = Vec::new().into_iter();
+	std::iter::from_fn(move || {
+		loop {
+			if let Some(row) = rows.next() {
+				return Some(Ok(row));
+			}
+			if !pending {
+				return None;
+			}
+
+			let fetched_from = next.take();
+			let mut chunk = match fetch(fetched_from.as_deref(), limit) {
+				| Ok(chunk) => chunk,
+				| Err(error) => {
+					pending = false;
+					return Some(Err(error));
+				},
+			};
+			if chunk.len() >= limit {
+				next = chunk.last().map(|(key, _)| key.clone());
+			} else {
+				pending = false;
+			}
+			// Later chunks start at the last row of the previous one, unless it has
+			// been removed since.
+			if !is_first_chunk
+				&& fetched_from
+					.as_deref()
+					.is_some_and(|from| chunk.first().is_some_and(|(key, _)| key == from))
+			{
+				chunk.remove(0);
+			}
+			is_first_chunk = false;
+			limit = limit.saturating_mul(4).min(MAX_CHUNK);
+			rows = chunk.into_iter();
+		}
+	})
 }
-fn leak(value: Vec<u8>) -> &'static [u8] { Box::leak(value.into_boxed_slice()) }

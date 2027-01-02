@@ -94,8 +94,8 @@ pub fn stream_keys(&self) -> impl Stream<Item = OwnedEventId> + Send + '_ {
 		.raw_stream()
 		.ignore_err()
 		.ready_filter_map(|(key, val)| {
-			let eid = OwnedEventId::parse(std::str::from_utf8(key).ok()?).ok()?;
-			let meta = rooms::timeline::EventMetadata::from_bincode(val).ok()?;
+			let eid = OwnedEventId::parse(std::str::from_utf8(&key).ok()?).ok()?;
+			let meta = rooms::timeline::EventMetadata::from_bincode(&val).ok()?;
 			meta.is_outlier.then_some(eid)
 		})
 }
@@ -129,8 +129,8 @@ pub fn room_stream<'a>(
 				.raw_stream()
 				.ignore_err()
 				.ready_filter_map(move |(key, val)| {
-					let eid = OwnedEventId::parse(std::str::from_utf8(key).ok()?).ok()?;
-					let meta: rooms::timeline::EventMetadata = bincode::deserialize(val).ok()?;
+					let eid = OwnedEventId::parse(std::str::from_utf8(&key).ok()?).ok()?;
+					let meta: rooms::timeline::EventMetadata = bincode::deserialize(&val).ok()?;
 					if !meta.is_outlier {
 						return None;
 					}

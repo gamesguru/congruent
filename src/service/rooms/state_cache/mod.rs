@@ -484,7 +484,7 @@ pub fn rooms_invited<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = StrippedStateEventItem> + Send + 'a {
-	type KeyVal<'a> = (Key<'a>, &'a [u8]);
+	type KeyVal<'a> = (Key<'a>, Vec<u8>);
 	type Key<'a> = (OwnedUserId, OwnedRoomId);
 
 	let prefix = (user_id, Interfix);
@@ -493,7 +493,7 @@ pub fn rooms_invited<'a>(
 		.stream_prefix(&prefix)
 		.ignore_err()
 		.map(|((_, room_id), state): KeyVal<'_>| (room_id, state))
-		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(state)?)))
+		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(&state)?)))
 		.ignore_err()
 }
 
@@ -504,7 +504,7 @@ pub fn rooms_knocked<'a>(
 	user_id: &'a UserId,
 ) -> impl Stream<Item = StrippedStateEventItem> + Send + 'a {
 	// TODO: other places we depend on shorteventid but might not update it?
-	type KeyVal<'a> = (Key<'a>, &'a [u8]);
+	type KeyVal<'a> = (Key<'a>, Vec<u8>);
 	type Key<'a> = (OwnedUserId, OwnedRoomId);
 
 	let prefix = (user_id, Interfix);
@@ -513,7 +513,7 @@ pub fn rooms_knocked<'a>(
 		.stream_prefix(&prefix)
 		.ignore_err()
 		.map(|((_, room_id), state): KeyVal<'_>| (room_id, state))
-		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(state)?)))
+		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(&state)?)))
 		.inspect(|res| {
 			if let Err(e) = res {
 				conduwuit::warn!("rooms_knocked deserialize error: {e}");

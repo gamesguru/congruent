@@ -167,9 +167,9 @@ impl Data {
 		let prefix = current.shortroomid();
 		let mut last_count = self
 			.room_pducount_eventid
-			.rev_raw_stream_from(&current)
+			.rev_raw_stream_prefix_from(&prefix, &current)
 			.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-			.map_ok(|(key, _)| RawPduId::from(key).pdu_count())
+			.map_ok(|(key, _)| RawPduId::from(key.as_slice()).pdu_count())
 			.try_next()
 			.await?
 			.unwrap_or(PduCount::min());
@@ -503,7 +503,9 @@ impl Data {
 			let prefix = seek_backfill.shortroomid();
 
 			// Iterate backfill range
-			let backfill_stream = self.room_pducount_eventid.raw_stream_from(&seek_backfill);
+			let backfill_stream = self
+				.room_pducount_eventid
+				.raw_stream_prefix_from(&prefix, &seek_backfill);
 			pin_mut!(backfill_stream);
 			loop {
 				match backfill_stream.next().await {
@@ -525,12 +527,12 @@ impl Data {
 							));
 							continue;
 						}
-						let pdu_id = RawPduId::from(key);
+						let pdu_id = RawPduId::from(key.as_slice());
 						let count = pdu_id.pdu_count();
 						if matches!(count, PduCount::Normal(_)) {
 							break; // crossed into normal range
 						}
-						if let Ok(s) = std::str::from_utf8(val) {
+						if let Ok(s) = std::str::from_utf8(&val) {
 							if let Ok(event_id) = OwnedEventId::parse(s) {
 								all_event_ids.push((count, event_id));
 							} else {
@@ -548,7 +550,9 @@ impl Data {
 			}
 
 			// Iterate normal range
-			let normal_stream = self.room_pducount_eventid.raw_stream_from(&seek_normal);
+			let normal_stream = self
+				.room_pducount_eventid
+				.raw_stream_prefix_from(&prefix, &seek_normal);
 			pin_mut!(normal_stream);
 			loop {
 				match normal_stream.next().await {
@@ -570,9 +574,9 @@ impl Data {
 							));
 							continue;
 						}
-						let pdu_id = RawPduId::from(key);
+						let pdu_id = RawPduId::from(key.as_slice());
 						let count = pdu_id.pdu_count();
-						if let Ok(s) = std::str::from_utf8(val) {
+						if let Ok(s) = std::str::from_utf8(&val) {
 							if let Ok(event_id) = OwnedEventId::parse(s) {
 								all_event_ids.push((count, event_id));
 							} else {
@@ -781,9 +785,9 @@ impl Data {
 		pin_mut!(iter);
 
 		while let Some((event_id_bytes, pdu_id_bytes)) = iter.try_next().await? {
-			if let Ok(event_id_str) = std::str::from_utf8(event_id_bytes) {
+			if let Ok(event_id_str) = std::str::from_utf8(&event_id_bytes) {
 				if let Ok(event_id) = OwnedEventId::parse(event_id_str) {
-					let _pdu_id: RawPduId = pdu_id_bytes.into();
+					let _pdu_id = RawPduId::from(pdu_id_bytes.as_slice());
 					if let Ok(mut json) = self.get_pdu_json(&event_id) {
 						if !json.contains_key("event_id") {
 							json.insert(
@@ -1275,9 +1279,9 @@ impl Data {
 		let pdu_ids = self
 			.room_pducount_eventid
 			.rev_keys_raw_from(&before_pdu)
-			.ready_try_take_while(move |pdu_bytes: &&[u8]| Ok(pdu_bytes.starts_with(&prefix)))
-			.ready_and_then(|pdu_bytes: &[u8]| {
-				let pdu_id = RawPduId::from(pdu_bytes);
+			.ready_try_take_while(move |pdu_bytes: &Vec<u8>| Ok(pdu_bytes.starts_with(&prefix)))
+			.ready_and_then(|pdu_bytes: Vec<u8>| {
+				let pdu_id = RawPduId::from(pdu_bytes.as_slice());
 				Ok(pdu_id.pdu_count())
 			});
 
@@ -1296,9 +1300,9 @@ impl Data {
 		let pdu_ids = self
 			.room_pducount_eventid
 			.keys_raw_from(&after_pdu)
-			.ready_try_take_while(move |pdu_bytes: &&[u8]| Ok(pdu_bytes.starts_with(&prefix)))
-			.ready_and_then(|pdu_bytes: &[u8]| {
-				let pdu_id = RawPduId::from(pdu_bytes);
+			.ready_try_take_while(move |pdu_bytes: &Vec<u8>| Ok(pdu_bytes.starts_with(&prefix)))
+			.ready_and_then(|pdu_bytes: Vec<u8>| {
+				let pdu_id = RawPduId::from(pdu_bytes.as_slice());
 				Ok(pdu_id.pdu_count())
 			});
 
@@ -2136,12 +2140,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					// Clone raw bytes to owned before async resolve to avoid
-					// RocksDB cursor invalidation through try_buffered
-					.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
-					.and_then(move |(key, val)| async move { self.resolve_pdu((&key, &val)) })
+					.and_then(move |item| async move { self.resolve_pdu(item) })
 			})
 			.inspect_err(|e| conduwuit::warn!("pdus_rev count_to_id failed: {e}"))
 			.try_flatten_stream()
@@ -2168,12 +2169,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.raw_stream_from(&current)
+					.raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					// Clone raw bytes to owned before async resolve to avoid
-					// RocksDB cursor invalidation through try_buffered
-					.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
-					.and_then(move |(key, val)| async move { self.resolve_pdu((&key, &val)) })
+					.and_then(move |item| async move { self.resolve_pdu(item) })
 			})
 			.try_flatten_stream()
 	}
@@ -2315,9 +2313,9 @@ mod boundary_tests {
 impl Data {
 	/// Resolve a (pdu_id, event_id_bytes) pair from `room_pducount_eventid`
 	/// into a full `PdusIterItem` by looking up the PDU JSON in mtxdb.
-	fn resolve_pdu(&self, (pdu_id, event_id_bytes): KeyVal<'_>) -> Result<PdusIterItem> {
-		let json_bytes = self.get_event_json_bytes(event_id_bytes)?;
-		Self::parse_json_slice(None, (pdu_id, &json_bytes))
+	fn resolve_pdu(&self, (pdu_id, event_id_bytes): KeyVal<'static>) -> Result<PdusIterItem> {
+		let json_bytes = self.get_event_json_bytes(&event_id_bytes)?;
+		Self::parse_json_slice(None, (&pdu_id, &json_bytes))
 	}
 
 	/// Resolve a batch of `pdu_id`s via the two-hop path:
@@ -2437,9 +2435,10 @@ impl Data {
 
 			let raw_stream = self
 				.roomid_topologicalorder_pducount
-				.rev_raw_stream_from(&topo_key)
+				.rev_raw_stream_prefix_from(&prefix, &topo_key)
 				.ready_try_filter_map(move |(key, val)| match &token_topo_key {
-					| Some(token_topo_key) if key > token_topo_key.as_slice() => Ok(None),
+					| Some(token_topo_key) if key.as_slice() > token_topo_key.as_slice() =>
+						Ok(None),
 					| _ => Ok(Some((key, val))),
 				});
 			Ok(self
@@ -2528,7 +2527,7 @@ impl Data {
 
 			let raw_stream = self
 				.roomid_topologicalorder_pducount
-				.raw_stream_from(&topo_key);
+				.raw_stream_prefix_from(&prefix, &topo_key);
 			Ok(self
 				.parse_topo_stream(raw_stream, prefix)
 				.ready_try_filter_map(move |item| match count_floor {
@@ -2547,9 +2546,9 @@ impl Data {
 
 	fn parse_json_slice(
 		room_id: Option<&RoomId>,
-		(pdu_id, pdu): KeyVal<'_>,
+		(pdu_id, pdu): (&[u8], &[u8]),
 	) -> Result<PdusIterItem> {
-		let pdu_id: RawPduId = pdu_id.into();
+		let pdu_id = RawPduId::from(pdu_id);
 		let pdu = match database::from_json_slice::<PduEvent>(pdu) {
 			| Ok(p) => p,
 			| Err(e) => {
@@ -2654,11 +2653,11 @@ impl Data {
 		let prefix = token_pdu_id.shortroomid();
 		let mut stream = Box::pin(
 			self.room_pducount_eventid
-				.rev_raw_stream_from(token_pdu_id)
+				.rev_raw_stream_prefix_from(&prefix, token_pdu_id)
 				.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 		);
 		let (k, _) = stream.next().await?.ok()?;
-		let pdu_id = RawPduId::from(k);
+		let pdu_id = RawPduId::from(k.as_slice());
 		self.pdu_id_to_depth(&pdu_id).await.ok()
 	}
 
@@ -2687,23 +2686,23 @@ impl Data {
 					let nearest_pdu_id = if dir == Direction::Forward {
 						let mut stream = Box::pin(
 							self.room_pducount_eventid
-								.raw_stream_from(&token_pdu_id)
+								.raw_stream_prefix_from(&prefix, &token_pdu_id)
 								.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 						);
 						stream
 							.next()
 							.await
-							.map(|res| res.map(|(k, _)| RawPduId::from(k)))
+							.map(|res| res.map(|(k, _)| RawPduId::from(k.as_slice())))
 					} else {
 						let mut stream = Box::pin(
 							self.room_pducount_eventid
-								.rev_raw_stream_from(&token_pdu_id)
+								.rev_raw_stream_prefix_from(&prefix, &token_pdu_id)
 								.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 						);
 						stream
 							.next()
 							.await
-							.map(|res| res.map(|(k, _)| RawPduId::from(k)))
+							.map(|res| res.map(|(k, _)| RawPduId::from(k.as_slice())))
 					};
 
 					if let Some(Ok(nearest_pdu_id)) = nearest_pdu_id {
@@ -2742,9 +2741,6 @@ impl Data {
 	) -> impl Stream<Item = Result<TopoIterItem>> + Send + 'a {
 		stream
 			.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-			// Clone raw bytes to owned before async resolve to avoid
-			// RocksDB cursor invalidation through try_buffered
-			.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
 			.try_filter_map(move |(topo_key, event_id_bytes)| async move {
 				let mut timeline_bytes = [0_u8; 16];
 				timeline_bytes.copy_from_slice(&topo_key[8..24]);
@@ -2835,10 +2831,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					.map_ok(|(_key, val)| val.to_vec())
-					.and_then(move |val| async move {
+					.and_then(move |(_key, val)| async move {
 						let s = std::str::from_utf8(&val)
 							.map_err(|e| err!(Database("Invalid UTF-8 in event ID: {e:?}")))?;
 						OwnedEventId::parse(s)
@@ -2860,10 +2855,10 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
 					.and_then(move |(_key, val)| async move {
-						let s = std::str::from_utf8(val)
+						let s = std::str::from_utf8(&val)
 							.map_err(|e| err!(Database("Invalid event id utf8: {e:?}")))?;
 						let event_id = OwnedEventId::parse(s)
 							.map_err(|e| err!(Database("Invalid event id: {e}")))?;
@@ -3051,12 +3046,13 @@ impl Data {
 
 				// Get stream w/ matching DB keys, in requested direction
 				let stream = match dir {
-					| Direction::Forward => map.raw_stream_from(&key).boxed(),
-					| Direction::Backward => map.rev_raw_stream_from(&key).boxed(),
+					| Direction::Forward => map.raw_stream_prefix_from(&prefix, &key).boxed(),
+					| Direction::Backward =>
+						map.rev_raw_stream_prefix_from(&prefix, &key).boxed(),
 				};
 
 				stream
-					.ready_try_take_while(move |&(k, _)| Ok(k.starts_with(&prefix)))
+					.ready_try_take_while(move |(k, _)| Ok(k.starts_with(&prefix)))
 					// Extract PDU count via key lookup (shortroomid, timestamp, count)
 					.ready_filter_map(|res| {
 						let (k, _) = match res {

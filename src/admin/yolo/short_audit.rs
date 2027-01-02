@@ -379,7 +379,7 @@ async fn scan_edges(
 			),
 			 (key, val)| async move {
 				rows = rows.saturating_add(1);
-				match short_of(key) {
+				match short_of(&key) {
 					| Some(short) => set_bit(&mut indexed, short),
 					| None => malformed = malformed.saturating_add(1),
 				}
@@ -441,12 +441,7 @@ async fn canonical_bits(services: &Services, words: usize) -> (Bits, u64) {
 	let mut bits = vec![0_u64; words];
 	let mut count = 0_u64;
 
-	// The item lifetime of `Map::raw_keys`/`raw_stream` is unsafely extended to
-	// the map (see `crate::stream`), so its slices are only valid until the
-	// cursor advances. Copy each key to an owned buffer as it is produced, before
-	// any chunking; collecting the borrowed keys first would retain 1024 aliases
-	// of the cursor buffer and collapse every chunk to one key.
-	let keys = pdu.raw_keys().ignore_err().map(<[u8]>::to_vec).chunks(1024);
+	let keys = pdu.raw_keys().ignore_err().chunks(1024);
 	pin_mut!(keys);
 
 	while let Some(ids) = keys.next().await {
@@ -478,7 +473,7 @@ async fn reverse_keys(map: &Arc<Map>, words: usize) -> (Bits, u64, u64) {
 			(vec![0_u64; words], 0_u64, 0_u64),
 			|(mut bits, mut rows, mut malformed), key| async move {
 				rows = rows.saturating_add(1);
-				match short_of(key) {
+				match short_of(&key) {
 					| Some(short) => set_bit(&mut bits, short),
 					| None => malformed = malformed.saturating_add(1),
 				}
@@ -495,7 +490,7 @@ async fn forward_vals(map: &Arc<Map>, words: usize) -> (Bits, u64) {
 		.fold(
 			(vec![0_u64; words], 0_u64),
 			|(mut bits, mut malformed), (_key, val)| async move {
-				match short_of(val) {
+				match short_of(&val) {
 					| Some(short) => set_bit(&mut bits, short),
 					| None => malformed = malformed.saturating_add(1),
 				}
@@ -515,7 +510,7 @@ async fn digest_claims(map: &Arc<Map>, words: usize) -> (u64, u64, u64) {
 			|(mut bits, mut rows, mut dups, mut malformed), (_key, val)| async move {
 				rows = rows.saturating_add(1);
 				if val.len() == 8 {
-					if let Some(short) = short_of(val) {
+					if let Some(short) = short_of(&val) {
 						if get_bit(&bits, short) {
 							dups = dups.saturating_add(1);
 						} else {

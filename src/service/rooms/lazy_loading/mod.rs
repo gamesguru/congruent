@@ -62,7 +62,7 @@ pub async fn reset(&self, ctx: &Context<'_>) {
 		.lazyloadedids
 		.keys_prefix_raw(&prefix)
 		.ignore_err()
-		.ready_for_each(|key| self.db.lazyloadedids.remove(key))
+		.ready_for_each(|key| self.db.lazyloadedids.remove(&key))
 		.await;
 }
 

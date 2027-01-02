@@ -368,8 +368,9 @@ impl Service {
 		self.db
 			.id_appserviceregistrations
 			.keys()
-			.and_then(move |id: &str| async move {
-				Ok((id.to_owned(), self.get_db_registration(id).await?))
+			.and_then(move |id: String| async move {
+				let registration = self.get_db_registration(&id).await?;
+				Ok((id, registration))
 			})
 	}
 

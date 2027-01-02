@@ -61,7 +61,7 @@ impl Data {
 		self.mediaid_file
 			.keys_prefix_raw(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.mediaid_file.remove(key))
+			.ready_for_each(|key| self.mediaid_file.remove(&key))
 			.await;
 
 		self.mediaid_user
@@ -73,10 +73,10 @@ impl Data {
 					"key should start with the mxc"
 				);
 
-				let user = str_from_bytes(val).unwrap_or_default();
+				let user = str_from_bytes(&val).unwrap_or_default();
 				debug_info!("Deleting key {key:?} which was uploaded by user {user}");
 
-				self.mediaid_user.remove(key);
+				self.mediaid_user.remove(&key);
 			})
 			.await;
 	}
@@ -90,7 +90,6 @@ impl Data {
 			.mediaid_file
 			.keys_prefix_raw(&prefix)
 			.ignore_err()
-			.map(<[u8]>::to_vec)
 			.collect()
 			.await;
 
@@ -115,7 +114,6 @@ impl Data {
 			.mediaid_file
 			.keys_prefix_raw(&prefix)
 			.ignore_err()
-			.map(ToOwned::to_owned)
 			.next()
 			.await
 			.ok_or_else(|| err!(Request(NotFound("Media not found"))))?;
@@ -148,9 +146,9 @@ impl Data {
 		self.mediaid_user
 			.stream()
 			.ignore_err()
-			.ready_filter_map(|(key, user): (&str, OwnedUserId)| {
+			.ready_filter_map(|(key, user): (String, OwnedUserId)| {
 				(user == *user_id)
-					.then(|| OwnedMxcUri::parse(key).ok())
+					.then(|| OwnedMxcUri::parse(&key).ok())
 					.flatten()
 			})
 			.collect()
@@ -160,12 +158,7 @@ impl Data {
 	/// Gets all the media keys in our database (this includes all the metadata
 	/// associated with it such as width, height, content-type, etc)
 	pub(crate) async fn get_all_media_keys(&self) -> Vec<Vec<u8>> {
-		self.mediaid_file
-			.raw_keys()
-			.ignore_err()
-			.map(<[u8]>::to_vec)
-			.collect()
-			.await
+		self.mediaid_file.raw_keys().ignore_err().collect().await
 	}
 
 	#[inline]

@@ -185,12 +185,12 @@ impl Data {
 	pub(super) fn presence_since(
 		&self,
 		since: u64,
-	) -> impl Stream<Item = (OwnedUserId, u64, &[u8])> + Send + '_ {
+	) -> impl Stream<Item = (OwnedUserId, u64, Vec<u8>)> + Send + '_ {
 		self.presenceid_presence
 			.raw_stream_from(&(since.saturating_add(1)).to_be_bytes())
 			.ignore_err()
 			.ready_filter_map(move |(key, presence)| {
-				let (count, user_id) = presenceid_parse(key).ok()?;
+				let (count, user_id) = presenceid_parse(&key).ok()?;
 				(count > since).then_some((user_id, count, presence))
 			})
 	}

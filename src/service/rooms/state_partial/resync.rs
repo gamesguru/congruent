@@ -84,7 +84,6 @@ impl Service {
 			.db
 			.state_partial_pending
 			.raw_stream_prefix(&prefix)
-			.map_ok(|(key, value): (&[u8], &[u8])| (key.to_vec(), value.to_vec()))
 			.try_collect()
 			.await?;
 		let mut unreadable = 0_usize;
@@ -185,7 +184,7 @@ impl Service {
 			.db
 			.state_partial_pending_events
 			.raw_stream_prefix(&prefix)
-			.map_ok(|(key, _): (&[u8], &[u8])| (key.to_vec(), Vec::new()))
+			.map_ok(|(key, _): (Vec<u8>, Vec<u8>)| (key, Vec::new()))
 			.try_collect()
 			.await?;
 		let mut marks = Vec::with_capacity(rows.len());

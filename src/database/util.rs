@@ -4,13 +4,6 @@ pub(crate) enum Direction {
 	Reverse,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum IteratorMode<'a> {
-	Start,
-	End,
-	From(&'a [u8], Direction),
-}
-
 macro_rules! unhandled {
 	($msg:literal) => {
 		unimplemented!($msg)

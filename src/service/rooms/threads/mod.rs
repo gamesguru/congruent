@@ -298,9 +298,9 @@ impl Service {
 			.stream_prefix(&prefix)
 			.ignore_err()
 			.ready_filter_map(
-				|(key, subscription): ((OwnedUserId, OwnedRoomId, OwnedEventId), &[u8])| {
+				|(key, subscription): ((OwnedUserId, OwnedRoomId, OwnedEventId), Vec<u8>)| {
 					let subscription = slipstream::codec::from_str::<ThreadSubscription>(
-						std::str::from_utf8(subscription).ok()?,
+						std::str::from_utf8(&subscription).ok()?,
 					)
 					.ok()?;
 					(subscription.subscribed && subscription.bump_stamp > since).then_some((
@@ -711,12 +711,12 @@ impl Service {
 }
 
 /// The root of a stored thread, or `None` if the key is malformed.
-fn thread_root_id(key: &[u8]) -> Option<RawPduId> {
+fn thread_root_id(key: Vec<u8>) -> Option<RawPduId> {
 	if key.len() != RawPduId::LEN {
 		warn!("Skipping a thread whose root id has {} bytes", key.len());
 		return None;
 	}
-	Some(RawPduId::from(key))
+	Some(RawPduId::from(key.as_slice()))
 }
 
 /// The summary of the thread an event is the root of, as it was stored.

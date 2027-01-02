@@ -628,7 +628,7 @@ async fn migrate_read_receipts(services: &Services) -> Result<()> {
 		let count = conduwuit::utils::u64_from_bytes(count_bytes).unwrap_or(0);
 		let user_id_bytes = &key[count_end.saturating_add(1)..];
 
-		let Ok(event) = slipstream::codec::from_slice::<ReceiptEvent>(value) else {
+		let Ok(event) = slipstream::codec::from_slice::<ReceiptEvent>(&value) else {
 			continue;
 		};
 
@@ -950,7 +950,7 @@ impl EventStoreMigration {
 			let (pdu_id_bytes, pdu_json_bytes) = row.map_err(|e| {
 				err!(Database("Failed to scan pduid_pdu during event-store migration: {e}"))
 			})?;
-			let pdu = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes).map_err(
+			let pdu = database::from_json_slice::<conduwuit::PduEvent>(&pdu_json_bytes).map_err(
 				|e| {
 					err!(Database("Failed to decode pduid_pdu during event-store migration: {e}"))
 				},
@@ -1043,7 +1043,7 @@ impl EventStoreMigration {
 					"Failed to scan eventid_outlierpdu during event-store migration: {e}"
 				))
 			})?;
-			let pdu = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes).map_err(
+			let pdu = database::from_json_slice::<conduwuit::PduEvent>(&pdu_json_bytes).map_err(
 				|e| {
 					err!(Database(
 						"Failed to decode eventid_outlierpdu during event-store migration: {e}"
@@ -1053,8 +1053,8 @@ impl EventStoreMigration {
 
 			// Only write if Phase 1 didn't already handle this event
 			// (preserves authoritative timeline PDU data and is_outlier: false)
-			if !self.timeline_event_ids.contains(event_id_bytes) {
-				self.eventid_pdu.insert(event_id_bytes, pdu_json_bytes);
+			if !self.timeline_event_ids.contains(&event_id_bytes) {
+				self.eventid_pdu.insert(&event_id_bytes, pdu_json_bytes);
 
 				let metadata = crate::rooms::timeline::EventMetadata {
 					short_room_id: 0,
@@ -1067,14 +1067,15 @@ impl EventStoreMigration {
 					pdu_count: None,
 				};
 				if let Ok(metadata_bytes) = bincode::serialize(&metadata) {
-					self.fold_legacy_status(event_id_bytes)?;
-					self.eventid_metadata.insert(event_id_bytes, metadata_bytes);
+					self.fold_legacy_status(&event_id_bytes)?;
+					self.eventid_metadata
+						.insert(&event_id_bytes, metadata_bytes);
 				}
 				if pdu.rejected() {
 					Self::save_verdict(
 						&self.eventid_rejections,
 						"eventid_rejections",
-						event_id_bytes,
+						&event_id_bytes,
 						crate::rooms::pdu_metadata::RejectionCode::Unknown.to_u8(),
 					)?;
 				}
@@ -1178,7 +1179,7 @@ async fn populate_shortprevevents(services: &Services) -> Result<()> {
 			let (event_id_bytes, pdu_json_bytes) = entry.map_err(|e| {
 				err!(Database("Failed to read eventid_pdu during short-prev migration: {e}"))
 			})?;
-			let event_id_string = std::str::from_utf8(event_id_bytes).map_err(|e| {
+			let event_id_string = std::str::from_utf8(&event_id_bytes).map_err(|e| {
 				err!(Database("Invalid event ID UTF-8 during short-prev migration: {e}"))
 			})?;
 			let event_id = OwnedEventId::parse(event_id_string).map_err(|e| {
@@ -1189,7 +1190,7 @@ async fn populate_shortprevevents(services: &Services) -> Result<()> {
 
 			// Do not silently skip an unreadable PDU. Leaving the marker unset makes
 			// the migration retryable after the underlying record is repaired.
-			let pdu = database::from_json_slice::<conduwuit::PduEvent>(pdu_json_bytes).map_err(
+			let pdu = database::from_json_slice::<conduwuit::PduEvent>(&pdu_json_bytes).map_err(
 				|e| {
 					err!(Database(
 						"Cannot decode eventid_pdu during short-prev migration: {event_id}: {e}"
@@ -1268,7 +1269,7 @@ where
 				 index: {e}"
 			))
 		})?;
-		roomid_topologicalorder_pducount.batch_delete(&mut clear_batch, key);
+		roomid_topologicalorder_pducount.batch_delete(&mut clear_batch, &key);
 		cleared = cleared.saturating_add(1);
 		if cleared.is_multiple_of(BATCH_SIZE) {
 			let batch = std::mem::take(&mut clear_batch);
@@ -1885,14 +1886,14 @@ async fn fix_referencedevents_missing_sep(services: &Services) -> Result {
 			let has_sep = key.contains(&database::SEP);
 
 			if !has_sep {
-				let key_str = std::str::from_utf8(key).expect("key not utf-8");
+				let key_str = std::str::from_utf8(&key).expect("key not utf-8");
 				let room_id_len = key_str.find('$').expect("missing '$' in key");
 				let (room_id, event_id) = key_str.split_at(room_id_len);
 				debug!(?a, "fixing {room_id}, {event_id}");
 
 				let new_key = (room_id, event_id);
 				referencedevents.put_raw(new_key, val);
-				referencedevents.remove(key);
+				referencedevents.remove(&key);
 			}
 
 			a.0 = cmp::max(i, a.0);
@@ -1962,7 +1963,7 @@ async fn fix_corrupt_msc4133_fields(services: &Services) -> Result {
 	// This migration fixes that.
 
 	use slipstream::{codec::from_slice, json::Value};
-	type KeyVal<'a> = ((OwnedUserId, String), &'a [u8]);
+	type KeyVal<'a> = ((OwnedUserId, String), Vec<u8>);
 
 	info!("Fixing corrupted `us.cloke.msc4175.tz` fields...");
 
@@ -1977,10 +1978,10 @@ async fn fix_corrupt_msc4133_fields(services: &Services) -> Result {
 			async |(mut total, mut fixed),
 			       ((user, key), value): KeyVal<'_>|
 			       -> Result<(usize, usize)> {
-				match from_slice::<Value>(value) {
+				match from_slice::<Value>(&value) {
 					// corrupted timezone field
 					| Err(_) if key == "us.cloke.msc4175.tz" => {
-						let new_value = Value::String(String::from_utf8(value.to_vec())?);
+						let new_value = Value::String(String::from_utf8(value)?);
 						useridprofilekey_value.put((user, key), Json(new_value));
 						fixed = fixed.saturating_add(1);
 					},
@@ -2481,7 +2482,7 @@ async fn db_lt_21(services: &Services) -> Result<()> {
 			let (event_id_bytes, value) = item.map_err(|e| {
 				err!("Failed while scanning eventid_metadata during v21 migration: {e}")
 			})?;
-			let legacy = match decode_event_metadata_for_v21(value) {
+			let legacy = match decode_event_metadata_for_v21(&value) {
 				| Ok(LegacyEventMetadata::Current) => continue,
 				| Ok(legacy) => legacy,
 				| Err(error) => {
@@ -2688,11 +2689,11 @@ where
 	while let Some(row) = locators.next().await {
 		let (event_id_bytes, old_raw_id_bytes) =
 			row.map_err(|e| err!(Database("Failed to scan eventid_pduid: {e}")))?;
-		let Some(new_raw_id_bytes) = migrate_raw_pdu_key(old_raw_id_bytes) else {
+		let Some(new_raw_id_bytes) = migrate_raw_pdu_key(&old_raw_id_bytes) else {
 			continue;
 		};
 
-		eventid_pduid.batch_put(&mut batch, event_id_bytes, new_raw_id_bytes);
+		eventid_pduid.batch_put(&mut batch, &event_id_bytes, new_raw_id_bytes);
 		repaired = repaired.saturating_add(1);
 	}
 
@@ -2713,11 +2714,11 @@ where
 		// A `None` for a 16-byte key means it is already canonical (a new
 		// backfilled key also has a high byte below `0x80`), so keep it and
 		// still refresh the locator row.
-		let canonical = match migrate_raw_pdu_key(old_raw_id_bytes) {
+		let canonical = match migrate_raw_pdu_key(&old_raw_id_bytes) {
 			| Some(key) => key,
 			| None if old_raw_id_bytes.len() == 16 => {
 				let mut key = [0_u8; 16];
-				key.copy_from_slice(old_raw_id_bytes);
+				key.copy_from_slice(&old_raw_id_bytes);
 				key
 			},
 			| None => {
@@ -2726,15 +2727,15 @@ where
 			},
 		};
 
-		if old_raw_id_bytes == canonical.as_slice() {
+		if old_raw_id_bytes.as_slice() == canonical.as_slice() {
 			skipped = skipped.saturating_add(1);
 		} else {
-			room_pducount_eventid.batch_delete(&mut batch, old_raw_id_bytes);
-			room_pducount_eventid.batch_put(&mut batch, &canonical, event_id_bytes);
+			room_pducount_eventid.batch_delete(&mut batch, &old_raw_id_bytes);
+			room_pducount_eventid.batch_put(&mut batch, &canonical, &event_id_bytes);
 			migrated = migrated.saturating_add(1);
 		}
 
-		eventid_pduid.batch_put(&mut batch, event_id_bytes, canonical);
+		eventid_pduid.batch_put(&mut batch, &event_id_bytes, canonical);
 	}
 
 	db["global"].batch_put(&mut batch, UNIFY_RAW_PDU_ID_MARKER, b"");
@@ -3043,7 +3044,7 @@ async fn db_lt_24(services: &Services) -> Result<()> {
 		let cleared = map
 			.raw_stream()
 			.try_fold(0_usize, async |mut count: usize, (key, _): KeyVal<'_>| -> Result<usize> {
-				map.remove_raw(key);
+				map.remove_raw(&key);
 				count = count.saturating_add(1);
 				Ok(count)
 			})

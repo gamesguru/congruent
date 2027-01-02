@@ -866,7 +866,7 @@ impl Service {
 			.servernameevent_data
 			.raw_keys()
 			.boxed()
-			.filter_map(|r| async { r.ok().map(<[u8]>::to_vec) })
+			.filter_map(|r| async { r.ok() })
 			.collect()
 			.await;
 		for key in &keys {
@@ -879,7 +879,7 @@ impl Service {
 			.servercurrentevent_data
 			.raw_keys()
 			.boxed()
-			.filter_map(|r| async { r.ok().map(<[u8]>::to_vec) })
+			.filter_map(|r| async { r.ok() })
 			.collect()
 			.await;
 		for key in &keys {
@@ -891,7 +891,7 @@ impl Service {
 			.federation_outbound_to_device
 			.raw_keys()
 			.boxed()
-			.filter_map(|r| async { r.ok().map(<[u8]>::to_vec) })
+			.filter_map(|r| async { r.ok() })
 			.collect()
 			.await;
 		for key in &keys {

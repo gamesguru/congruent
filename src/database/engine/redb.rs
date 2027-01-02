@@ -16,10 +16,7 @@ use std::{
 use conduwuit::{Result, err};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::{
-	map::batch::DbOp,
-	util::{Direction, IteratorMode},
-};
+use crate::{map::batch::DbOp, util::Direction};
 
 /// Log cumulative write stats every this many commits.
 const STATS_INTERVAL: u64 = 250;
@@ -294,38 +291,6 @@ impl RedbEngine {
 		Ok(self.get(map_name, key)?.is_some())
 	}
 
-	/// Collects `[lower, upper)` (unbounded above when `upper` is `None`) in key
-	/// order, stripping `strip` leading bytes (the map prefix) from each key.
-	/// Seeks by range instead of walking the shared table.
-	fn range(
-		&self,
-		lower: &[u8],
-		upper: Option<&[u8]>,
-		strip: usize,
-	) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		self.stats.reads.fetch_add(1, Ordering::Relaxed);
-		let transaction = self
-			.db
-			.begin_read()
-			.map_err(|error| err!(Database("failed to begin redb read: {error}")))?;
-		let table = transaction
-			.open_table(TABLE)
-			.map_err(|error| err!(Database("failed to open redb metadata table: {error}")))?;
-		let iter = match upper {
-			| Some(upper) => table.range::<&[u8]>(lower..upper),
-			| None => table.range::<&[u8]>(lower..),
-		}
-		.map_err(|error| err!(Database("failed to iterate redb metadata: {error}")))?;
-
-		let mut entries = Vec::new();
-		for item in iter {
-			let (key, value) =
-				item.map_err(|error| err!(Database("failed to read redb metadata: {error}")))?;
-			entries.push((key.value()[strip..].to_vec(), value.value().to_vec()));
-		}
-		Ok(entries)
-	}
-
 	/// Whether `map_name` has no rows, reading only the first row.
 	pub(crate) fn is_empty(&self, map_name: &str) -> Result<bool> {
 		self.stats.reads.fetch_add(1, Ordering::Relaxed);
@@ -353,46 +318,82 @@ impl RedbEngine {
 		}
 	}
 
-	/// Entries of `map_name` whose key starts with `prefix`, in key order,
-	/// seeking directly to the prefix range instead of reading the whole map.
-	pub(crate) fn scan_prefix(
+	/// At most `limit` rows inside `map_name` whose key starts with `prefix`,
+	/// starting at `from` (inclusive) when given, in `direction` order.
+	///
+	/// Both bounds are composite map keys, so a scan never leaves its map or
+	/// prefix. This is the single bounded read used by all stream adapters.
+	pub(crate) fn scan_range(
 		&self,
 		map_name: &str,
 		prefix: &[u8],
+		from: Option<&[u8]>,
+		direction: Direction,
+		limit: usize,
 	) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		let lower = composite_key(map_name, prefix);
-		let map_prefix_len = composite_key(map_name, &[]).len();
-		let upper = prefix_end(&lower);
-		self.range(&lower, upper.as_deref(), map_prefix_len)
-	}
+		self.stats.reads.fetch_add(1, Ordering::Relaxed);
+		let map_prefix = composite_key(map_name, &[]);
+		let prefix_start = composite_key(map_name, prefix);
+		let prefix_upper = prefix_end(&prefix_start);
+		let transaction = self
+			.db
+			.begin_read()
+			.map_err(|error| err!(Database("failed to begin redb read: {error}")))?;
+		let table = transaction
+			.open_table(TABLE)
+			.map_err(|error| err!(Database("failed to open redb metadata table: {error}")))?;
 
-	pub(crate) fn scan(
-		&self,
-		map_name: &str,
-		mode: IteratorMode<'_>,
-	) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-		let prefix = composite_key(map_name, &[]);
-		let end = prefix_end(&prefix);
-		match mode {
-			| IteratorMode::Start => self.range(&prefix, end.as_deref(), prefix.len()),
-			| IteratorMode::End => {
-				let mut entries = self.range(&prefix, end.as_deref(), prefix.len())?;
-				entries.reverse();
-				Ok(entries)
+		let (lower, upper): (Vec<u8>, Option<Vec<u8>>) = match direction {
+			| Direction::Forward => {
+				let mut lower =
+					from.map_or_else(|| prefix_start.clone(), |key| composite_key(map_name, key));
+				if lower.as_slice() < prefix_start.as_slice() {
+					lower.clone_from(&prefix_start);
+				}
+				(lower, prefix_upper.clone())
 			},
-			| IteratorMode::From(key, Direction::Forward) => {
-				let lower = composite_key(map_name, key);
-				self.range(&lower, end.as_deref(), prefix.len())
+			| Direction::Reverse => {
+				let upper = from.map_or_else(
+					|| prefix_upper.clone(),
+					|key| {
+						// Keys <= `key`: the smallest row above it is `key` + 0x00.
+						let mut bound = composite_key(map_name, key);
+						bound.push(0);
+						match &prefix_upper {
+							| Some(end) if bound > *end => Some(end.clone()),
+							| _ => Some(bound),
+						}
+					},
+				);
+				(prefix_start.clone(), upper)
 			},
-			| IteratorMode::From(key, Direction::Reverse) => {
-				// Keys <= `key`: the smallest key above it is `key` + 0x00.
-				let mut upper = composite_key(map_name, key);
-				upper.push(0);
-				let mut entries = self.range(&prefix, Some(&upper), prefix.len())?;
-				entries.reverse();
-				Ok(entries)
-			},
+		};
+		if upper
+			.as_deref()
+			.is_some_and(|upper| lower.as_slice() >= upper)
+		{
+			return Ok(Vec::new());
 		}
+		let mut iter = match upper.as_deref() {
+			| Some(upper) => table.range::<&[u8]>(lower.as_slice()..upper),
+			| None => table.range::<&[u8]>(lower.as_slice()..),
+		}
+		.map_err(|error| err!(Database("failed to iterate redb metadata: {error}")))?;
+
+		let mut entries = Vec::new();
+		while entries.len() < limit {
+			let item = match direction {
+				| Direction::Forward => iter.next(),
+				| Direction::Reverse => iter.next_back(),
+			};
+			let Some(item) = item else {
+				break;
+			};
+			let (key, value) =
+				item.map_err(|error| err!(Database("failed to read redb metadata: {error}")))?;
+			entries.push((key.value()[map_prefix.len()..].to_vec(), value.value().to_vec()));
+		}
+		Ok(entries)
 	}
 }
 
@@ -485,12 +486,43 @@ mod tests {
 				.map(|(k, _)| String::from_utf8(k).expect("utf8"))
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(keys(engine.scan("a", IteratorMode::Start).unwrap()), ["1", "2", "3"]);
-		assert_eq!(keys(engine.scan("a", IteratorMode::End).unwrap()), ["3", "2", "1"]);
+		let scan = |prefix: &[u8], from: Option<&[u8]>, direction: Direction, limit: usize| {
+			keys(
+				engine
+					.scan_range("a", prefix, from, direction, limit)
+					.unwrap(),
+			)
+		};
+		assert_eq!(scan(b"", None, Direction::Forward, usize::MAX), ["1", "2", "3"]);
+		assert_eq!(scan(b"", None, Direction::Reverse, usize::MAX), ["3", "2", "1"]);
+		assert_eq!(scan(b"", Some(b"2"), Direction::Forward, usize::MAX), ["2", "3"]);
+		assert_eq!(scan(b"", Some(b"2"), Direction::Reverse, usize::MAX), ["2", "1"]);
+		assert_eq!(scan(b"2", None, Direction::Forward, usize::MAX), ["2"]);
+		assert_eq!(scan(b"", None, Direction::Forward, usize::MAX), ["1", "2", "3"]);
+		assert!(scan(b"9", None, Direction::Forward, usize::MAX).is_empty());
+
+		// Prefix bounds and limits apply in both directions, and never leave
+		// the prefix range.
 		assert_eq!(
 			keys(
 				engine
-					.scan("a", IteratorMode::From(b"2", Direction::Forward))
+					.scan_range("a", b"2", None, Direction::Forward, 1)
+					.unwrap()
+			),
+			["2"]
+		);
+		assert_eq!(
+			keys(
+				engine
+					.scan_range("a", b"2", None, Direction::Reverse, 1)
+					.unwrap()
+			),
+			["2"]
+		);
+		assert_eq!(
+			keys(
+				engine
+					.scan_range("a", b"", Some(b"2"), Direction::Forward, usize::MAX)
 					.unwrap()
 			),
 			["2", "3"]
@@ -498,19 +530,50 @@ mod tests {
 		assert_eq!(
 			keys(
 				engine
-					.scan("a", IteratorMode::From(b"2", Direction::Reverse))
+					.scan_range("a", b"", Some(b"2"), Direction::Reverse, usize::MAX)
 					.unwrap()
 			),
 			["2", "1"]
 		);
-		assert_eq!(keys(engine.scan_prefix("a", b"2").unwrap()), ["2"]);
-		assert_eq!(keys(engine.scan_prefix("a", b"").unwrap()), ["1", "2", "3"]);
-		assert!(engine.scan_prefix("a", b"9").unwrap().is_empty());
+		assert!(
+			engine
+				.scan_range("a", b"9", None, Direction::Forward, usize::MAX)
+				.unwrap()
+				.is_empty()
+		);
+		assert_eq!(
+			keys(
+				engine
+					.scan_range("a", b"2", Some(b"1"), Direction::Forward, usize::MAX)
+					.unwrap()
+			),
+			["2"]
+		);
+		assert!(
+			engine
+				.scan_range("a", b"2", Some(b"9"), Direction::Forward, usize::MAX)
+				.unwrap()
+				.is_empty()
+		);
+		assert_eq!(
+			keys(
+				engine
+					.scan_range("a", b"2", Some(b"9"), Direction::Reverse, usize::MAX)
+					.unwrap()
+			),
+			["2"]
+		);
+		assert!(
+			engine
+				.scan_range("a", b"2", Some(b"1"), Direction::Reverse, usize::MAX)
+				.unwrap()
+				.is_empty()
+		);
 
 		assert!(engine.cf_exists("a") && engine.cf_exists("b") && !engine.cf_exists("c"));
 		engine.drop_cf("a").expect("drop");
 		assert!(!engine.cf_exists("a") && engine.cf_exists("b"));
-		assert!(engine.scan("a", IteratorMode::Start).unwrap().is_empty());
+		assert!(scan(b"", None, Direction::Forward, usize::MAX).is_empty());
 		let _ = std::fs::remove_dir_all(dir);
 	}
 }

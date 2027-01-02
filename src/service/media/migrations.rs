@@ -33,8 +33,8 @@ pub(crate) async fn migrate_sha256_media(services: &Services) -> Result<()> {
 		.raw_keys()
 		.ignore_err()
 		.ready_for_each(|key| {
-			let old = services.media.get_media_file_b64(key);
-			let new = services.media.get_media_file_sha256(key);
+			let old = services.media.get_media_file_b64(&key);
+			let new = services.media.get_media_file_sha256(&key);
 			debug!(?key, ?old, ?new, num = changes.len(), "change");
 			changes.push((old, new));
 		})

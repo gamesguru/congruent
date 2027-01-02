@@ -191,15 +191,15 @@ impl Data {
 	/// Iterate over all valid tokens and delete expired ones.
 	pub(super) fn iterate_and_clean_tokens(
 		&self,
-	) -> impl Stream<Item = (&str, DatabaseTokenInfo)> + Send + '_ {
+	) -> impl Stream<Item = (String, DatabaseTokenInfo)> + Send + '_ {
 		self.registrationtoken_info
 			.stream()
 			.ignore_err()
-			.ready_filter_map(|item: (&str, DatabaseTokenInfo)| {
+			.ready_filter_map(|item: (String, DatabaseTokenInfo)| {
 				if item.1.is_valid() {
 					Some(item)
 				} else {
-					self.registrationtoken_info.remove(item.0);
+					self.registrationtoken_info.remove(&item.0);
 					None
 				}
 			})

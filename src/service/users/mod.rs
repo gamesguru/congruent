@@ -625,7 +625,7 @@ impl Service {
 			.userid_password
 			.stream()
 			.ignore_err()
-			.ready_filter_map(|(u, p): (OwnedUserId, &[u8])| (!p.is_empty()).then_some(u))
+			.ready_filter_map(|(u, p): (OwnedUserId, Vec<u8>)| (!p.is_empty()).then_some(u))
 	}
 
 	/// Returns the origin of the user (password/LDAP/...).
@@ -873,7 +873,7 @@ impl Service {
 			.todeviceid_events
 			.keys_prefix_raw(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.db.todeviceid_events.remove(key))
+			.ready_for_each(|key| self.db.todeviceid_events.remove(&key))
 			.await;
 
 		// TODO: Remove onetimekeys
@@ -1334,7 +1334,7 @@ impl Service {
 			.onetimekeyid_onetimekeys
 			.raw_stream_prefix(&key_prefix)
 			.ignore_err()
-			.filter_map(|(key, _): (&[u8], &[u8])| {
+			.filter_map(|(key, _): (Vec<u8>, Vec<u8>)| {
 				let matches = key
 					.rsplit(|&b| b == 0xFF)
 					.next()
@@ -1463,8 +1463,8 @@ impl Service {
 					.as_ref()
 					.is_some_and(|pk| pk.to_string().starts_with(&expected_algo_prefix));
 				std::future::ready(if let (Some(parsed_key), true) = (parsed_key, starts) {
-					let val = decode_json_slice(val);
-					val.map(|val| (key.to_vec(), parsed_key, val))
+					let val = decode_json_slice(&val);
+					val.map(|val| (key, parsed_key, val))
 				} else {
 					None
 				})
@@ -1543,7 +1543,7 @@ impl Service {
 			.onetimekeyid_onetimekeys
 			.raw_stream_prefix(&prefix)
 			.ignore_err()
-			.ready_for_each(|(key, _): (&[u8], &[u8])| {
+			.ready_for_each(|(key, _): (Vec<u8>, Vec<u8>)| {
 				let Some(one_time_key_id) = key.rsplit(|&b| b == 0xFF).next().and_then(
 					decode_json_slice::<OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>>,
 				) else {
@@ -2528,7 +2528,7 @@ impl Service {
 		&'a self,
 		user_id: &'a UserId,
 	) -> impl Stream<Item = (String, Value)> + 'a + Send {
-		type KeyVal<'a> = ((Ignore, String), &'a [u8]);
+		type KeyVal<'a> = ((Ignore, String), Vec<u8>);
 
 		let prefix = (user_id, Interfix);
 		self.db
@@ -2536,7 +2536,7 @@ impl Service {
 			.stream_prefix(&prefix)
 			.ignore_err()
 			.ready_filter_map(|((_, key), value): KeyVal<'_>| {
-				let value = Value::parse(utils::string::str_from_bytes(value).ok()?).ok()?;
+				let value = Value::parse(utils::string::str_from_bytes(&value).ok()?).ok()?;
 				Some((key, value))
 			})
 	}

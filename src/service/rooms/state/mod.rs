@@ -1878,7 +1878,7 @@ impl Service {
 					warn!(target: "state_hamt", "skipping unrecognized root handle record");
 					continue;
 				}
-				handles.push(root_handle_from_bytes(value)?);
+				handles.push(root_handle_from_bytes(&value)?);
 			}
 		}
 
@@ -1891,7 +1891,7 @@ impl Service {
 		let mut stream = self.db.roomid_roothandle.raw_stream();
 		while let Some(kv) = stream.next().await {
 			let (key, _): database::KeyVal<'_> = kv?;
-			if let Ok(text) = std::str::from_utf8(key) {
+			if let Ok(text) = std::str::from_utf8(&key) {
 				if let Ok(room_id) = OwnedRoomId::parse(text) {
 					rooms.push(room_id);
 				}
@@ -1914,7 +1914,7 @@ impl Service {
 		let mut stream = self.db.roomid_roothandle.raw_stream();
 		while let Some(kv) = stream.next().await {
 			let (key, _): database::KeyVal<'_> = kv?;
-			let Some(room_id) = std::str::from_utf8(key)
+			let Some(room_id) = std::str::from_utf8(&key)
 				.ok()
 				.and_then(|text| OwnedRoomId::parse(text).ok())
 			else {
@@ -1922,7 +1922,7 @@ impl Service {
 				continue;
 			};
 			rooms.push(rooms::state_hamt::orphan_scan::RoomInput {
-				room_id: key.to_vec(),
+				room_id: key,
 				structural_key: rooms::state_hamt::room_structural_key(&room_id),
 			});
 		}
@@ -2087,7 +2087,7 @@ impl Service {
 		leaves
 			.keys_prefix_raw(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| leaves.batch_delete(&mut batch, key))
+			.ready_for_each(|key| leaves.batch_delete(&mut batch, &key))
 			.await;
 
 		// Enforce a hard cap at the DB writer level. Callers may pass more

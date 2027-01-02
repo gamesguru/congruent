@@ -649,7 +649,7 @@ pub(super) async fn heal_receipts(&self) -> Result {
 		let room_id_bytes = parts[0];
 		let room_id_str = String::from_utf8_lossy(room_id_bytes).to_string();
 
-		let Ok(receipt) = slipstream::codec::from_slice::<ReceiptEvent>(value) else {
+		let Ok(receipt) = slipstream::codec::from_slice::<ReceiptEvent>(&value) else {
 			continue;
 		};
 
