@@ -2811,11 +2811,12 @@ mod tests {
 		test.history_visibility(&alice, &room, HistoryVisibility::Joined)
 			.await;
 		let before = [test.message(&alice, &room).await, topic("first").await];
-		// More than fit in the timeline.
+		// More than fit in the timeline. Each says something else, as events which are
+		// the same and are made in the same millisecond have the same ID.
 		let mut late = Vec::new();
-		for _ in 0..21 {
+		for i in 0..21 {
 			late.push(
-				test.delayed(&alice, &room, TestServices::text("late"))
+				test.delayed(&alice, &room, TestServices::text(&format!("late {i}")))
 					.await,
 			);
 		}
