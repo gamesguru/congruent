@@ -9,7 +9,7 @@ use std::{
 };
 
 use conduwuit::{Result, err};
-use futures::{Stream, StreamExt, TryStreamExt, future, stream};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future, stream};
 
 use crate::{
 	Engine, Handle,
