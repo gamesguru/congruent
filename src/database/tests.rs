@@ -923,3 +923,17 @@ fn chunked_rows_stop_early_and_report_errors() {
 	let mut empty = rows_in_chunks(Some(vec![0]), |_, _| Ok(Vec::new()));
 	assert!(empty.next().is_none());
 }
+
+/// Values which are not decoded by the database come out as they were stored, also
+/// if they are empty or have separators in them.
+#[test]
+fn owned_bytes_are_the_rest_of_the_record() {
+	for bytes in [&b""[..], b"{}", b"\xFF", b"a\xFFb\xFF\xFFc", b"\x00\xFF"] {
+		assert_eq!(de::from_slice::<Vec<u8>>(bytes).unwrap(), bytes);
+	}
+
+	let (user_id, rest) =
+		de::from_slice::<(OwnedUserId, Vec<u8>)>(b"@user:example.com\xFFa\xFFb").unwrap();
+	assert_eq!(user_id, "@user:example.com");
+	assert_eq!(rest, b"a\xFFb");
+}
