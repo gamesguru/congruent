@@ -166,7 +166,16 @@ impl<T: Serialize> DbKey for Vec<T> {
 	fn db_ser(&self) -> Self::Ser<'_> { self }
 }
 
-impl<'a, T: Deserialize<'a>> DbDe<'a> for Vec<T> {
+/// The bytes of the remainder of the record as they are, without any framing.
+impl<'a> DbDe<'a> for Vec<u8> {
+	type De = RawBytesDe<'a>;
+
+	fn from_de(de: Self::De) -> Result<Self> { Ok(de.0.to_vec()) }
+}
+
+// This is not generic over the element, since not every type can be one: a list
+// of bytes, for one, has no separators.
+impl DbDe<'_> for Vec<u64> {
 	type De = Self;
 
 	fn from_de(de: Self::De) -> Result<Self> { Ok(de) }
