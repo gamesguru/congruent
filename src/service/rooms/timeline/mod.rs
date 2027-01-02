@@ -1064,10 +1064,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_requires_matching_state_hash() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 500));
 
 		assert!(Service::backfill_gap_free_cache_hit(cached, 7, from, 100));
@@ -1076,10 +1073,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_rejects_zero_state_hash() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 500));
 
 		assert!(!Service::backfill_gap_free_cache_hit(cached, 0, from, 100));
@@ -1087,10 +1081,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_requires_sufficient_limit() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 100));
 
 		assert!(Service::backfill_gap_free_cache_hit(cached, 7, from, 100));

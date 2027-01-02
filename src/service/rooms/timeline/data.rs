@@ -2817,7 +2817,7 @@ impl Data {
 					"parse_topo_stream: yielding"
 				);
 
-				Ok(Some((TopoToken { depth, pdu_count }, pdu)))
+				Ok(Some((TopoToken::new(depth, pdu_count), pdu)))
 			})
 	}
 
@@ -3163,7 +3163,7 @@ mod tests {
 	fn legacy_forward_cursor_includes_newer_backfilled_depths_only() {
 		let floor = PduCount::Normal(46);
 		let anchor_depth = Some(7);
-		let token = |depth, pdu_count| TopoToken { depth, pdu_count };
+		let token = |depth, pdu_count| TopoToken::new(depth, pdu_count);
 
 		assert!(legacy_forward_item_is_after_cursor(
 			token(8, PduCount::Backfilled(-53)),
@@ -4027,7 +4027,7 @@ mod tests {
 		}
 
 		let (depth, pdu_count) = tokens["$page_m2:test.conduwuit.local"];
-		let token = TopoToken { depth, pdu_count };
+		let token = TopoToken::new(depth, pdu_count);
 
 		// Arrives after the token was minted, but is older in topo order.
 		let missing_id =
@@ -4054,5 +4054,55 @@ mod tests {
 			"$page_m1:test.conduwuit.local",
 			"$page_m0:test.conduwuit.local",
 		]);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn depth_zero_backward_token_does_not_restart_at_newest() {
+		use conduwuit::Event as _;
+
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let room_id = slipstream::OwnedRoomId::parse("!depth0:test.conduwuit.local").unwrap();
+		services
+			.rooms
+			.short
+			.set_room_version(&room_id, &slipstream::RoomVersionId::V1)
+			.expect("set room version");
+
+		let mut tokens = HashMap::new();
+		for (event_id, depth) in [
+			("$depth8:test.conduwuit.local", 8_u64),
+			("$depth7:test.conduwuit.local", 7),
+			("$depth0:test.conduwuit.local", 0),
+		] {
+			let event_id = slipstream::EventId::parse(event_id).unwrap();
+			let pdu = pagination_test_pdu(&room_id, &event_id, depth);
+			let value = pdu.to_canonical_object();
+			let pdu_id = services
+				.rooms
+				.timeline
+				.force_insert_pdu(&room_id, &event_id, &pdu, &value, true)
+				.await
+				.expect("insert pagination event");
+			tokens.insert(event_id.to_string(), (depth, pdu_id.pdu_count()));
+		}
+
+		let (depth, pdu_count) = tokens["$depth0:test.conduwuit.local"];
+		let token = TopoToken::new(depth, pdu_count);
+		let rendered = token.to_string();
+		let parsed: TopoToken = rendered.parse().expect("parse rendered depth-zero token");
+		assert!(!parsed.is_legacy(), "a real depth-zero token is not a legacy count token");
+
+		let stream = services
+			.rooms
+			.timeline
+			.topo_pdus_rev(&room_id, Some(parsed));
+		pin_mut!(stream);
+		let ids: Vec<String> = stream
+			.map_ok(|(_, pdu)| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(ids, ["$depth0:test.conduwuit.local"]);
 	}
 }

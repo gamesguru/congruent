@@ -90,10 +90,7 @@ pub(crate) async fn get_context_route(
 	is_ignored_pdu(&services, &base_pdu, sender_user).await?;
 
 	let base_count = base_id.pdu_count();
-	let base_token = TopoToken {
-		depth: base_pdu.depth(),
-		pdu_count: base_count,
-	};
+	let base_token = TopoToken::new(base_pdu.depth(), base_count);
 
 	let base_event = ignored_filter(&services, (base_token, base_pdu), sender_user).boxed();
 

@@ -114,11 +114,8 @@ pub(crate) async fn get_message_events_route(
 		.map(str::parse)
 		.transpose()?
 		.unwrap_or_else(|| match body.dir {
-			| Direction::Forward => TopoToken { depth: 0, pdu_count: PduCount::min() },
-			| Direction::Backward => TopoToken {
-				depth: u64::MAX,
-				pdu_count: PduCount::max(),
-			},
+			| Direction::Forward => TopoToken::min(),
+			| Direction::Backward => TopoToken::max(),
 		});
 	let from = if matches!(body.dir, Direction::Backward) {
 		normalize_backward_from_token(&services, room_id, from).await?
@@ -372,10 +369,7 @@ async fn normalize_backward_from_token(
 	// needed by `backfill_if_required` and lazy-loading below), but clamp
 	// `depth` to u64::MAX so the boundary sorts after every real event's key
 	// and excludes nothing.
-	let normalized = TopoToken {
-		depth: u64::MAX,
-		pdu_count: latest.pdu_count,
-	};
+	let normalized = TopoToken::new(u64::MAX, latest.pdu_count);
 
 	info!(
 		target: "pagination_debug",
