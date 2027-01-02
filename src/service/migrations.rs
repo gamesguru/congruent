@@ -3081,144 +3081,229 @@ async fn db_lt_30(services: &Services) -> Result<()> {
 
 const REPAIR_TIMELINE_METADATA_BATCH_SIZE: usize = 10_000;
 
-/// Canonicalizes `eventid_metadata` for events in the authoritative timeline
-/// map: timeline events cannot be outliers, and their position fields must
-/// match the timeline key. Returns `(repaired, missing_metadata, malformed_pdu_id)`.
-async fn repair_timeline_metadata_rows<S>(
-	eventid_metadata: &database::Map,
-	stream: S,
-) -> Result<(usize, usize, usize)>
+/// What [`repair_timeline_metadata`] made of the events in the timeline.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TimelineMetadataTotals {
+	/// Events which were said to be outliers.
+	cleared: usize,
+	/// Other events which lacked their room or position.
+	completed: usize,
+	/// Events left alone because they were rejected or soft-failed.
+	refused: usize,
+	/// Events left alone because they are quarantined, or in a room which is blocked
+	/// or still without a rebuilt state.
+	withheld: usize,
+	/// Events left alone because the records of their position disagree.
+	contradictory: usize,
+	/// Events without metadata. Their place in the timeline is all there is to go
+	/// by, which does not tell how they came to be there, so none is made up.
+	missing_metadata: usize,
+}
+
+/// Whether the metadata can belong to an event at this position. It may lack the
+/// room or the position, but may not name another one.
+fn metadata_allows_position(
+	metadata: &crate::rooms::timeline::EventMetadata,
+	short_room_id: u64,
+	pdu_count: conduwuit::PduCount,
+) -> bool {
+	use conduwuit::PduCount;
+
+	let allows_count = match (metadata.pdu_count, pdu_count) {
+		| (None | Some(0), _) => true,
+		| (Some(recorded), PduCount::Normal(count)) => recorded == count,
+		// Older versions recorded the magnitude.
+		| (Some(recorded), PduCount::Backfilled(count)) => recorded == count.unsigned_abs(),
+	};
+
+	allows_count && (metadata.short_room_id == 0 || metadata.short_room_id == short_room_id)
+}
+
+/// Corrects the metadata of events in the timeline that are said to be outliers, or
+/// lack their room or position. Going through the history of a room skips these.
+///
+/// An event can have several rows in the timeline. `eventid_pduid` tells which one is
+/// current, and only that one is used. Being in the timeline does not mean that an
+/// event was accepted, so this leaves every event with a verdict against it alone.
+async fn repair_timeline_metadata<S>(
+	services: &Services,
+	timeline: S,
+) -> Result<TimelineMetadataTotals>
 where
 	S: Stream<Item = Result<KeyVal<'static>>> + Send,
 {
-	pin_mut!(stream);
-	let mut repaired = 0_usize;
-	let mut missing_metadata = 0_usize;
-	let mut malformed = 0_usize;
-	let mut batch_entries: Vec<(Vec<u8>, Vec<u8>)> =
-		Vec::with_capacity(REPAIR_TIMELINE_METADATA_BATCH_SIZE);
-	let mut write_batch = database::Batch::new();
+	use conduwuit::PduCount;
 
+	use crate::rooms::timeline::{EventMetadata, RawPduId};
+
+	let eventid_metadata = &services.db["eventid_metadata"];
+	let eventid_pduid = &services.db["eventid_pduid"];
+	let room_pducount_eventid = &services.db["room_pducount_eventid"];
+	let event_id_of = |bytes: &[u8]| -> Result<OwnedEventId> {
+		std::str::from_utf8(bytes)
+			.map_err(|e| err!(Database("Invalid event ID in the timeline: {e}")))
+			.and_then(|event_id| {
+				OwnedEventId::parse(event_id)
+					.map_err(|e| err!(Database("Invalid event ID in the timeline: {e}")))
+			})
+	};
+
+	let mut room_ids = HashMap::new();
+	let rooms = services.rooms.metadata.iter_ids();
+	pin_mut!(rooms);
+	while let Some(room_id) = rooms.next().await {
+		let short = services
+			.rooms
+			.short
+			.get_shortroomid_read_only(&room_id)
+			.await?;
+		room_ids.insert(short, room_id);
+	}
+
+	let mut totals = TimelineMetadataTotals::default();
+	let mut contradictory = std::collections::BTreeSet::new();
+	let mut rows = Vec::with_capacity(REPAIR_TIMELINE_METADATA_BATCH_SIZE);
+	pin_mut!(timeline);
 	loop {
-		batch_entries.clear();
-		while batch_entries.len() < REPAIR_TIMELINE_METADATA_BATCH_SIZE {
-			match stream.next().await {
-				| Some(Ok(entry)) => batch_entries.push(entry),
-				| Some(Err(e)) => {
-					return Err(err!(Database(
-						"Failed to scan room_pducount_eventid while repairing timeline \
-						 metadata: {e}"
-					)));
-				},
-				| None => break,
-			}
+		rows.clear();
+		while rows.len() < REPAIR_TIMELINE_METADATA_BATCH_SIZE {
+			let Some(row) = timeline.next().await else { break };
+			rows.push(row.map_err(|e| {
+				err!(Database(
+					"Failed to scan room_pducount_eventid while repairing timeline metadata: {e}"
+				))
+			})?);
 		}
-		if batch_entries.is_empty() {
+		if rows.is_empty() {
 			break;
 		}
 
-		let meta_keys: Vec<&[u8]> = batch_entries
-			.iter()
-			.map(|(_, event_id)| event_id.as_slice())
-			.collect();
-		for (i, meta_result) in eventid_metadata
-			.get_batch_blocking(meta_keys.iter().copied())
-			.enumerate()
+		let mut batch = database::Batch::new();
+		let positions =
+			eventid_pduid.get_batch_blocking(rows.iter().map(|(_, event_id)| event_id));
+		let metadata =
+			eventid_metadata.get_batch_blocking(rows.iter().map(|(_, event_id)| event_id));
+		for (((row, event_id_bytes), position), metadata) in
+			rows.iter().zip(positions).zip(metadata)
 		{
-			let meta_handle = match meta_result {
-				| Ok(handle) => handle,
-				| Err(e) if e.is_not_found() => {
-					missing_metadata = missing_metadata.saturating_add(1);
+			let position = match position {
+				| Ok(position) => Some(position),
+				| Err(e) if e.is_not_found() => None,
+				| Err(e) => return Err(err!(Database("Failed to read eventid_pduid: {e}"))),
+			};
+			match position {
+				| Some(position) if *position == **row => {},
+				| Some(position) => {
+					// The current row is handled when its turn comes, if there is one.
+					match room_pducount_eventid.get_blocking(&*position) {
+						| Ok(event_id) if *event_id == **event_id_bytes => {},
+						| Err(e) if !e.is_not_found() =>
+							return Err(err!(Database(
+								"Failed to read room_pducount_eventid: {e}"
+							))),
+						| _ => {
+							contradictory.insert(event_id_bytes.clone());
+						},
+					}
 					continue;
 				},
-				| Err(e) => {
-					return Err(err!(Database(
-						"Failed to read eventid_metadata while repairing timeline metadata: {e}"
-					)));
+				| None => {
+					contradictory.insert(event_id_bytes.clone());
+					continue;
 				},
-			};
-			let mut meta = crate::rooms::timeline::EventMetadata::from_bincode(&meta_handle)
-				.map_err(|e| {
+			}
+
+			let mut metadata = match metadata {
+				| Ok(bytes) => EventMetadata::from_bincode(&bytes).map_err(|e| {
 					err!(Database(
-						"Failed to decode eventid_metadata while repairing timeline metadata \
-						 for {:?}: {e}",
-						String::from_utf8_lossy(&batch_entries[i].1),
+						"Failed to decode eventid_metadata for {:?}: {e}",
+						String::from_utf8_lossy(event_id_bytes),
 					))
-				})?;
-
-			let pdu_id_bytes = &batch_entries[i].0;
-			if pdu_id_bytes.len() != 16 {
-				malformed = malformed.saturating_add(1);
-				continue;
-			}
-			let pdu_id = crate::rooms::timeline::RawPduId::from(pdu_id_bytes.as_slice());
-			let short_room_id = u64::from_be_bytes(pdu_id.shortroomid());
-			let pdu_count = match pdu_id.pdu_count() {
-				| conduwuit::PduCount::Normal(count) => Some(count),
-				| conduwuit::PduCount::Backfilled(_) => None,
+				})?,
+				| Err(e) if e.is_not_found() => {
+					totals.missing_metadata = totals.missing_metadata.saturating_add(1);
+					continue;
+				},
+				| Err(e) => return Err(err!(Database("Failed to read eventid_metadata: {e}"))),
 			};
-			let depth = meta.depth;
-
-			let mut changed = meta.short_room_id != short_room_id;
-			if changed {
-				meta.short_room_id = short_room_id;
+			if row.len() != 16 {
+				contradictory.insert(event_id_bytes.clone());
+				continue;
 			}
-			if meta.is_outlier {
-				meta.is_outlier = false;
-				changed = true;
-			}
-			if meta.deprecated_local_topo_depth != depth {
-				meta.deprecated_local_topo_depth = depth;
-				changed = true;
-			}
-			if meta.pdu_count != pdu_count {
-				meta.pdu_count = pdu_count;
-				changed = true;
-			}
-			if !changed {
+			let pdu_id = RawPduId::from(row.as_slice());
+			let short_room_id = u64::from_be_bytes(pdu_id.shortroomid());
+			if !metadata_allows_position(&metadata, short_room_id, pdu_id.pdu_count()) {
+				contradictory.insert(event_id_bytes.clone());
 				continue;
 			}
 
-			let metadata_bytes = bincode::serialize(&meta).map_err(|e| {
-				err!(Database(
-					"Failed to serialize repaired eventid_metadata for {:?}: {e}",
-					String::from_utf8_lossy(&batch_entries[i].1),
-				))
-			})?;
-			eventid_metadata.batch_put(&mut write_batch, &batch_entries[i].1, metadata_bytes);
-			repaired = repaired.saturating_add(1);
-			if repaired.is_multiple_of(REPAIR_TIMELINE_METADATA_BATCH_SIZE) {
-				let batch = std::mem::take(&mut write_batch);
-				eventid_metadata.try_apply_batch(batch).map_err(|e| {
-					err!(Database("Failed to commit a timeline metadata repair batch: {e}"))
-				})?;
-				info!("Repaired {repaired} timeline metadata rows...");
+			let pdu_count = match pdu_id.pdu_count() {
+				| PduCount::Normal(count) => Some(count),
+				| PduCount::Backfilled(_) => None,
+			};
+			let lacks_count = match pdu_count {
+				| Some(_) => metadata.pdu_count != pdu_count,
+				| None => metadata.pdu_count == Some(0),
+			};
+			if !metadata.is_outlier && !lacks_count && metadata.short_room_id != 0 {
+				continue;
 			}
+
+			let event_id = event_id_of(event_id_bytes)?;
+			let verdicts = &services.rooms.pdu_metadata;
+			if verdicts.is_event_rejected(&event_id)?
+				|| verdicts.is_event_soft_failed(&event_id)?
+			{
+				totals.refused = totals.refused.saturating_add(1);
+				continue;
+			}
+			let room_id = room_ids.get(&short_room_id).ok_or_else(|| {
+				err!(Database("No room has the short ID {short_room_id} of {event_id}"))
+			})?;
+			if services
+				.rooms
+				.state
+				.is_repair_withheld(room_id, &event_id)?
+			{
+				totals.withheld = totals.withheld.saturating_add(1);
+				continue;
+			}
+
+			if metadata.is_outlier {
+				totals.cleared = totals.cleared.saturating_add(1);
+			} else {
+				totals.completed = totals.completed.saturating_add(1);
+			}
+			metadata.is_outlier = false;
+			metadata.short_room_id = short_room_id;
+			metadata.pdu_count = pdu_count;
+			let bytes = bincode::serialize(&metadata)
+				.map_err(|e| err!(Database("Failed to encode metadata of {event_id}: {e}")))?;
+			eventid_metadata.batch_put(&mut batch, event_id_bytes, bytes);
 		}
+		eventid_metadata
+			.try_apply_batch(batch)
+			.map_err(|e| err!(Database("Failed to commit timeline metadata repair: {e}")))?;
 	}
-	eventid_metadata
-		.try_apply_batch(write_batch)
-		.map_err(|e| err!(Database("Failed to commit timeline metadata repair: {e}")))?;
-	Ok((repaired, missing_metadata, malformed))
+
+	for event_id in &contradictory {
+		warn!(
+			event_id = %String::from_utf8_lossy(event_id),
+			"Records of the position of this event disagree; leaving its metadata alone"
+		);
+	}
+	totals.contradictory = contradictory.len();
+
+	Ok(totals)
 }
 
 async fn db_lt_31(services: &Services) -> Result<()> {
 	info!("Running v31 migration (repairing timeline metadata)...");
-	let db = &services.db;
-	let eventid_metadata = db["eventid_metadata"].clone();
-	let room_pducount_eventid = db["room_pducount_eventid"].clone();
-	let _cork = db.cork_and_sync();
-	let (repaired, missing_metadata, malformed_pdu_id) =
-		repair_timeline_metadata_rows(&eventid_metadata, room_pducount_eventid.raw_stream())
-			.await?;
-	info!(
-		repaired,
-		missing_metadata,
-		malformed_pdu_id,
-		"Repaired timeline metadata from authoritative timeline rows"
-	);
+	let _cork = services.db.cork_and_sync();
+	let timeline = services.db["room_pducount_eventid"].raw_stream();
+	let totals = repair_timeline_metadata(services, timeline).await?;
 	services.globals.db.bump_database_version(31);
-	info!("v31 migration completed.");
+	info!(?totals, "v31 migration completed.");
 	Ok(())
 }
 
@@ -4079,68 +4164,207 @@ mod tests {
 		assert!(topo.exists_blocking(b"old-b").unwrap_err().is_not_found());
 	}
 
+	/// An event that the timeline has is not an outlier, but only its current
+	/// position counts, and only if nothing speaks against the event.
 	#[conduwuit_macros::async_test]
-	async fn timeline_metadata_repair_clears_stale_outlier_flags_for_timeline_events() {
+	async fn timeline_metadata_repair_needs_one_position_and_no_verdict() {
+		use std::collections::BTreeSet;
+
+		use conduwuit::PduCount;
+
+		use crate::rooms::timeline::{EventMetadata, TopoToken};
+
 		let (_guard, _server, services) =
 			crate::rooms::state::tests::setup_test_services_with("").await;
 		let db = &services.db;
-		let room_pducount = &db["room_pducount_eventid"];
-		let metadata = &db["eventid_metadata"];
+		let (timeline, positions, metadata) =
+			(&db["room_pducount_eventid"], &db["eventid_pduid"], &db["eventid_metadata"]);
+		let room_id = OwnedRoomId::parse("!repair:test.conduwuit.local").unwrap();
+		let blocked_room = OwnedRoomId::parse("!blocked:test.conduwuit.local").unwrap();
+		let pending_room = OwnedRoomId::parse("!pending:test.conduwuit.local").unwrap();
+		for room_id in [&room_id, &blocked_room, &pending_room] {
+			services
+				.rooms
+				.short
+				.set_room_version(room_id, &slipstream::RoomVersionId::V1)
+				.unwrap();
+		}
+		let id =
+			|name: &str| OwnedEventId::parse(format!("${name}:test.conduwuit.local")).unwrap();
+		let read = |name: &str| {
+			EventMetadata::from_bincode(&metadata.get_blocking(&id(name)).unwrap()).unwrap()
+		};
+		let write = |name: &str, row: &EventMetadata| {
+			metadata.insert(&id(name), bincode::serialize(row).unwrap());
+		};
 
-		let normal_event = b"$repair_normal:test.conduwuit.local";
-		let filled_event = b"$repair_filled:test.conduwuit.local";
-		let outlier_event = b"$repair_outlier:test.conduwuit.local";
-		let normal_key = thread_key(9, 42);
-		let filled_key = thread_key(9, -5);
-		room_pducount.insert(&normal_key, normal_event);
-		room_pducount.insert(&filled_key, filled_event);
-
-		let stale = |short_room_id, is_outlier, depth, dep, pdu_count| {
-			crate::rooms::timeline::EventMetadata {
-				short_room_id,
-				is_outlier,
-				origin_server_ts: 1,
-				depth,
-				redacted_by: None,
-				short_state_hash: None,
-				deprecated_local_topo_depth: dep,
-				pdu_count,
+		let names = [
+			"fine",
+			"live",
+			"old",
+			"moved",
+			"no_room",
+			"no_count",
+			"rejected",
+			"failed",
+			"quarantined",
+			"blocked",
+			"pending",
+			"no_position",
+			"foreign",
+			"elsewhere",
+			"bare",
+		];
+		let mut rows = HashMap::new();
+		for (i, name) in names.iter().enumerate() {
+			let room_id = match *name {
+				| "blocked" => &blocked_room,
+				| "pending" => &pending_room,
+				| _ => &room_id,
+			};
+			let timestamp = u64::try_from(i).unwrap().saturating_add(1000);
+			let pdu = timestamp_test_pdu(room_id, &id(name), timestamp);
+			let row = services
+				.rooms
+				.timeline
+				.force_insert_pdu(
+					room_id,
+					&id(name),
+					&pdu,
+					&pdu.to_canonical_object(),
+					*name == "old",
+				)
+				.await
+				.unwrap();
+			rows.insert(*name, row);
+			if *name != "fine" {
+				let mut row = read(name);
+				row.is_outlier = !["no_room", "no_count"].contains(name);
+				write(name, &row);
 			}
+		}
+		let change = |name: &str, change: &dyn Fn(&mut EventMetadata)| {
+			let mut row = read(name);
+			change(&mut row);
+			write(name, &row);
 		};
-		let write = |event_id: &[u8], meta: crate::rooms::timeline::EventMetadata| {
-			metadata.insert(event_id, bincode::serialize(&meta).unwrap());
-		};
-		write(normal_event, stale(0, true, 11, 0, None));
-		write(filled_event, stale(0, true, 7, 0, Some(999)));
-		write(outlier_event, stale(0, true, 3, 0, None));
+		// As left by the importer.
+		change("live", &|row| row.short_room_id = 0);
+		change("no_room", &|row| row.short_room_id = 0);
+		change("no_count", &|row| row.pdu_count = None);
+		// Earlier and later rows than the current one, in the same timeline.
+		let short = services
+			.rooms
+			.short
+			.get_shortroomid(&room_id)
+			.await
+			.unwrap();
+		for count in [PduCount::Backfilled(-987_654), PduCount::Normal(987_654)] {
+			let row: crate::rooms::timeline::RawPduId =
+				crate::rooms::timeline::PduId { shortroomid: short, shorteventid: count }.into();
+			timeline.insert(&row, id("moved").as_bytes());
+		}
+		positions.remove(&id("no_position"));
+		positions.insert(&id("foreign"), rows["fine"]);
+		change("elsewhere", &|row| row.pdu_count = Some(123_456));
+		// The rebuild of the paging index leaves out events without metadata.
+		metadata.remove(&id("bare"));
+		let paging = &db["roomid_topologicalorder_pducount"];
+		for (key, event_id) in paging.raw_entries().unwrap() {
+			if event_id == id("bare").as_bytes() {
+				paging.remove(&key);
+			}
+		}
+		let verdicts = &services.rooms.pdu_metadata;
+		verdicts
+			.mark_event_rejected(&id("rejected"), "test")
+			.unwrap();
+		verdicts
+			.mark_event_soft_failed(
+				&id("failed"),
+				crate::rooms::pdu_metadata::SoftFailCode::Manual,
+			)
+			.unwrap();
+		let state = &services.rooms.state;
+		state
+			.quarantine_state_association(&room_id, &id("quarantined"), "test")
+			.unwrap();
+		state.mark_state_repair_blocked(&blocked_room);
+		state.mark_state_rebuild_pending(&pending_room);
 
+		let before = metadata.raw_entries().unwrap();
 		services.globals.db.bump_database_version(30);
+		let failing = timeline
+			.raw_stream()
+			.chain(futures::stream::iter([Err(err!(Database("unreadable")))]));
+		let error = repair_timeline_metadata(&services, failing)
+			.await
+			.unwrap_err();
+		assert!(error.to_string().contains("unreadable"), "{error}");
+		assert_eq!(metadata.raw_entries().unwrap(), before, "nothing is half done");
+
+		let totals = repair_timeline_metadata(&services, timeline.raw_stream())
+			.await
+			.unwrap();
+		assert_eq!(totals, TimelineMetadataTotals {
+			cleared: 3,
+			completed: 2,
+			refused: 2,
+			withheld: 3,
+			contradictory: 3,
+			missing_metadata: 1,
+		});
+
+		let repaired = ["live", "old", "moved", "no_room", "no_count"];
+		for name in repaired {
+			let row = read(name);
+			assert!(!row.is_outlier, "{name}");
+			assert_eq!(row.short_room_id, short, "{name}");
+			let expected = match rows[name].pdu_count() {
+				| PduCount::Normal(count) => Some(count),
+				| PduCount::Backfilled(_) => None,
+			};
+			assert_eq!(row.pdu_count, expected, "{name}");
+		}
+		let after = metadata.raw_entries().unwrap();
+		let changed: BTreeSet<Vec<u8>> = before
+			.iter()
+			.zip(&after)
+			.filter(|(before, after)| before != after)
+			.map(|(before, _)| before.0.clone())
+			.collect();
+		assert_eq!(before.len(), after.len(), "no metadata is made up");
+		assert_eq!(
+			changed,
+			repaired
+				.iter()
+				.map(|name| id(name).as_bytes().to_vec())
+				.collect::<BTreeSet<_>>()
+		);
+		assert!(verdicts.is_event_rejected(&id("rejected")).unwrap());
+		assert!(verdicts.is_event_soft_failed(&id("failed")).unwrap());
+		assert!(state.is_state_association_quarantined(&id("quarantined")));
+		assert!(state.is_state_repair_blocked(&blocked_room));
+
+		let paged: Vec<String> = services
+			.rooms
+			.timeline
+			.topo_pdus_rev(&room_id, Some(TopoToken::max()))
+			.map_ok(|(_, pdu)| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.unwrap();
+		for name in repaired {
+			let times = paged.iter().filter(|paged| **paged == *id(name)).count();
+			assert_eq!(times, 1, "{name}");
+		}
+		for name in ["rejected", "failed", "quarantined", "bare"] {
+			assert!(!paged.contains(&id(name).to_string()), "{name}");
+		}
+
 		db_lt_31(&services).await.unwrap();
 		assert_eq!(services.globals.db.database_version().await, 31);
-
-		let read = |event_id: &[u8]| {
-			let bytes = metadata.get_blocking(event_id).unwrap();
-			crate::rooms::timeline::EventMetadata::from_bincode(&bytes).unwrap()
-		};
-		let normal = read(normal_event);
-		assert_eq!(normal.short_room_id, 9);
-		assert!(!normal.is_outlier);
-		assert_eq!(normal.deprecated_local_topo_depth, 11);
-		assert_eq!(normal.pdu_count, Some(42));
-
-		let filled = read(filled_event);
-		assert_eq!(filled.short_room_id, 9);
-		assert!(!filled.is_outlier);
-		assert_eq!(filled.deprecated_local_topo_depth, 7);
-		assert_eq!(filled.pdu_count, None);
-
-		let outlier = read(outlier_event);
-		assert!(outlier.is_outlier, "events outside the timeline stay outliers");
-		assert_eq!(outlier.short_room_id, 0);
-
-		let repaired = metadata.raw_entries().unwrap();
-		db_lt_31(&services).await.unwrap();
-		assert_eq!(metadata.raw_entries().unwrap(), repaired, "repair is idempotent");
+		assert_eq!(metadata.raw_entries().unwrap(), after, "running it again changes nothing");
 	}
 
 	#[conduwuit_macros::async_test]

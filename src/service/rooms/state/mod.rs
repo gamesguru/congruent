@@ -667,6 +667,34 @@ impl Service {
 		self.quarantine_marker_present(&Self::state_repair_block_key(room_id))
 	}
 
+	/// Whether a repair has to leave this event alone, because it is quarantined, or
+	/// in a room whose repairs are blocked or whose state could not be rebuilt.
+	/// Unlike the checks for readers, this tells a failure to read the markers from
+	/// their presence.
+	pub(crate) fn is_repair_withheld(
+		&self,
+		room_id: &RoomId,
+		event_id: &EventId,
+	) -> Result<bool> {
+		let is_in = |map: &Map, key: &[u8]| match map.get_blocking(key) {
+			| Ok(_) => Ok(true),
+			| Err(error) if error.is_not_found() => Ok(false),
+			| Err(error) => Err(error),
+		};
+		let is_marked = |key: &[u8]| is_in(&self.db.quarantine, key);
+		if is_marked(&Self::state_repair_block_key(room_id))?
+			|| is_in(&self.db.state_rebuild_pending, &Self::state_rebuild_pending_key(room_id))?
+			|| is_marked(&Self::quarantine_event_key(event_id))?
+		{
+			return Ok(true);
+		}
+		match self.services.short.get_shorteventid_blocking(event_id) {
+			| Ok(short) => is_marked(&Self::quarantine_short_key(short)),
+			| Err(error) if error.is_not_found() => Ok(false),
+			| Err(error) => Err(error),
+		}
+	}
+
 	pub(crate) fn mark_state_rebuild_pending(&self, room_id: &RoomId) {
 		self.db
 			.state_rebuild_pending
