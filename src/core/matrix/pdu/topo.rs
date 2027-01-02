@@ -29,6 +29,11 @@ impl TopoToken {
 	#[must_use]
 	pub fn is_legacy(&self) -> bool { self.legacy }
 
+	/// Whether this is where an event is, such as the last one of a page, and not
+	/// just a bound above events.
+	#[must_use]
+	pub fn is_exact(&self) -> bool { !self.legacy && self.depth != u64::MAX }
+
 	#[must_use]
 	pub fn max() -> Self { Self::new(u64::MAX, PduCount::max()) }
 
