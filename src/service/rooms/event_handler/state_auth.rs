@@ -251,7 +251,7 @@ where
 /// The state that an event is judged by, see [`super::Service::proven_state`].
 pub(super) struct ProvenState {
 	pub(super) state: HashMap<u64, OwnedEventId>,
-	/// Whether this is certain enough to reject the event for good.
+	/// Whether this is certain enough to mark the event as rejected.
 	pub(super) is_certain: bool,
 	/// Whether this is the current state of the room instead of the given one.
 	pub(super) is_current: bool,
@@ -293,9 +293,12 @@ where
 			.state_event(&state, &StateEventType::RoomMember, pdu.sender().as_str())
 			.await
 			.is_some();
+		// In a room which is only partially joined, this may still be wrong. But all
+		// refused events are judged again once the rest of the state is there. Until
+		// then, what follows on them needs to know that they changed nothing.
 		return Ok(ProvenState {
 			state,
-			is_certain: has_sender && self.is_fully_joined(room_id).await,
+			is_certain: has_sender,
 			is_current: false,
 		});
 	}
@@ -913,7 +916,7 @@ mod tests {
 	use crate::{
 		Services,
 		rooms::{
-			pdu_metadata::SoftFailCode,
+			pdu_metadata::{RejectionCode, SoftFailCode},
 			state::tests::{TempDbGuard, setup_test_services_with},
 		},
 	};
@@ -1863,6 +1866,72 @@ mod tests {
 				.await
 				.unwrap();
 			assert_eq!(before.structural_hash, after.structural_hash, "{case}");
+		}
+	}
+
+	/// A room goes on after an event which was refused while it is only partially
+	/// joined. No other server has to be asked for the state then.
+	#[conduwuit_macros::async_test]
+	async fn partially_joined_rooms_go_on_after_refused_events() {
+		let room = room_id!("!room:test.conduwuit.local");
+		let member = "m.room.member";
+		let banned = r#"{"membership":"ban"}"#;
+		let c = &create();
+		let alice = &event("alice", ALICE, (member, Some(ALICE)), JOIN, &[c], Some(c));
+		let first = &event("first", ALICE, LEVELS, &power(ALICE, ""), &[c, alice], Some(alice));
+		let rules = &event("rules", ALICE, RULES, PUBLIC, &[c, alice, first], Some(first));
+		let bob = &event("bob", BOB, (member, Some(BOB)), JOIN, &[c, first, rules], Some(rules));
+		let ban =
+			&event("ban", ALICE, (member, Some(BOB)), banned, &[c, alice, first, bob], Some(bob));
+		// He leaves out that he was banned.
+		let refused =
+			&event("refused", BOB, MESSAGE, r#"{"body":""}"#, &[c, bob, first], Some(ban));
+		let next =
+			&event("next", ALICE, MESSAGE, r#"{"body":""}"#, &[c, alice, first], Some(refused));
+
+		let (_guard, _server, services) = setup_test_services_with("").await;
+		store(&services, &[c, alice, first, rules, bob, ban], Some(first)).await;
+		let state = [c, alice, first, rules, ban];
+		put_state(&services, ban, &state).await;
+		put_current(&services, &state).await;
+		let server = bob.sender.server_name();
+		services
+			.rooms
+			.state_partial
+			.register_partial(&room, &server, Some(&bob.event_id));
+
+		for (event, is_allowed) in [(refused, false), (next, true)] {
+			let json = event.to_canonical_object();
+			services
+				.rooms
+				.timeline
+				.add_pdu_outlier(&event.event_id, &json, Some(&room))
+				.await;
+			let result = Box::pin(
+				services
+					.rooms
+					.event_handler
+					.upgrade_outlier_to_timeline_pdu(
+						event.clone(),
+						json,
+						c,
+						&server,
+						&room,
+						true,
+						false,
+						None,
+					),
+			)
+			.await;
+			assert_eq!(result.is_ok(), is_allowed, "{}: {:?}", event.event_id, result.err());
+
+			// It is looked at again once all of the state is there.
+			let reason = services
+				.rooms
+				.pdu_metadata
+				.get_rejection_code(&event.event_id)
+				.unwrap();
+			assert_eq!(reason, (!is_allowed).then_some(RejectionCode::AuthCheckFailed));
 		}
 	}
 
@@ -5062,10 +5131,7 @@ mod tests {
 		services
 			.rooms
 			.pdu_metadata
-			.mark_event_rejected(
-				&after.event_id,
-				crate::rooms::pdu_metadata::RejectionCode::MissingAuthEvent.tag(),
-			)
+			.mark_event_rejected(&after.event_id, RejectionCode::MissingAuthEvent.tag())
 			.unwrap();
 
 		let report = services
