@@ -9,7 +9,7 @@ use std::{
 };
 
 use conduwuit::{Result, err};
-use futures::{Stream, StreamExt, future, stream};
+use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 
 use crate::{
 	Engine, Handle,
@@ -931,9 +931,7 @@ impl Map {
 		self.rev_raw_stream().map(|item| item.map(|(key, _)| key))
 	}
 
-	pub fn count(self: &Arc<Self>) -> impl Future<Output = usize> + Send {
-		self.count_rows(&[])
-	}
+	pub fn count(self: &Arc<Self>) -> impl Future<Output = usize> + Send { self.count_rows(&[]) }
 
 	pub fn count_prefix<P>(&self, prefix: &P) -> impl Future<Output = usize> + Send
 	where
