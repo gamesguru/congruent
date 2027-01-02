@@ -11,7 +11,7 @@ use slipstream::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{JoinRule, RoomJoinRulesEventContent},
-			member::{MembershipState, RoomMemberEventContent},
+			member::RoomMemberEventContent,
 			server_acl::RoomServerAclEventContent,
 		},
 	},
@@ -287,69 +287,60 @@ async fn allowed_to_send_state_event(
 				},
 			}
 		},
-		| StateEventType::RoomMember => match json.deserialize_as::<RoomMemberEventContent>() {
-			| Ok(mut membership_content) => {
-				let Ok(state_key) = UserId::parse(state_key) else {
-					return Err!(Request(BadJson(
-						"Membership event has invalid or non-existent state key"
-					)));
-				};
-
-				if let Some(authorising_user) =
-					membership_content.join_authorized_via_users_server
-				{
-					// join_authorized_via_users_server must be thrown away, if user is
-					// already a member of the room.
-					if self
-						.services
-						.state_cache
-						.is_joined(&state_key, room_id)
-						.await && membership_content.membership == MembershipState::Join
-					{
-						membership_content.join_authorized_via_users_server = None;
-						*json = Raw::<AnyStateEventContent>::from_json_string(
-							slipstream::codec::to_string(&membership_content),
-						)?;
-						return Ok(());
-					}
-
-					if membership_content.membership != MembershipState::Join {
-						return Err!(Request(BadJson(
-							"join_authorised_via_users_server is only for member joins"
-						)));
-					}
-
-					if !self.services.globals.user_is_local(&authorising_user) {
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} does not belong to this \
-							 homeserver",
-							authorising_user = authorising_user.as_str()
-						)));
-					}
-
-					if !self
-						.services
-						.state_cache
-						.is_joined(&authorising_user, room_id)
-						.await
-					{
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} is not in the room, they \
-							 cannot authorise the join.",
-							authorising_user = authorising_user.as_str()
-						)));
-					}
-				}
-			},
-			| Err(e) => {
-				return Err!(Request(BadJson(
-					"Membership content must have a valid JSON body with at least a valid \
-					 membership state: {e}"
-				)));
-			},
-		},
+		| StateEventType::RoomMember =>
+			self.check_client_member_content(room_id, state_key, json)
+				.await?,
 		| _ => (),
 	}
+
+	Ok(())
+}
+
+/// Validates `m.room.member` content supplied by a client.
+///
+/// Event authorization takes `join_authorised_via_users_server` and
+/// `third_party_invite` as proof that this server vetted the membership, so
+/// only the server's own join and invite handling may set them. The former is
+/// dropped for members, because clients resend it with profile changes and it
+/// has no meaning on a join -> join transition.
+#[implement(super::Service)]
+pub async fn check_client_member_content(
+	&self,
+	room_id: &RoomId,
+	state_key: &str,
+	json: &mut Raw<AnyStateEventContent>,
+) -> Result {
+	let Ok(user_id) = UserId::parse(state_key) else {
+		return Err!(Request(BadJson("Membership event has invalid or non-existent state key")));
+	};
+
+	// Inspect the raw object: a malformed value must not hide a field.
+	let mut content: slipstream::json::Object = json
+		.deserialize_as()
+		.map_err(|e| err!(Request(BadJson("Membership content must be a JSON object: {e}"))))?;
+
+	if content.contains_key("third_party_invite") {
+		return Err!(Request(Forbidden("third_party_invite cannot be set by clients")));
+	}
+
+	if content.contains_key("join_authorised_via_users_server") {
+		if !self.services.state_cache.is_joined(&user_id, room_id).await {
+			return Err!(Request(Forbidden(
+				"join_authorised_via_users_server cannot be set by clients"
+			)));
+		}
+
+		content.remove("join_authorised_via_users_server");
+		*json = Raw::from_value(&slipstream::json::Value::Object(content));
+	}
+
+	json.deserialize_as::<RoomMemberEventContent>()
+		.map_err(|e| {
+			err!(Request(BadJson(
+				"Membership content must have a valid JSON body with at least a valid \
+				 membership state: {e}"
+			)))
+		})?;
 
 	Ok(())
 }

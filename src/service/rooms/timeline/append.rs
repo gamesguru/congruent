@@ -151,6 +151,15 @@ where
 		{
 			self.services
 				.state
+				.withhold_provisional_state(
+					room_id,
+					pdu.event_id(),
+					Some(root_handle),
+					advance_current_state || crate::rooms::state::is_state_event(pdu),
+				)
+				.await?;
+			self.services
+				.state
 				.set_event_roothandle_with_nodes(
 					room_id,
 					pdu.event_id(),
@@ -549,6 +558,16 @@ where
 			.mark_pending_event(room_id, pdu.event_id());
 	}
 
+	self.services
+		.state
+		.withhold_provisional_state(
+			room_id,
+			pdu.event_id(),
+			state_root_handle.as_ref(),
+			advance_current_state || crate::rooms::state::is_state_event(pdu),
+		)
+		.await?;
+
 	// Must stay after the timeline row is inserted and its count published: this
 	// applies the membership change and wakes sync, which has to find the PDU.
 	Box::pin(self.services.state.set_event_state_with_root(
@@ -712,11 +731,7 @@ where
 			.pusher
 			.get_pushkeys(user)
 			.ready_for_each(|push_key| {
-				if let Err(e) =
-					self.services
-						.sending
-						.send_pdu_push(&pdu_id, user, push_key.to_owned())
-				{
+				if let Err(e) = self.services.sending.send_pdu_push(&pdu_id, user, push_key) {
 					warn!("Failed to queue push notification: {e}");
 				}
 			})
@@ -882,11 +897,26 @@ where
 	// their relation / thread. We need some kind of way to trigger when we receive
 	// this event, and potentially a way to rebuild the table entirely.
 
+	// The event is already stored, and a redelivery would be dropped as a
+	// duplicate before reaching this point. Failing here would skip the remaining
+	// steps without repairing the relation, so report the error and carry on.
+	let add_relation = |related_id: &EventId, related_pducount| {
+		if let Err(e) = self
+			.services
+			.pdu_metadata
+			.try_add_relation(pdu_count, related_pducount)
+		{
+			error!(
+				event_id = %pdu.event_id(),
+				%related_id,
+				"failed to store event relation: {e}"
+			);
+		}
+	};
+
 	if let Ok(content) = pdu.get_content::<ExtractRelatesToEventId>() {
 		if let Ok(related_pducount) = self.get_pdu_count(&content.relates_to.event_id).await {
-			self.services
-				.pdu_metadata
-				.add_relation(pdu_count, related_pducount);
+			add_relation(&content.relates_to.event_id, related_pducount);
 		}
 	}
 
@@ -896,9 +926,7 @@ where
 				// We need to do it again here, because replies don't have
 				// event_id as a top level field
 				if let Ok(related_pducount) = self.get_pdu_count(&in_reply_to.event_id).await {
-					self.services
-						.pdu_metadata
-						.add_relation(pdu_count, related_pducount);
+					add_relation(&in_reply_to.event_id, related_pducount);
 				}
 			},
 			| Relation::Thread(thread) => {

@@ -7,13 +7,14 @@ mod room_state;
 mod server_can;
 mod state;
 mod user_can;
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use conduwuit::{Result, Server, err};
+use rezzy::hamt::RootHandle;
 use slipstream::{
-	EventEncryptionAlgorithm, JsOption, OwnedRoomAliasId, RoomId, UserId,
+	EventEncryptionAlgorithm, JsOption, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
+	OwnedServerName, OwnedUserId, RoomId, UserId,
 	events::{
 		StateEventType,
 		room::{
@@ -24,21 +25,30 @@ use slipstream::{
 			guest_access::{GuestAccess, RoomGuestAccessEventContent},
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{JoinRule, RoomJoinRulesEventContent},
-			member::RoomMemberEventContent,
+			member::{MembershipState, RoomMemberEventContent},
 			name::RoomNameEventContent,
 			topic::RoomTopicEventContent,
 		},
 	},
 	room::RoomType,
 };
+pub use user_can::Departure;
 
 use crate::{Dep, rooms};
 
 pub struct Service {
 	services: Services,
 	msc4500_memo: Arc<conduwuit::SyncMutex<msc4500::CausalMemo>>,
-	pub encrypted_rooms_cache:
-		conduwuit::SyncRwLock<std::collections::HashSet<slipstream::OwnedRoomId>>,
+	pub encrypted_rooms_cache: conduwuit::SyncRwLock<std::collections::HashSet<OwnedRoomId>>,
+	/// What came before a membership event, which takes a while to find out if
+	/// the user has come and gone a lot.
+	membership_histories: moka::sync::Cache<OwnedEventId, Arc<[user_can::Membership]>>,
+	/// The users of other servers in the state of a room.
+	server_members:
+		moka::sync::Cache<(OwnedRoomId, RootHandle, OwnedServerName), Arc<[OwnedUserId]>>,
+	/// Whether any user of another server was joined or invited in a state.
+	server_memberships:
+		moka::sync::Cache<(OwnedRoomId, RootHandle, OwnedServerName), Option<MembershipState>>,
 }
 
 struct Services {
@@ -66,6 +76,9 @@ impl crate::Service for Service {
 			},
 			msc4500_memo: Arc::new(conduwuit::SyncMutex::default()),
 			encrypted_rooms_cache: conduwuit::SyncRwLock::new(std::collections::HashSet::new()),
+			membership_histories: moka::sync::Cache::builder().max_capacity(1024).build(),
+			server_members: moka::sync::Cache::builder().max_capacity(256).build(),
+			server_memberships: moka::sync::Cache::builder().max_capacity(4096).build(),
 		}))
 	}
 

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use conduwuit::{Result, debug, matrix::PduCount, warn};
-use futures::{StreamExt, future::try_join};
+use futures::{TryStreamExt, future::try_join};
 use sha2::{Digest, Sha256};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
 use self::data::Data;
+pub use self::data::RejectionWatch;
 use crate::{
 	Dep,
 	rooms::{self, timeline::PdusIterItem},
@@ -25,6 +26,7 @@ struct Services {
 	timeline: Dep<rooms::timeline::Service>,
 	state_accessor: Dep<rooms::state_accessor::Service>,
 	server_keys: Dep<server_keys::Service>,
+	threads: Dep<rooms::threads::Service>,
 }
 
 /// Machine-checkable classification of why an event was rejected during
@@ -151,6 +153,19 @@ impl RejectionCode {
 				| Self::PrevEventUnknownStateIdsFailed
 				| Self::StateResolutionFailedWithPrevsPresent
 		)
+	}
+
+	/// Whether this rejection reason can be reconsidered by explicitly
+	/// rechecking the event against its full authorization context.
+	///
+	/// Failed signatures, malformed events, structural auth failures and
+	/// cascading rejections cannot be resolved by re-running authorization;
+	/// those stay rejected. An auth-check failure or a rejection caused by
+	/// missing or unresolved local context may pass once the complete state
+	/// before the event and all auth-event bodies are available.
+	#[must_use]
+	pub const fn is_reauthorizable(self) -> bool {
+		self.is_retryable() || matches!(self, Self::AuthCheckFailed)
 	}
 
 	/// Build the reason string to persist: this variant's stable tag,
@@ -305,6 +320,7 @@ impl crate::Service for Service {
 				state_accessor: args
 					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
 				server_keys: args.depend::<server_keys::Service>("server_keys"),
+				threads: args.depend::<rooms::threads::Service>("rooms::threads"),
 			},
 			db: Data::new(&args),
 		}))
@@ -314,11 +330,14 @@ impl crate::Service for Service {
 }
 
 impl Service {
-	pub fn add_relation(&self, from: PduCount, to: PduCount) {
+	/// Records that `from` relates to `to`. A storage error is returned, never
+	/// dropped or turned into a panic.
+	pub fn try_add_relation(&self, from: PduCount, to: PduCount) -> Result<()> {
 		match (from, to) {
-			| (PduCount::Normal(f), PduCount::Normal(t)) => self.db.add_relation(f, t),
+			| (PduCount::Normal(f), PduCount::Normal(t)) => self.db.try_add_relation(f, t),
 			| _ => {
 				// TODO: Relations with backfilled pdus
+				Ok(())
 			},
 		}
 	}
@@ -334,13 +353,27 @@ impl Service {
 		max_depth: u8,
 		dir: Direction,
 	) -> Vec<PdusIterItem> {
-		let room_id = self.services.short.get_shortroomid(room_id);
+		self.get_relations_checked(user_id, room_id, target, from, limit, max_depth, dir)
+			.await
+			.unwrap_or_default()
+	}
 
-		let target = self.services.timeline.get_pdu_count(target);
-
-		let Ok((room_id, target)) = try_join(room_id, target).await else {
-			return Vec::new();
-		};
+	#[allow(clippy::too_many_arguments)]
+	pub async fn get_relations_checked<'a>(
+		&'a self,
+		user_id: &'a UserId,
+		room_id: &'a RoomId,
+		target: &'a EventId,
+		from: PduCount,
+		limit: usize,
+		max_depth: u8,
+		dir: Direction,
+	) -> Result<Vec<PdusIterItem>> {
+		let (room_id, target) = try_join(
+			self.services.short.get_shortroomid(room_id),
+			self.services.timeline.get_pdu_count(target),
+		)
+		.await?;
 
 		let target = match target {
 			| PduCount::Normal(c) => c,
@@ -350,9 +383,9 @@ impl Service {
 
 		let mut pdus: Vec<_> = self
 			.db
-			.get_relations(user_id, room_id, target, from, dir)
-			.collect()
-			.await;
+			.get_relations_checked(user_id, room_id, target, from, dir)
+			.try_collect()
+			.await?;
 
 		let mut stack: Vec<_> = pdus
 			.iter()
@@ -369,9 +402,9 @@ impl Service {
 
 			let relations: Vec<_> = self
 				.db
-				.get_relations(user_id, room_id, target, from, dir)
-				.collect()
-				.await;
+				.get_relations_checked(user_id, room_id, target, from, dir)
+				.try_collect()
+				.await?;
 
 			for relation in relations {
 				if stack_pdu.1 < max_depth {
@@ -385,7 +418,7 @@ impl Service {
 			}
 		}
 
-		pdus
+		Ok(pdus)
 	}
 
 	pub fn mark_as_referenced<'a, I>(&self, room_id: &RoomId, event_ids: I)
@@ -393,6 +426,13 @@ impl Service {
 		I: Iterator<Item = &'a EventId>,
 	{
 		self.db.mark_as_referenced(room_id, event_ids);
+	}
+
+	pub fn mark_as_referenced_batch<'a, I>(&self, room_id: &RoomId, event_ids: I) -> Result<()>
+	where
+		I: IntoIterator<Item = &'a EventId>,
+	{
+		self.db.mark_as_referenced_batch(room_id, event_ids)
 	}
 
 	#[inline]
@@ -528,6 +568,31 @@ impl Service {
 		self.db.unmark_event_rejected(event_id)
 	}
 
+	/// Starts recording which events are rejected, for
+	/// [`Self::clear_rejections`]. Call it before reading the rejections.
+	#[must_use]
+	pub fn watch_rejections(&self) -> RejectionWatch { self.db.watch_rejections() }
+
+	/// Clear the given rejections, leaving the rest of each verdict alone. An
+	/// event is skipped if it was judged again after the caller read it: its
+	/// rejection has another code, or `watch` saw it rejected, even for the same
+	/// reason.
+	///
+	/// Each verdict bucket commits separately. Repeating the call after a
+	/// failure finishes the job.
+	pub fn clear_rejections(
+		&self,
+		rejections: &std::collections::HashMap<OwnedEventId, u8>,
+		watch: &RejectionWatch,
+	) -> Result<()> {
+		let result = self.db.clear_rejections(rejections, watch);
+		// Also after a failure, because earlier buckets may have been committed.
+		for event_id in rejections.keys() {
+			self.services.short.leanevent_cache.invalidate(event_id);
+		}
+		result
+	}
+
 	/// Returns true if the event is not rejected. Soft-failed events ARE
 	/// accepted for auth purposes (used in federation/state-res contexts).
 	pub fn is_event_accepted(&self, event_id: &EventId) -> Result<bool> {
@@ -547,6 +612,19 @@ impl Service {
 			.db
 			.get_rejection_code(event_id)?
 			.map(|code| code.tag().to_owned()))
+	}
+
+	/// Read the event's rejection reason as a typed code.
+	pub fn get_rejection_code(&self, event_id: &EventId) -> Result<Option<RejectionCode>> {
+		self.db.get_rejection_code(event_id)
+	}
+
+	/// Restore a rejection which was cleared by a failed reauthorization attempt.
+	/// A concurrent rejection is never overwritten.
+	pub fn restore_event_rejection(&self, event_id: &EventId, code: RejectionCode) -> Result<()> {
+		self.services.short.leanevent_cache.invalidate(event_id);
+		self.db.restore_rejection_if_absent(event_id, code)?;
+		self.release_pins_if_permanent(event_id)
 	}
 
 	pub fn get_redacted_by(&self, event_id: &EventId) -> Result<Option<OwnedEventId>> {

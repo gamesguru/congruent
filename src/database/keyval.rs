@@ -5,9 +5,9 @@ use crate::{
 	de, ser,
 };
 
-pub type KeyVal<'a, K = &'a Slice, V = &'a Slice> = (Key<'a, K>, Val<'a, V>);
-pub type Key<'a, T = &'a Slice> = T;
-pub type Val<'a, T = &'a Slice> = T;
+pub type KeyVal<'a, K = Vec<Byte>, V = Vec<Byte>> = (Key<'a, K>, Val<'a, V>);
+pub type Key<'a, T = Vec<Byte>> = T;
+pub type Val<'a, T = Vec<Byte>> = T;
 
 pub type KeyBuf = KeyBuffer;
 pub type ValBuf = ValBuffer;
@@ -40,41 +40,47 @@ where
 }
 
 #[inline]
-pub(crate) fn _expect_deserialize<'a, K, V>(kv: Result<KeyVal<'a>>) -> KeyVal<'a, K, V>
+pub(crate) fn _expect_deserialize<K, V>(kv: Result<KeyVal<'static>>) -> KeyVal<'static, K, V>
 where
-	K: DbDe<'a>,
-	V: DbDe<'a>,
+	K: crate::dbkey::DbDeOwned,
+	V: crate::dbkey::DbDeOwned,
 {
 	result_deserialize(kv).expect("failed to deserialize result key/val")
 }
 
 #[inline]
-pub(crate) fn _expect_deserialize_key<'a, K>(key: Result<Key<'a>>) -> Key<'a, K>
+pub(crate) fn _expect_deserialize_key<K>(key: Result<Key<'static>>) -> Key<'static, K>
 where
-	K: DbDe<'a>,
+	K: crate::dbkey::DbDeOwned,
 {
 	result_deserialize_key(key).expect("failed to deserialize result key")
 }
 
+/// Deserializes an owned raw record. The returned key and value may not borrow
+/// from the record, so the record can be freed as soon as the item is consumed.
 #[inline]
-pub(crate) fn result_deserialize<'a, K, V>(kv: Result<KeyVal<'a>>) -> Result<KeyVal<'a, K, V>>
+pub(crate) fn result_deserialize<K, V>(
+	kv: Result<KeyVal<'static>>,
+) -> Result<KeyVal<'static, K, V>>
 where
-	K: DbDe<'a>,
-	V: DbDe<'a>,
+	K: crate::dbkey::DbDeOwned,
+	V: crate::dbkey::DbDeOwned,
 {
-	deserialize(kv?)
+	let (key, val) = kv?;
+	Ok((de::from_slice::<K>(&key)?, de::from_slice::<V>(&val)?))
 }
 
 #[inline]
-pub(crate) fn result_deserialize_key<'a, K>(key: Result<Key<'a>>) -> Result<Key<'a, K>>
+pub(crate) fn result_deserialize_key<K>(key: Result<Key<'static>>) -> Result<Key<'static, K>>
 where
-	K: DbDe<'a>,
+	K: crate::dbkey::DbDeOwned,
 {
-	deserialize_key(key?)
+	let key = key?;
+	de::from_slice::<K>(&key)
 }
 
 #[inline]
-pub fn deserialize<'a, K, V>(kv: KeyVal<'a>) -> Result<KeyVal<'a, K, V>>
+pub fn deserialize<'a, K, V>(kv: (&'a [u8], &'a [u8])) -> Result<KeyVal<'a, K, V>>
 where
 	K: DbDe<'a>,
 	V: DbDe<'a>,
@@ -83,7 +89,7 @@ where
 }
 
 #[inline]
-pub fn deserialize_key<'a, K>(key: Key<'a>) -> Result<Key<'a, K>>
+pub fn deserialize_key<'a, K>(key: &'a [u8]) -> Result<Key<'a, K>>
 where
 	K: DbDe<'a>,
 {
@@ -91,7 +97,7 @@ where
 }
 
 #[inline]
-pub fn deserialize_val<'a, V>(val: Val<'a>) -> Result<Val<'a, V>>
+pub fn deserialize_val<'a, V>(val: &'a [u8]) -> Result<Val<'a, V>>
 where
 	V: DbDe<'a>,
 {

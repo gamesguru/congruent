@@ -197,7 +197,23 @@ pub(super) async fn build_state_incremental<'a>(
 	see: https://github.com/element-hq/synapse/issues/16941
 	*/
 
-	let timeline_is_linear = timeline.pdus.is_empty() || {
+	let unfiltered_events: Vec<(OwnedEventId, Vec<OwnedEventId>, bool)> =
+		if timeline.unfiltered_events.is_empty() {
+			timeline
+				.pdus
+				.iter()
+				.map(|(_, pdu)| {
+					(
+						pdu.event_id.clone(),
+						pdu.prev_events().map(ToOwned::to_owned).collect(),
+						pdu.state_key().is_some(),
+					)
+				})
+				.collect()
+		} else {
+			timeline.unfiltered_events.clone()
+		};
+	let timeline_is_linear = unfiltered_events.is_empty() || {
 		let last_pdu_of_last_sync = services
 			.rooms
 			.timeline
@@ -211,29 +227,32 @@ pub(super) async fn build_state_incremental<'a>(
 
 		// make sure the prev_events of each pdu in the timeline refer only to the
 		// previous pdu
-		timeline
-			.pdus
+		unfiltered_events
 			.iter()
-			.try_fold(last_pdu_of_last_sync.map(|pdu| pdu.event_id), |prev_event_id, (_, pdu)| {
-				if let Ok(pdu_prev_event_id) = pdu.prev_events.iter().exactly_one() {
-					if prev_event_id
-						.as_ref()
-						.is_none_or(is_equal_to!(pdu_prev_event_id))
-					{
-						return ControlFlow::Continue(Some(pdu_prev_event_id.to_owned()));
+			.try_fold(
+				last_pdu_of_last_sync.map(|pdu| pdu.event_id),
+				|prev_event_id, (event_id, prev_events, _)| {
+					if let Ok(pdu_prev_event_id) = prev_events.iter().exactly_one() {
+						if prev_event_id
+							.as_ref()
+							.is_none_or(is_equal_to!(pdu_prev_event_id))
+						{
+							return ControlFlow::Continue(Some(event_id.clone()));
+						}
 					}
-				}
 
-				trace!(
-					"pdu {:?} has split prev_events (expected {:?}): {:?}",
-					pdu.event_id, prev_event_id, pdu.prev_events
-				);
-				ControlFlow::Break(())
-			})
+					trace!(
+						"pdu {:?} has split prev_events (expected {:?}): {:?}",
+						event_id, prev_event_id, prev_events
+					);
+					ControlFlow::Break(())
+				},
+			)
 			.is_continue()
 	};
+	let unfiltered_has_state_event = unfiltered_events.iter().any(|(_, _, is_state)| *is_state);
 
-	if timeline_is_linear && !timeline.limited {
+	if timeline_is_linear && !timeline.limited && !unfiltered_has_state_event {
 		// if there are no splits in the DAG and the timeline isn't limited, then
 		// `state` will always be empty unless lazy loading is enabled.
 

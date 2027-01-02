@@ -436,7 +436,7 @@ impl Service {
 				continue;
 			}
 
-			let Ok(mut presence) = Presence::from_json_bytes(bytes) else {
+			let Ok(mut presence) = Presence::from_json_bytes(&bytes) else {
 				continue;
 			};
 
@@ -469,7 +469,7 @@ impl Service {
 	pub fn presence_since(
 		&self,
 		since: u64,
-	) -> impl Stream<Item = (OwnedUserId, u64, &[u8])> + Send + '_ {
+	) -> impl Stream<Item = (OwnedUserId, u64, Vec<u8>)> + Send + '_ {
 		self.db.presence_since(since)
 	}
 

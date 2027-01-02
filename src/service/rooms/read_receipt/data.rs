@@ -122,7 +122,7 @@ impl Data {
 						.and_then(|idx| key.get(idx))
 						== Some(&database::SEP)
 				{
-					let receipt = decode::<ReceiptEvent>(value).ok()?;
+					let receipt = decode::<ReceiptEvent>(&value).ok()?;
 					let (event_id, types) = receipt.content.0.into_iter().next()?;
 					let users = types.get(&ReceiptType::Read)?;
 					let receipt_data = users.get(user_id)?;
@@ -400,10 +400,10 @@ impl Data {
 		first_possible_key.extend_from_slice(&(since.saturating_add(1)).to_be_bytes());
 
 		self.readreceiptid_readreceipt
-			.raw_stream_from(&first_possible_key)
+			.raw_stream_prefix_from(&prefix, &first_possible_key)
 			.ignore_err()
-			.ready_take_while(move |(key, _): &(&[u8], &[u8])| key.starts_with(&prefix))
-			.map(move |(key, value): (&[u8], &[u8])| {
+			.ready_take_while(move |(key, _): &(Vec<u8>, Vec<u8>)| key.starts_with(&prefix))
+			.map(move |(key, value): (Vec<u8>, Vec<u8>)| {
 				// Parse count and user_id from the key
 				let room_id_bytes = room_id.as_bytes();
 				// Key structure: room_id + SEP + count (8 bytes) + SEP + user_id
@@ -425,7 +425,7 @@ impl Data {
 				let user_id = OwnedUserId::parse(user_id_str)
 					.map_err(|_| conduwuit::Error::bad_database("Invalid user ID"))?;
 
-				let mut json: CanonicalJsonObject = database::from_json_slice(value)?;
+				let mut json: CanonicalJsonObject = database::from_json_slice(&value)?;
 				json.remove("room_id");
 				json.insert(
 					"type".into(),

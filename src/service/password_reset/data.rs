@@ -105,7 +105,7 @@ impl Data {
 		user: &UserId,
 	) -> Option<(String, ResetTokenInfo)> {
 		self.passwordresettoken_info
-			.stream::<'_, String, ResetTokenInfo>()
+			.stream::<String, ResetTokenInfo>()
 			.expect_ok()
 			.ready_find(|(_, info)| info.user == user)
 			.await

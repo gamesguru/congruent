@@ -41,9 +41,15 @@ where
 		}
 
 		let pdu = (self.fetch_pdu)(&event_id)?;
+		// The result is cached, so it must not depend on which auth events happen
+		// to be available now.
 		let power_level = sender_power_level_from_auth(self.version, &pdu, |auth_event_id| {
-			(self.fetch_pdu)(auth_event_id)
-		});
+			let auth_pdu = (self.fetch_pdu)(auth_event_id);
+			if auth_pdu.is_none() {
+				debug!(%event_id, %auth_event_id, "Auth event is unavailable for state resolution");
+			}
+			auth_pdu
+		})?;
 		let lean = Arc::new(pdu_to_lean(&pdu, power_level));
 
 		self.global_cache.insert(event_id, lean.clone());
@@ -333,25 +339,15 @@ where
 		fetch_pdu,
 	};
 
-	let resolved_lean = if version.is_v2_1_plus() {
-		// V2.1+ subgraph computation needs full auth chain visibility.
-		// Build event context by BFS-walking auth chains from all fork state events.
-		let ctx = collect_auth_context(
-			lean_state_sets.iter().flat_map(|ss| ss.values().cloned()),
-			|eid| {
-				<_ as rezzy::basespec::rezzy_types::EventProvider<
-				String, rezzy::JsonValue,
-			>>::get_event(&provider, eid).cloned()
-			},
+	let resolved_lean = resolve_complete(room_version, version, &lean_state_sets, |eid| {
+		<_ as rezzy::basespec::rezzy_types::EventProvider<String, rezzy::JsonValue>>::get_event(
+			&provider, eid,
 		)
-		.inspect_err(|error| {
-			warn!(%room_id, %error, "State resolution requires a complete auth context");
-		})?;
-		rezzy::resolve::multi::resolve_state_maps(&lean_state_sets, &ctx, version)
-	} else {
-		// V2 and below: lazy BFS is sufficient.
-		resolve_lazy(room_version, version, &lean_state_sets, &provider)
-	};
+		.cloned()
+	})
+	.inspect_err(|error| {
+		warn!(%room_id, %error, "State resolution requires a complete auth context");
+	})?;
 
 	// Convert back to Ruma StateMap
 	let mut resolved = StateMap::new();
@@ -364,6 +360,46 @@ where
 	}
 
 	Ok(resolved)
+}
+
+/// Resolve state after loading everything the resolver will read. Rezzy panics
+/// if an event it needs is missing, or for some events silently resolves without
+/// it, so a gap has to be found before it runs.
+fn resolve_complete<F>(
+	room_version: &RoomVersionId,
+	version: rezzy::StateResVersion,
+	state_sets: &[rezzy::SharedState<String>],
+	fetch: F,
+) -> Result<rezzy::SharedState<String>>
+where
+	F: FnMut(&String) -> Option<rezzy::LeanEvent<String, rezzy::JsonValue>>,
+{
+	if let Some((first, others)) = state_sets.split_first()
+		&& others.iter().all(|state| state == first)
+	{
+		return Ok(first.clone());
+	}
+
+	let starting: Vec<String> = if version == rezzy::StateResVersion::V1 {
+		// V1 has no auth difference, so it never reads the unconflicted state.
+		rezzy::resolve::multi::partition_state_maps(
+			state_sets.iter().map(|state| state.iter()),
+			state_sets.len(),
+		)
+		.1
+	} else {
+		state_sets
+			.iter()
+			.flat_map(|state| state.values().cloned())
+			.collect()
+	};
+	let context = collect_auth_context(starting, fetch)?;
+
+	Ok(if version.is_v2_1_plus() {
+		rezzy::resolve::multi::resolve_state_maps(state_sets, &context, version)
+	} else {
+		resolve_lazy(room_version, version, state_sets, &context)
+	})
 }
 
 /// Resolve V2-and-below state. Rezzy's stable rules reject every event of an
@@ -390,7 +426,8 @@ fn resolve_lazy(
 	}
 }
 
-// Shared by the V2.1+ production path and its missing-ancestry regressions.
+// The given events and their complete auth chains, or an error naming an event
+// that cannot be fetched.
 fn collect_auth_context<I, F>(
 	starting: I,
 	mut fetch: F,
@@ -417,16 +454,18 @@ where
 	Ok(context)
 }
 
+/// The power level of an event's sender according to its auth events, or `None`
+/// if one that may decide it cannot be fetched.
 fn sender_power_level_from_auth<F>(
 	version: rezzy::StateResVersion,
 	pdu: &conduwuit_core::PduEvent,
 	mut fetch_auth: F,
-) -> i64
+) -> Option<i64>
 where
 	F: FnMut(&OwnedEventId) -> Option<conduwuit_core::PduEvent>,
 {
 	if pdu.kind == slipstream::events::TimelineEventType::RoomCreate {
-		return i64::MAX;
+		return Some(i64::MAX);
 	}
 
 	// Room version 12+ ("explicitly privilege room creators", see
@@ -449,9 +488,7 @@ where
 			break;
 		}
 
-		let Some(auth_pdu) = fetch_auth(auth_event_id) else {
-			continue;
-		};
+		let auth_pdu = fetch_auth(auth_event_id)?;
 
 		if auth_pdu.kind == slipstream::events::TimelineEventType::RoomCreate
 			&& auth_pdu.state_key.as_deref() == Some("")
@@ -488,7 +525,7 @@ where
 	}
 
 	let Some(create_pdu) = create_pdu.as_ref() else {
-		return pl_level.unwrap_or(0);
+		return Some(pl_level.unwrap_or(0));
 	};
 
 	if explicitly_privilege_room_creators {
@@ -508,14 +545,14 @@ where
 			});
 
 		if is_v12_creator {
-			return i64::MAX;
+			return Some(i64::MAX);
 		}
 
-		return pl_level.unwrap_or(0);
+		return Some(pl_level.unwrap_or(0));
 	}
 
-	if let Some(level) = pl_level {
-		return level;
+	if pl_level.is_some() {
+		return pl_level;
 	}
 
 	// Pre-v12 fallback: with no power-levels event found in the auth chain,
@@ -533,7 +570,7 @@ where
 					.is_some_and(|creator| creator == &pdu.sender)
 			});
 
-	if is_pre_v12_creator { 100 } else { 0 }
+	Some(if is_pre_v12_creator { 100 } else { 0 })
 }
 
 fn pdu_to_lean(
@@ -587,6 +624,79 @@ mod auth_context_tests {
 			assert_eq!(topic.map(String::as_str), Some(forked_room::WINNER), "version {id}");
 			assert_eq!(resolved.len(), 4, "version {id}");
 		}
+	}
+
+	/// The resolver panics on most of these, and resolves without the others.
+	#[test]
+	fn a_missing_event_fails_resolution_in_every_room_version() {
+		use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
+
+		for id in ["1", "6", "10", "org.matrix.msc3389.10", "12"] {
+			let version = RoomVersionId::try_from(id).unwrap();
+			let resolver = to_state_res_version(&version);
+			let events = forked_room::events(id);
+			let states = forked_room::states(&events);
+			let resolve = |missing: &str| {
+				resolve_complete(&version, resolver, &states, |id| {
+					(id != missing).then(|| events.get(id).cloned()).flatten()
+				})
+			};
+			resolve("").unwrap();
+			for missing in ["create", "join", "power", "topic_a", "topic_b"] {
+				let missing = format!("${missing}:example.org");
+				let error = resolve(&missing).map(|_| ()).unwrap_err().to_string();
+				assert!(error.contains(&missing), "version {id}: {error}");
+			}
+		}
+	}
+
+	/// States which agree need no events at all.
+	#[test]
+	fn identical_states_resolve_without_events() {
+		use crate::rooms::auth_adapter::{forked_room, to_state_res_version};
+
+		let version = RoomVersionId::V10;
+		let state = forked_room::states(&forked_room::events("10")).remove(0);
+		let resolved = resolve_complete(
+			&version,
+			to_state_res_version(&version),
+			&[state.clone(), state.clone()],
+			|_| None,
+		)
+		.unwrap();
+		assert_eq!(resolved, state);
+	}
+
+	/// A sender's power is not guessed from an incomplete set of auth events.
+	#[test]
+	fn power_level_is_unknown_while_an_auth_event_is_missing() {
+		let pdu = |id: &str, kind: &str, content: &str, auth: &str| {
+			let event_id = OwnedEventId::parse(format!("${id}:example.org")).unwrap();
+			let json = slipstream::codec::from_str(&format!(
+				r#"{{"room_id":"!r:example.org","sender":"@alice:example.org","type":"{kind}",
+				"state_key":"","content":{content},"origin_server_ts":1,"depth":1,
+				"prev_events":[],"auth_events":[{auth}],"hashes":{{"sha256":""}},
+				"signatures":{{}}}}"#
+			))
+			.unwrap();
+			conduwuit_core::PduEvent::from_id_val(&event_id, json, None).unwrap()
+		};
+		let create = pdu("create", "m.room.create", r#"{"creator":"@alice:example.org"}"#, "");
+		let power =
+			pdu("power", "m.room.power_levels", r#"{"users":{"@alice:example.org":50}}"#, "");
+		let topic =
+			pdu("topic", "m.room.topic", "{}", r#""$create:example.org","$power:example.org""#);
+		let level = |known: &[&conduwuit_core::PduEvent]| {
+			sender_power_level_from_auth(rezzy::StateResVersion::V2, &topic, |id| {
+				known
+					.iter()
+					.find(|event| event.event_id == *id)
+					.map(|event| (*event).clone())
+			})
+		};
+		assert_eq!(level(&[&create, &power]), Some(50));
+		// Without the power levels, the creator would seem to have 100.
+		assert_eq!(level(&[&create]), None);
 	}
 
 	#[test]

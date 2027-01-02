@@ -334,7 +334,7 @@ impl Drop for TempDbGuard {
 }
 
 async fn setup_test_services(prefix: &str) -> (TempDbGuard, std::sync::Arc<service::Services>) {
-	let _ = rustls::crypto::ring::default_provider().install_default();
+	let _ = conduwuit::tls::ring_provider().install_default();
 
 	let serial = TEST_SERIAL
 		.get_or_init(|| std::sync::Arc::new(async_lock::Mutex::new(())))

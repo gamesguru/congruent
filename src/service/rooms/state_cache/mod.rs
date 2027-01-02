@@ -333,6 +333,11 @@ pub fn room_members<'a>(
 /// Invalidate user visibility cache for all users in the room.
 #[implement(Service)]
 pub async fn invalidate_user_visibility(&self, user_id: &UserId, room_id: &RoomId) {
+	// During migration and reconciliation these caches are cold; avoid scanning
+	// the room's full member list to invalidate entries that do not exist.
+	if self.user_visibility_cache.entry_count() == 0 {
+		return;
+	}
 	self.room_members(room_id)
 		.ready_for_each(|other_user| {
 			let key = if user_id < &other_user {
@@ -348,6 +353,10 @@ pub async fn invalidate_user_visibility(&self, user_id: &UserId, room_id: &RoomI
 /// Invalidate server visibility cache for the user and all servers in the room.
 #[implement(Service)]
 pub async fn invalidate_server_visibility(&self, user_id: &UserId, room_id: &RoomId) {
+	// See `invalidate_user_visibility`.
+	if self.server_visibility_cache.entry_count() == 0 {
+		return;
+	}
 	self.room_servers(room_id)
 		.ready_for_each(|server| {
 			self.server_visibility_cache
@@ -484,7 +493,7 @@ pub fn rooms_invited<'a>(
 	&'a self,
 	user_id: &'a UserId,
 ) -> impl Stream<Item = StrippedStateEventItem> + Send + 'a {
-	type KeyVal<'a> = (Key<'a>, &'a [u8]);
+	type KeyVal<'a> = (Key<'a>, Vec<u8>);
 	type Key<'a> = (OwnedUserId, OwnedRoomId);
 
 	let prefix = (user_id, Interfix);
@@ -493,7 +502,7 @@ pub fn rooms_invited<'a>(
 		.stream_prefix(&prefix)
 		.ignore_err()
 		.map(|((_, room_id), state): KeyVal<'_>| (room_id, state))
-		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(state)?)))
+		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(&state)?)))
 		.ignore_err()
 }
 
@@ -504,7 +513,7 @@ pub fn rooms_knocked<'a>(
 	user_id: &'a UserId,
 ) -> impl Stream<Item = StrippedStateEventItem> + Send + 'a {
 	// TODO: other places we depend on shorteventid but might not update it?
-	type KeyVal<'a> = (Key<'a>, &'a [u8]);
+	type KeyVal<'a> = (Key<'a>, Vec<u8>);
 	type Key<'a> = (OwnedUserId, OwnedRoomId);
 
 	let prefix = (user_id, Interfix);
@@ -513,7 +522,7 @@ pub fn rooms_knocked<'a>(
 		.stream_prefix(&prefix)
 		.ignore_err()
 		.map(|((_, room_id), state): KeyVal<'_>| (room_id, state))
-		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(state)?)))
+		.map(|(room_id, state)| Ok((room_id, database::from_json_slice(&state)?)))
 		.inspect(|res| {
 			if let Err(e) = res {
 				conduwuit::warn!("rooms_knocked deserialize error: {e}");

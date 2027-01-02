@@ -8,6 +8,8 @@ pub(super) mod capabilities;
 pub(super) mod context;
 pub(super) mod dehydrated_device;
 pub(super) mod delayed_events;
+#[cfg(test)]
+mod departed_tests;
 pub(super) mod device;
 pub(super) mod directory;
 pub(super) mod filter;
@@ -33,6 +35,8 @@ pub(super) mod state;
 pub(super) mod synapse_admin;
 pub(super) mod sync;
 pub(super) mod tag;
+#[cfg(test)]
+pub(crate) mod test_utils;
 pub(super) mod thirdparty;
 pub(super) mod threads;
 pub(super) mod to_device;

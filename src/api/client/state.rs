@@ -1,23 +1,25 @@
 #[cfg(test)]
 mod tests;
 use conduwuit::{
-	Err, Result, RoomVersion, err, info,
+	Err, Pdu, Result, RoomVersion, err, info,
 	matrix::{Event, pdu::PduBuilder},
 	utils::BoolExt,
 };
-use conduwuit_service::{Services, rooms::state::root_handle_fingerprint};
+use conduwuit_service::{
+	Services,
+	rooms::{state::root_handle_fingerprint, state_accessor::Departure},
+};
 use futures::{FutureExt, TryStreamExt};
 use slipstream::{
 	MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
 	api::client::state::{get_state_events, get_state_events_for_key, send_state_event},
 	events::{
-		AnyStateEventContent, StateEventType,
+		AnyStateEvent, AnyStateEventContent, StateEventType,
 		room::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			create::RoomCreateEventContent,
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{JoinRule, RoomJoinRulesEventContent},
-			member::{MembershipState, RoomMemberEventContent},
 			server_acl::RoomServerAclEventContent,
 		},
 	},
@@ -138,16 +140,12 @@ pub(crate) async fn get_state_events_route(
 	}
 
 	// For departed users, serve state frozen at the point they left
-	let leave_root = if !is_joined {
-		let root = leave_roothandle(&services, sender_user, room_id).await;
-		info!(
-			target: "membership_debug",
-			"/state: departed user {sender_user} in {room_id}, leave_root={:?}",
-			root.as_ref().map(root_handle_fingerprint)
-		);
-		root
-	} else {
+	let leave_root = if is_joined {
 		None
+	} else {
+		departed_state(&services, sender_user, room_id)
+			.await?
+			.map(|(root, _)| root)
 	};
 
 	let room_state: Vec<_> = if let Some(root) = leave_root {
@@ -204,26 +202,25 @@ pub(crate) async fn get_state_events_for_key_route(
 	}
 
 	// For departed users, look up state from the snapshot at departure
-	let event = if !is_joined {
-		if let Some(root) = leave_roothandle(&services, sender_user, room_id).await {
-			info!(
-				target: "membership_debug",
-				"/state/{}: departed user {sender_user} in {room_id}, using leave_root={:?}",
-				body.event_type,
-				Some(root_handle_fingerprint(&root))
-			);
-			services
-				.rooms
-				.state_accessor
-				.state_get_in_room_hamt(room_id, &root, &body.event_type, &body.state_key)
-				.await
-		} else {
-			services
-				.rooms
-				.state_accessor
-				.room_state_get(room_id, &body.event_type, &body.state_key)
-				.await
-		}
+	let leave_root = if is_joined {
+		None
+	} else {
+		departed_state(&services, sender_user, room_id)
+			.await
+			.map_err(|_| {
+				err!(Request(NotFound(debug_warn!(
+					"You don't have permission to view the room state."
+				))))
+			})?
+			.map(|(root, _)| root)
+	};
+
+	let event = if let Some(root) = leave_root {
+		services
+			.rooms
+			.state_accessor
+			.state_get_in_room_hamt(room_id, &root, &body.event_type, &body.state_key)
+			.await
 	} else {
 		services
 			.rooms
@@ -251,16 +248,9 @@ pub(crate) async fn get_state_events_for_key_route(
 				.expect("Failed to represent Event content as JsonValue")
 		}),
 		event: event_format.then(|| {
-			let mut object = slipstream::ObjectBuilder::new();
-			object.field("content", &event.content());
-			object.field("event_id", &event.event_id());
-			object.field("origin_server_ts", &event.origin_server_ts());
-			object.field("room_id", &event.room_id_or_hash());
-			object.field("sender", &event.sender());
-			object.field("state_key", &event.state_key());
-			object.field("type", &event.kind());
-			object.field("unsigned", &event.unsigned());
-			object.finish()
+			let event: Raw<AnyStateEvent> = event.to_format();
+			slipstream::codec::from_str(event.get())
+				.expect("Failed to represent Event as JsonValue")
 		}),
 	})
 }
@@ -283,28 +273,42 @@ pub(crate) async fn get_state_events_for_empty_key_route(
 		.map_err(Into::into)
 }
 
-/// Get the shortstatehash for the state snapshot at the point when a user
-/// departed (left/banned) from a room. Returns None if the leave event
-/// can't be found or has no associated state snapshot.
-async fn leave_roothandle(
+/// The state of a room which a user who is not joined to it may read.
+///
+/// This is the state from just before they last left, along with the event which
+/// ended their membership. `None` stands for the current state, for users who
+/// have no such point in time but are allowed to see it regardless.
+pub(crate) async fn departed_state(
 	services: &Services,
 	user_id: &UserId,
 	room_id: &RoomId,
-) -> Option<rezzy::hamt::RootHandle> {
-	let leave_pdu = services
-		.rooms
-		.state_cache
-		.left_state(user_id, room_id)
-		.await
-		.ok()
-		.flatten()?;
+) -> Result<Option<(rezzy::hamt::RootHandle, Pdu)>> {
+	let state_accessor = &services.rooms.state_accessor;
 
-	services
-		.rooms
-		.state_accessor
-		.pdu_roothandle_before_event(leave_pdu.event_id())
+	if let Some(Departure { departed, .. }) =
+		state_accessor.last_departure(user_id, room_id).await
+	{
+		if let Ok(root) = state_accessor
+			.pdu_roothandle_before_event(departed.event_id())
+			.await
+		{
+			info!(
+				target: "membership_debug",
+				"departed user {user_id} in {room_id}, leave_root={:?}",
+				root_handle_fingerprint(&root)
+			);
+			return Ok(Some((root, departed)));
+		}
+	}
+
+	if state_accessor
+		.user_can_see_state_events(user_id, room_id)
 		.await
-		.ok()
+	{
+		return Ok(None);
+	}
+
+	Err!(Request(Forbidden("You don't have permission to view the room state.")))
 }
 
 async fn send_state_event_for_key_helper(
@@ -509,110 +513,12 @@ async fn allowed_to_send_state_event(
 				},
 			}
 		},
-		| StateEventType::RoomMember => {
-			// Try strict deserialization first; if it fails due to an invalid
-			// join_authorised_via_users_server value (e.g. "unused"), strip
-			// the field and retry — the spec says servers should ignore this
-			// field on join->join transitions.
-			let membership_result = json.deserialize_as::<RoomMemberEventContent>();
-			let mut membership_content = match membership_result {
-				| Ok(content) => content,
-				| Err(e) => {
-					let is_join_to_join = match UserId::parse(state_key) {
-						| Ok(uid) => services.rooms.state_cache.is_joined(&uid, room_id).await,
-						| Err(_) => false,
-					};
-
-					info!(
-						%room_id,
-						state_key,
-						is_join_to_join,
-						"membership PUT: strict parse failed ({e})"
-					);
-					if !is_join_to_join {
-						return Err!(Request(BadJson(
-							"Membership content must have a valid JSON body with at least a \
-							 valid membership state: {e}"
-						)));
-					}
-
-					// Attempt lenient parse: strip the offending field and retry
-					let mut raw_value: slipstream::json::Value =
-						slipstream::codec::from_str(json.get()).map_err(|err| {
-							err!(Request(BadJson(
-								"Membership content must have a valid JSON body with at least a \
-								 valid membership state: {err}"
-							)))
-						})?;
-
-					if let Some(obj) = raw_value.as_object_mut() {
-						obj.remove("join_authorised_via_users_server");
-					}
-
-					let content =
-						slipstream::codec::from_value::<RoomMemberEventContent>(&raw_value)
-							.map_err(|err| {
-								err!(Request(BadJson(
-									"Membership content must have a valid JSON body with at \
-									 least a valid membership state: {err}"
-								)))
-							})?;
-
-					*json = Raw::<AnyStateEventContent>::from_value(&raw_value);
-					content
-				},
-			};
-
-			{
-				let Ok(state_key) = UserId::parse(state_key) else {
-					return Err!(Request(BadJson(
-						"Membership event has invalid or non-existent state key"
-					)));
-				};
-
-				if let Some(authorising_user) =
-					membership_content.join_authorized_via_users_server
-				{
-					// join_authorized_via_users_server must be thrown away, if user is already a
-					// member of the room.
-					if services
-						.rooms
-						.state_cache
-						.is_joined(&state_key, room_id)
-						.await
-					{
-						membership_content.join_authorized_via_users_server = None;
-						*json = Raw::<AnyStateEventContent>::from_value(&membership_content);
-						return Ok(());
-					}
-
-					if membership_content.membership != MembershipState::Join {
-						return Err!(Request(BadJson(
-							"join_authorised_via_users_server is only for member joins"
-						)));
-					}
-
-					if !services.globals.user_is_local(&authorising_user) {
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} does not belong to this \
-							 homeserver"
-						)));
-					}
-
-					if !services
-						.rooms
-						.state_cache
-						.is_joined(&authorising_user, room_id)
-						.await
-					{
-						return Err!(Request(InvalidParam(
-							"Authorising user {authorising_user} is not in the room, they \
-							 cannot authorise the join."
-						)));
-					}
-				}
-			}
-		},
+		| StateEventType::RoomMember =>
+			services
+				.rooms
+				.timeline
+				.check_client_member_content(room_id, state_key, json)
+				.await?,
 		| StateEventType::RoomPowerLevels => {
 			// In v12 rooms, creators must not appear in the power levels users map
 			let room_create = services

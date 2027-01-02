@@ -270,6 +270,37 @@ pub enum YoloCommand {
 		room_id: OwnedRoomId,
 	},
 
+	/// Read-only audit of per-event historical state associations.
+	///
+	/// Replays state from each timeline event's predecessors and compares it
+	/// with the stored per-event root. Reports verified matches, confirmed
+	/// mismatches, missing roots, and events with incomplete predecessor
+	/// history. Does not change room data.
+	AuditState {
+		/// The room ID.
+		room_id: OwnedRoomId,
+
+		/// List sample event IDs for non-matching categories.
+		#[arg(short, long)]
+		verbose: bool,
+	},
+
+	/// Repair verified per-event historical state association mismatches.
+	///
+	/// Replays authorized state from each event's predecessors under the room
+	/// state lock. Verified mismatches are replaced with replay-derived roots;
+	/// unauthorized or unverifiable associations are quarantined and fail
+	/// closed without clearing rejection flags. The pass is resumable and
+	/// idempotent.
+	RepairState {
+		/// The room ID.
+		room_id: OwnedRoomId,
+
+		/// List sample event IDs for quarantined and non-matching categories.
+		#[arg(short, long)]
+		verbose: bool,
+	},
+
 	/// Purge a PDU from the timeline (removes from both timeline and outlier
 	/// tables).
 	///

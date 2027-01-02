@@ -912,6 +912,25 @@ pub fn mark_as_once_joined(&self, user_id: &UserId, room_id: &RoomId) {
 }
 
 #[implement(super::Service)]
+pub fn mark_as_once_joined_batch(
+	&self,
+	room_id: &RoomId,
+	user_ids: &[OwnedUserId],
+) -> Result<()> {
+	let mut batch = Batch::new();
+	for user_id in user_ids {
+		let key = serialize_key((user_id, room_id)).expect("failed to serialize once-joined key");
+		self.db
+			.roomuseroncejoinedids
+			.batch_put(&mut batch, &key, []);
+	}
+	if !user_ids.is_empty() {
+		self.db.roomuseroncejoinedids.try_apply_batch(batch)?;
+	}
+	Ok(())
+}
+
+#[implement(super::Service)]
 pub async fn mark_as_invited(
 	&self,
 	user_id: &UserId,

@@ -22,16 +22,23 @@ pub(crate) async fn get_event_relationships_route(
 ) -> Result<event_relationships::unstable::Response> {
 	let origin = body.origin();
 
-	if let Some(room_id) = &body.room_id {
-		AccessCheck {
-			services: &services,
-			origin,
-			room_id,
-			event_id: None,
-		}
-		.check()
-		.await?;
+	// The room which counts is that of the event, not the one which is named.
+	let room_id = services
+		.rooms
+		.timeline
+		.get_pdu(&body.event_id)
+		.ok()
+		.as_ref()
+		.and_then(Event::room_id_or_hash)
+		.ok_or_else(|| err!(Request(NotFound("Event not found."))))?;
+	AccessCheck {
+		services: &services,
+		origin,
+		room_id: &room_id,
+		event_id: None,
 	}
+	.check()
+	.await?;
 
 	let params = Params::defaulted(msc2836::DefaultedParams {
 		event_id: body.event_id.clone(),

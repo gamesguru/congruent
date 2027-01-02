@@ -1,7 +1,7 @@
 use std::{error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use conduwuit_core::{JoinSet, Result, Server, SmolIo, debug, err, info, warn};
+use conduwuit_core::{JoinSet, Result, Server, SmolIo, debug, err, info, tls::ring_provider, warn};
 use futures::{FutureExt, future::Either};
 use futures_rustls::{TlsAcceptor, rustls::ServerConfig};
 use http::{Request, Response};
@@ -32,7 +32,9 @@ async fn load_tls_config(certs_path: &str, key_path: &str) -> Result<Arc<ServerC
 		.map_err(|e| err!(Config("tls.key", "Failed to parse private key: {e}")))?
 		.ok_or_else(|| err!(Config("tls.key", "No private key found in key file")))?;
 
-	let config = ServerConfig::builder()
+	let config = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+		.with_safe_default_protocol_versions()
+		.map_err(|e| err!(Config("tls", "Failed to configure TLS: {e}")))?
 		.with_no_client_auth()
 		.with_single_cert(certificates, key)
 		.map_err(|e| err!(Config("tls", "Failed to configure TLS: {e}")))?;

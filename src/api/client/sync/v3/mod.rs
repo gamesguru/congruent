@@ -1322,7 +1322,7 @@ async fn process_presence_updates(
 		.filter_map(|(user_id, _, presence_bytes)| async move {
 			services
 				.presence
-				.from_json_bytes_to_event(presence_bytes, &user_id)
+				.from_json_bytes_to_event(&presence_bytes, &user_id)
 				.map_ok(|event| (user_id.clone(), event))
 				.ok()
 				.await

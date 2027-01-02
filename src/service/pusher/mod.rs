@@ -183,13 +183,13 @@ impl Service {
 	pub fn get_pushkeys<'a>(
 		&'a self,
 		sender: &'a UserId,
-	) -> impl Stream<Item = &'a str> + Send + 'a {
+	) -> impl Stream<Item = String> + Send + 'a {
 		let prefix = (sender, Interfix);
 		self.db
 			.senderkey_pusher
 			.keys_prefix(&prefix)
 			.ignore_err()
-			.map(|(_, pushkey): (Ignore, &str)| pushkey)
+			.map(|(_, pushkey): (Ignore, String)| pushkey)
 	}
 
 	pub async fn send_request<T>(&self, dest: &str, request: T) -> Result<T::IncomingResponse>

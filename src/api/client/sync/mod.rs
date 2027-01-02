@@ -7,13 +7,16 @@ use conduwuit::{
 	Event, PduCount, Result, debug_warn, info,
 	matrix::pdu::PduEvent,
 	result::LogErr,
-	utils::stream::{BroadbandExt, ReadyExt, TryIgnore, WidebandExt},
+	utils::{
+		IterStream,
+		stream::{BroadbandExt, ReadyExt, TryIgnore, WidebandExt},
+	},
 	warn,
 };
 use conduwuit_service::Services;
 use futures::{StreamExt, TryStreamExt};
 use slipstream::{
-	OwnedUserId, RoomId, UserId,
+	OwnedEventId, OwnedUserId, RoomId, UserId,
 	events::TimelineEventType::{
 		self, Beacon, CallInvite, PollStart, RoomEncrypted, RoomMessage, Sticker,
 	},
@@ -32,6 +35,9 @@ pub(crate) struct TimelinePdus {
 	pub pdus: VecDeque<(PduCount, PduEvent)>,
 	pub prev_batch: Option<PduCount>,
 	pub limited: bool,
+	/// (event_id, prev_events, is_state_event) from the unfiltered timeline
+	/// window, preserving DAG shape before per-user visibility filtering.
+	pub(crate) unfiltered_events: Vec<(OwnedEventId, Vec<OwnedEventId>, bool)>,
 }
 
 impl TimelinePdus {
@@ -68,22 +74,11 @@ async fn load_timeline(
 		room_id, sender_user, starting_count, ending_count, limit
 	);
 
-	// `fetch_limit` items are drained via `.take(fetch_limit)` below, then one
-	// more is peeked via `.next()` to determine `limited` when we did not already
-	// exceed `limit`. That peek only ever matters when `ready_fold` collected
-	// fewer than `fetch_limit` items -- i.e. the upstream stream is already
-	// exhausted -- so it can never actually observe a further item regardless
-	// of how far upstream is bounded; whenever a further item *does* exist,
-	// `ready_fold`'s own `.take(fetch_limit)` already fills `pdus` to
-	// `fetch_limit` (> `limit`), which short-circuits `.next()` away before it
-	// runs. Bounding the upstream to `fetch_limit` (not `fetch_limit + 1`)
-	// keeps `wide_then`'s eager `.buffered(width)` prefetch from doing a whole
-	// extra item's worth of enrichment work (add_membership_to_unsigned +
-	// add_bundled_aggregations_to_pdu) that would just be discarded unused.
+	// Bound the raw scan even when most of the room's history is invisible.
+	// The extra event determines whether the window was truncated.
 	let fetch_limit = limit.saturating_add(1);
-	let stream_limit = fetch_limit;
 
-	let mut pdu_stream = match starting_count {
+	let pdu_stream = match starting_count {
 		| Some(starting_count) => {
 			// for incremental sync, stream from the DB all PDUs which were sent after
 			// `starting_count` but before `ending_count`, including `ending_count` but
@@ -112,31 +107,7 @@ async fn load_timeline(
 				.ready_take_while(move |&(pducount, _)| {
 					is_expanded_timeline || pducount > starting_count
 				})
-				// Bound *before* wide_then: wide_then's concurrent `.buffered(width)`
-				// (width defaults to 32, see `automatic_width`) eagerly pulls and starts
-				// up to `width` upstream items to fill its concurrency window before
-				// yielding anything, regardless of how many the caller actually wants.
-				// Left unbounded here, every sync poll for every room ran up to 32
-				// concurrent add_membership_to_unsigned + add_bundled_aggregations_to_pdu
-				// DB lookups even for a `limit=3` request, discarding all but a handful
-				// of the results.
-				.take(stream_limit)
-				.map(move |mut pdu| {
-					pdu.1.set_unsigned(Some(sender_user));
-					pdu
-				})
-				.wide_then(move |mut pdu| async move {
-					add_membership_to_unsigned(services, sender_user, &mut pdu.1).await;
-					if let Err(e) = services
-						.rooms
-						.pdu_metadata
-						.add_bundled_aggregations_to_pdu(sender_user, &mut pdu.1)
-						.await
-					{
-						debug_warn!("Failed to add bundled aggregations: {e}");
-					}
-					pdu
-				})
+				.take(fetch_limit)
 				.boxed()
 		},
 		| None => {
@@ -151,24 +122,7 @@ async fn load_timeline(
 				)
 				.inspect_err(|e| warn!("sync initial timeline pdus_rev error for {room_id}: {e}"))
 				.ignore_err()
-				// See the comment on the incremental-sync branch above -- same reasoning.
-				.take(stream_limit)
-				.map(move |mut pdu| {
-					pdu.1.set_unsigned(Some(sender_user));
-					pdu
-				})
-				.wide_then(move |mut pdu| async move {
-					add_membership_to_unsigned(services, sender_user, &mut pdu.1).await;
-					if let Err(e) = services
-						.rooms
-						.pdu_metadata
-						.add_bundled_aggregations_to_pdu(sender_user, &mut pdu.1)
-						.await
-					{
-						debug_warn!("Failed to add bundled aggregations: {e}");
-					}
-					pdu
-				})
+				.take(fetch_limit)
 				.boxed()
 		},
 	};
@@ -177,8 +131,6 @@ async fn load_timeline(
 	//    limits without shifting the window.
 	// 2. Stream layout into a temporary sequence container
 	let mut pdus = pdu_stream
-		.by_ref()
-		.take(fetch_limit)
 		.ready_fold(VecDeque::with_capacity(fetch_limit), |mut pdus, item| {
 			pdus.push_front(item);
 			pdus
@@ -186,7 +138,7 @@ async fn load_timeline(
 		.await;
 
 	// 3. Establish initial constraint boundaries using lookahead markers
-	let mut limited = pdus.len() > limit || pdu_stream.next().await.is_some();
+	let mut limited = pdus.len() > limit;
 
 	// If we didn't hit the limit, check if there is a topological gap.
 	// A topological gap exists if the oldest returned event references a
@@ -240,6 +192,19 @@ async fn load_timeline(
 		let drop_count = pdus.len().saturating_sub(limit);
 		pdus.drain(0..drop_count);
 	}
+
+	// Preserve the unfiltered window's DAG shape and state-event presence for
+	// incremental state computation before visibility filtering can empty it.
+	let unfiltered_events = pdus
+		.iter()
+		.map(|(_, pdu)| {
+			(
+				pdu.event_id.clone(),
+				pdu.prev_events().map(ToOwned::to_owned).collect(),
+				pdu.state_key().is_some(),
+			)
+		})
+		.collect();
 
 	// 6. Execute hotfix branch's Topo Sort for correct DAG traversal ordering
 	//
@@ -315,6 +280,31 @@ async fn load_timeline(
 		}
 	}
 
+	// Decide gaps on the original window, even if visibility hides every PDU.
+	pdus = pdus
+		.into_iter()
+		.stream()
+		.wide_filter_map(|(count, mut pdu)| async move {
+			if !is_visible(services, sender_user, room_id, &pdu).await {
+				return None;
+			}
+
+			pdu.set_unsigned(Some(sender_user));
+			add_membership_to_unsigned(services, sender_user, &mut pdu).await;
+			if let Err(e) = services
+				.rooms
+				.pdu_metadata
+				.add_bundled_aggregations_to_pdu(sender_user, &mut pdu)
+				.await
+			{
+				debug_warn!("Failed to add bundled aggregations: {e}");
+			}
+
+			Some((count, pdu))
+		})
+		.collect()
+		.await;
+
 	// 8. Unified Telemetry Logging
 	if pdus.is_empty() && starting_count.is_some() {
 		info!(
@@ -343,10 +333,46 @@ async fn load_timeline(
 	// rooms like this one on every poll, violating the "unchanged room should
 	// not be in the sync" contract (complement `sync_test.go`). `prev_batch`
 	// only has meaning when there is actually a timeline to paginate, so keep
-	// it as `None` when the range is empty.
-	let prev_batch = if pdus.is_empty() { None } else { prev_batch };
+	// it as `None` when the range is empty. A limited timeline always needs one, or
+	// the client could not get at anything before it.
+	let prev_batch = prev_batch.filter(|_| limited || !pdus.is_empty());
 
-	Ok(TimelinePdus { pdus, prev_batch, limited })
+	Ok(TimelinePdus {
+		pdus,
+		prev_batch,
+		limited,
+		unfiltered_events,
+	})
+}
+
+/// Whether an event belongs in the timeline which is synced to a user.
+///
+/// That always includes what happens to their own membership, and the state which
+/// applies now. Members can see that in any case, while a client which was not
+/// sent it would not know what the room is like.
+async fn is_visible(
+	services: &Services,
+	sender_user: &UserId,
+	room_id: &RoomId,
+	pdu: &PduEvent,
+) -> bool {
+	let own_membership = pdu.kind == TimelineEventType::RoomMember
+		&& pdu.state_key.as_deref() == Some(sender_user.as_str());
+	if own_membership {
+		return true;
+	}
+
+	let rooms = &services.rooms;
+	if rooms
+		.state_accessor
+		.user_can_see_event(sender_user, room_id, &pdu.event_id)
+		.await
+	{
+		return true;
+	}
+
+	rooms.state_cache.is_joined(sender_user, room_id).await
+		&& rooms.state_accessor.is_current_state(room_id, pdu).await
 }
 
 async fn share_encrypted_room(

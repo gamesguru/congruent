@@ -26,6 +26,10 @@ use crate::{
 /// An event ID paired with the ID of the room that owns it.
 pub type EventLocator = (Vec<u8>, Vec<u8>);
 
+/// One event's result in a batch read. The error is shared because a store-wide
+/// failure applies to every event in the batch.
+pub type IsolatedRead = Result<Option<Vec<u8>>, Arc<StorageError>>;
+
 /// How many times a CSR write is retried after losing a version race.
 const MAX_STALE_RETRIES: u8 = 8;
 
@@ -128,6 +132,17 @@ impl EventAdapter {
 		let node_ids: Vec<NodeId> = event_ids.iter().map(|id| event_record_id(id)).collect();
 		self.store
 			.get_many(ShardType::EventDag, &Self::evnt_collection(room_id), &node_ids)
+	}
+
+	/// Fetch multiple events from a room's EVNT collection, reporting a failed
+	/// read for the affected events only.
+	///
+	/// [`Self::get_events`] fails as a whole when any one record is unreadable.
+	/// This returns one result per requested ID, in request order. A batch
+	/// without failures still costs a single read.
+	#[must_use]
+	pub fn get_events_isolated(&self, room_id: &[u8], event_ids: &[&[u8]]) -> Vec<IsolatedRead> {
+		read_isolated(event_ids, &mut |ids| self.get_events(room_id, ids))
 	}
 
 	pub fn get_prev_events(
@@ -464,6 +479,68 @@ impl EventAdapter {
 	}
 }
 
+/// Read `ids` in one batch, falling back to [`bisect`] when it fails. Results
+/// are positional.
+///
+/// An empty read runs the store-wide checks without touching a record. If that
+/// fails too, no event is to blame and narrowing the batch down would only
+/// repeat the failure, so every event gets the same error after two reads.
+fn read_isolated<F>(ids: &[&[u8]], read: &mut F) -> Vec<IsolatedRead>
+where
+	F: FnMut(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StorageError>,
+{
+	if ids.is_empty() {
+		return Vec::new();
+	}
+	let error = match read_exact(ids, read) {
+		| Ok(bodies) => return bodies.into_iter().map(Ok).collect(),
+		| Err(error) => error,
+	};
+	if let Err(error) = read(&[]) {
+		let error = Arc::new(error);
+		return ids.iter().map(|_| Err(error.clone())).collect();
+	}
+	bisect(ids, error, read)
+}
+
+/// Halve a batch that failed with `error` until each failure is pinned to a
+/// single ID. `k` unreadable records among `n` cost about `2k * log2(n)` reads.
+fn bisect<F>(ids: &[&[u8]], error: StorageError, read: &mut F) -> Vec<IsolatedRead>
+where
+	F: FnMut(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StorageError>,
+{
+	if ids.len() <= 1 {
+		return vec![Err(Arc::new(error))];
+	}
+	let halves: [&[&[u8]]; 2] = ids.split_at(ids.len().div_ceil(2)).into();
+	let mut results = Vec::with_capacity(ids.len());
+	for half in halves {
+		match read_exact(half, read) {
+			| Ok(bodies) => results.extend(bodies.into_iter().map(Ok)),
+			| Err(error) => results.extend(bisect(half, error, read)),
+		}
+	}
+	results
+}
+
+/// Results are matched to IDs by position, so an answer of the wrong length
+/// cannot be attributed to any event and is an error.
+fn read_exact<F>(ids: &[&[u8]], read: &mut F) -> Result<Vec<Option<Vec<u8>>>, StorageError>
+where
+	F: FnMut(&[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StorageError>,
+{
+	let bodies = read(ids)?;
+	if bodies.len() == ids.len() {
+		Ok(bodies)
+	} else {
+		Err(StorageError::Corrupt(format!(
+			"batch read returned {} results for {} events",
+			bodies.len(),
+			ids.len()
+		)))
+	}
+}
+
 /// View `bytes` as UTF-8: CSR addresses rooms and events by string id.
 fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str, StorageError> {
 	std::str::from_utf8(bytes).map_err(|_| StorageError::Corrupt(format!("{what} is not UTF-8")))
@@ -599,6 +676,145 @@ mod tests {
 
 		drop(store);
 		let _ = fs::remove_dir_all(path);
+	}
+}
+
+#[cfg(test)]
+mod isolated_read_tests {
+	use super::*;
+
+	const BATCH: usize = 8;
+
+	fn event_ids(count: usize) -> Vec<Vec<u8>> {
+		(0..count)
+			.map(|i| format!("$event{i}").into_bytes())
+			.collect()
+	}
+
+	/// Reads `count` events in batches of [`BATCH`] from a store where the
+	/// `bad` positions are unreadable and the `missing` ones are absent. Checks
+	/// every position and returns the number of reads issued.
+	fn check(count: usize, bad: &[usize], missing: &[usize]) -> usize {
+		let ids = event_ids(count);
+		let refs: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+		let unreadable: Vec<&[u8]> = bad.iter().map(|&i| refs[i]).collect();
+		let absent: Vec<&[u8]> = missing.iter().map(|&i| refs[i]).collect();
+		let mut reads = 0_usize;
+		let mut read = |chunk: &[&[u8]]| {
+			reads = reads.saturating_add(1);
+			if let Some(id) = chunk.iter().find(|id| unreadable.contains(id)) {
+				return Err(StorageError::Corrupt(String::from_utf8_lossy(id).into_owned()));
+			}
+			Ok(chunk
+				.iter()
+				.map(|id| (!absent.contains(id)).then(|| id.to_vec()))
+				.collect())
+		};
+
+		let mut results = Vec::new();
+		for chunk in refs.chunks(BATCH) {
+			results.extend(read_isolated(chunk, &mut read));
+		}
+
+		assert_eq!(results.len(), count);
+		for (i, result) in results.into_iter().enumerate() {
+			match result {
+				| Err(error) => {
+					let StorageError::Corrupt(id) = &*error else {
+						panic!("unexpected error for event {i}: {error}");
+					};
+					assert!(bad.contains(&i), "event {i} must be readable");
+					assert_eq!(id.as_bytes(), refs[i], "error belongs to event {i}");
+				},
+				| Ok(None) => assert!(missing.contains(&i), "event {i} must be present"),
+				| Ok(Some(body)) => {
+					assert!(!bad.contains(&i) && !missing.contains(&i), "event {i}");
+					assert_eq!(body, refs[i], "body belongs to event {i}");
+				},
+			}
+		}
+		reads
+	}
+
+	#[test]
+	fn a_clean_batch_is_one_read() {
+		assert_eq!(check(BATCH, &[], &[]), 1);
+		// Absent events are an answer, not a failure.
+		assert_eq!(check(BATCH, &[], &[0, 3, 7]), 1);
+		assert_eq!(check(0, &[], &[]), 0);
+	}
+
+	#[test]
+	fn one_failure_is_isolated_at_any_position() {
+		for bad in 0..BATCH {
+			assert_eq!(check(BATCH, &[bad], &[]), 8, "position {bad}");
+		}
+	}
+
+	#[test]
+	fn multiple_failures_are_isolated() {
+		check(BATCH, &[0, 4, 7], &[1, 5]);
+		check(BATCH, &[3, 4], &[]);
+		check(7, &[0, 6], &[3]);
+	}
+
+	#[test]
+	fn failures_on_both_sides_of_a_batch_boundary_are_isolated() {
+		check(20, &[7, 8, 15, 16, 19], &[6, 9]);
+		// A failure in one batch leaves the next on the single-read path.
+		assert_eq!(check(16, &[7], &[]), 9);
+	}
+
+	#[test]
+	fn a_batch_of_only_unreadable_records_is_reported_one_by_one() {
+		let all: Vec<usize> = (0..BATCH).collect();
+		assert_eq!(check(BATCH, &all, &[]), 16);
+	}
+
+	#[test]
+	fn a_store_wide_failure_is_not_narrowed_down() {
+		let ids = event_ids(4096);
+		let refs: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+		let mut reads = 0_usize;
+		let results = read_isolated(&refs, &mut |_: &[&[u8]]| {
+			reads = reads.saturating_add(1);
+			Err(StorageError::Internal("store is down".to_owned()))
+		});
+		assert_eq!(reads, 2);
+		assert_eq!(results.len(), ids.len());
+		assert!(results.iter().all(|result| {
+			result
+				.as_ref()
+				.is_err_and(|error| matches!(**error, StorageError::Internal(_)))
+		}));
+	}
+
+	#[test]
+	fn a_miscounted_answer_is_an_error_not_a_shift() {
+		let ids = event_ids(3);
+		let refs: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+		// Drops the last result of every batch of more than one event.
+		let results = read_isolated(&refs, &mut |chunk: &[&[u8]]| {
+			let keep = chunk.len().saturating_sub(1).max(1);
+			Ok(chunk
+				.iter()
+				.take(keep)
+				.map(|id| Some(id.to_vec()))
+				.collect())
+		});
+		let bodies: Vec<Vec<u8>> = results
+			.into_iter()
+			.map(|result| result.unwrap().unwrap())
+			.collect();
+		assert_eq!(bodies, ids);
+
+		let results = read_isolated(&refs, &mut |_: &[&[u8]]| Ok(Vec::new()));
+		assert_eq!(results.len(), 3);
+		assert!(results.iter().all(|result| {
+			result
+				.as_ref()
+				.is_err_and(|error| matches!(**error, StorageError::Corrupt(_)))
+		}));
 	}
 }
 

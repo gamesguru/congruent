@@ -25,6 +25,9 @@ use std::{fmt::Write, ops::Bound, sync::Arc};
 pub use append::AppendPduContext;
 use async_trait::async_trait;
 pub use conduwuit_core::matrix::pdu::{PduId, RawPduId, ShortRoomId, TopoToken};
+#[cfg(test)]
+pub(crate) use rebuild_state::UNRESOLVABLE;
+pub use rebuild_state::{StateRebuildReport, StateRebuildStatus};
 pub use reconciliation::RoomReconciliationState;
 /// Proof that the caller already holds `Service::mutex_insert` for a room.
 /// Threaded through the state-transition path so the outlier demotion step
@@ -137,6 +140,7 @@ impl CodecDeserialize for ExtractMsc2836Relationship {
 }
 
 use self::data::Data;
+pub(crate) use self::data::pack_timestamp_key;
 pub use self::{
 	create::pdu_fits,
 	data::{PdusIterItem, TopoIterItem},
@@ -807,6 +811,11 @@ impl Service {
 		room_id: &RoomId,
 		after: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short
@@ -834,6 +843,11 @@ impl Service {
 		room_id: &RoomId,
 		before: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short
@@ -857,6 +871,11 @@ impl Service {
 		room_id: &RoomId,
 		count: PduCount,
 	) -> Result<rezzy::hamt::RootHandle> {
+		if self.services.state.is_state_repair_blocked(room_id) {
+			return Err(err!(Request(Forbidden(
+				"Room state is blocked by an incomplete historical state repair"
+			))));
+		}
 		let shortroomid: ShortRoomId = self
 			.services
 			.short
@@ -1045,10 +1064,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_requires_matching_state_hash() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 500));
 
 		assert!(Service::backfill_gap_free_cache_hit(cached, 7, from, 100));
@@ -1057,10 +1073,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_rejects_zero_state_hash() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 500));
 
 		assert!(!Service::backfill_gap_free_cache_hit(cached, 0, from, 100));
@@ -1068,10 +1081,7 @@ mod tests {
 
 	#[test]
 	fn backfill_gap_cache_requires_sufficient_limit() {
-		let from = TopoToken {
-			depth: 42,
-			pdu_count: PduCount::Normal(42),
-		};
+		let from = TopoToken::new(42, PduCount::Normal(42));
 		let cached = Some((7, from, 100));
 
 		assert!(Service::backfill_gap_free_cache_hit(cached, 7, from, 100));

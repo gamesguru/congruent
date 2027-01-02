@@ -1,8 +1,8 @@
-use std::{borrow::Cow, collections::BTreeMap, ops::Deref, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, ops::Deref, sync::Arc, time::Instant};
 
 use clap::Subcommand;
 use conduwuit::{
-	Err, Result, apply, at, info, is_zero,
+	Err, Result, at, info, is_zero,
 	utils::{
 		stream::{IterStream, ReadyExt, TryIgnore, TryParallelExt},
 		string::EMPTY,
@@ -269,7 +269,7 @@ pub(super) async fn raw_keys(&self, map: String, prefix: Option<String>) -> Resu
 	prefix
 		.as_deref()
 		.map_or_else(|| map.raw_keys().boxed(), |prefix| map.raw_keys_prefix(prefix).boxed())
-		.map_ok(String::from_utf8_lossy)
+		.map_ok(|key| String::from_utf8_lossy(&key).into_owned())
 		.try_for_each(|str| writeln!(self, "{str:?}"))
 		.boxed()
 		.await?;
@@ -286,7 +286,7 @@ pub(super) async fn raw_keys_sizes(&self, map: Option<String>, prefix: Option<St
 		.map(|map| map.raw_keys_prefix(&prefix))
 		.flatten()
 		.ignore_err()
-		.map(<[u8]>::len)
+		.map(|key: Vec<u8>| key.len())
 		.ready_fold_default(|mut map: BTreeMap<_, usize>, len| {
 			let entry = map.entry(len).or_default();
 			*entry = entry.saturating_add(1);
@@ -306,7 +306,7 @@ pub(super) async fn raw_keys_total(&self, map: Option<String>, prefix: Option<St
 		.map(|map| map.raw_keys_prefix(&prefix))
 		.flatten()
 		.ignore_err()
-		.map(<[u8]>::len)
+		.map(|key: Vec<u8>| key.len())
 		.ready_fold_default(|acc: usize, len| acc.saturating_add(len))
 		.await;
 
@@ -324,8 +324,7 @@ pub(super) async fn raw_vals_sizes(&self, map: Option<String>, prefix: Option<St
 		.map(|map| map.raw_stream_prefix(&prefix))
 		.flatten()
 		.ignore_err()
-		.map(at!(1))
-		.map(<[u8]>::len)
+		.map(|(_, val): (Vec<u8>, Vec<u8>)| val.len())
 		.ready_fold_default(|mut map: BTreeMap<_, usize>, len| {
 			let entry = map.entry(len).or_default();
 			*entry = entry.saturating_add(1);
@@ -345,8 +344,7 @@ pub(super) async fn raw_vals_total(&self, map: Option<String>, prefix: Option<St
 		.map(|map| map.raw_stream_prefix(&prefix))
 		.flatten()
 		.ignore_err()
-		.map(at!(1))
-		.map(<[u8]>::len)
+		.map(|(_, val): (Vec<u8>, Vec<u8>)| val.len())
 		.ready_fold_default(|acc: usize, len| acc.saturating_add(len))
 		.await;
 
@@ -364,8 +362,12 @@ pub(super) async fn raw_iter(&self, map: String, prefix: Option<String>) -> Resu
 	prefix
 		.as_deref()
 		.map_or_else(|| map.raw_stream().boxed(), |prefix| map.raw_stream_prefix(prefix).boxed())
-		.map_ok(apply!(2, String::from_utf8_lossy))
-		.map_ok(apply!(2, Cow::into_owned))
+		.map_ok(|(key, val)| {
+			(
+				String::from_utf8_lossy(&key).into_owned(),
+				String::from_utf8_lossy(&val).into_owned(),
+			)
+		})
 		.try_for_each(|keyval| writeln!(self, "{keyval:?}"))
 		.boxed()
 		.await?;
@@ -385,7 +387,7 @@ pub(super) async fn raw_keys_from(
 	let map = self.services.db.get(&map)?;
 	let timer = Instant::now();
 	map.raw_keys_from(&start)
-		.map_ok(String::from_utf8_lossy)
+		.map_ok(|key| String::from_utf8_lossy(&key).into_owned())
 		.take(limit.unwrap_or(usize::MAX))
 		.try_for_each(|str| writeln!(self, "{str:?}"))
 		.boxed()
@@ -405,8 +407,12 @@ pub(super) async fn raw_iter_from(
 	let timer = Instant::now();
 	let result = map
 		.raw_stream_from(&start)
-		.map_ok(apply!(2, String::from_utf8_lossy))
-		.map_ok(apply!(2, Cow::into_owned))
+		.map_ok(|(key, val)| {
+			(
+				String::from_utf8_lossy(&key).into_owned(),
+				String::from_utf8_lossy(&val).into_owned(),
+			)
+		})
 		.take(limit.unwrap_or(usize::MAX))
 		.try_collect::<Vec<(String, String)>>()
 		.await?;
@@ -433,7 +439,7 @@ pub(super) async fn raw_clear(&self, map: String) -> Result {
 		.raw_keys()
 		.ignore_err()
 		.ready_fold(0_usize, |count, key| {
-			map.remove(key);
+			map.remove(&key);
 			count.saturating_add(1)
 		})
 		.await;

@@ -382,7 +382,7 @@ impl Service {
 		let mut due_events = Vec::new();
 		let mut due_releases = Vec::new();
 		{
-			let mut stream = self.db.deferred_pins.stream::<'_, String, DeferredPin>();
+			let mut stream = self.db.deferred_pins.stream::<String, DeferredPin>();
 			while let Some(item) = stream.next().await {
 				match item {
 					| Ok((key, record)) if retry_due(&record, now, wake_origins, initial_pass) =>
@@ -1167,7 +1167,7 @@ mod tests {
 	#[conduwuit_macros::async_test]
 	async fn release_worker_retries_roomless_entries_across_passes() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let db_path = std::env::temp_dir()
 			.join(format!("conduwuit_deferred_release_test_{}_{count}", std::process::id()));
@@ -1288,7 +1288,7 @@ mod tests {
 	#[conduwuit_macros::async_test]
 	async fn release_worker_keeps_pins_for_retained_events() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let db_path = std::env::temp_dir()
 			.join(format!("conduwuit_deferred_keep_test_{}_{count}", std::process::id()));
@@ -1400,7 +1400,7 @@ mod tests {
 	#[conduwuit_macros::async_test]
 	async fn purged_outlier_is_not_resurrected_by_deferred_promotion() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let db_path = std::env::temp_dir()
 			.join(format!("conduwuit_deferred_purge_test_{}_{count}", std::process::id()));

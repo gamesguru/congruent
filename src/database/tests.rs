@@ -700,3 +700,240 @@ fn serde_tuple_option_none_none_none() {
 	assert_eq!(None, cc.0);
 	assert_eq!(bb, cc);
 }
+
+#[test]
+fn range_streams_read_in_chunks() {
+	use futures::{StreamExt, TryStreamExt};
+
+	smol::block_on(async {
+		let _serial = DB_TEST_MUTEX.lock().await;
+		let (_guard, db) = open_test_database("range_streams").await;
+		let key = |n: usize| format!("k{n:05}").into_bytes();
+		let owned = |(k, v): (Vec<u8>, Vec<u8>)| (k, v);
+
+		// Around the chunk ends, after 8, 39, 166, 677 and 1700 rows. Other maps
+		// have rows before and after.
+		let maps = [
+			"alias_roomid",
+			"alias_userid",
+			"aliasid_alias",
+			"backupid_algorithm",
+			"backupid_etag",
+			"backupkeyid_backup",
+			"bannedroomids",
+			"disabledroomids",
+			"eventid_metadata",
+			"eventid_pduid",
+			"global",
+		];
+		let counts = [0_usize, 1, 7, 8, 9, 38, 39, 40, 1700, 1701, 3000];
+		for (map_name, count) in maps.into_iter().zip(counts) {
+			let map = &db[map_name];
+			let all: Vec<_> = (0..count)
+				.map(|n| (key(n), format!("v{n}").into_bytes()))
+				.collect();
+			let mut batch = crate::Batch::new();
+			for (key, value) in &all {
+				map.batch_put(&mut batch, key, value);
+			}
+			map.apply_batch(batch);
+
+			let forward: Vec<_> = map
+				.raw_stream_from(b"k")
+				.map_ok(owned)
+				.try_collect()
+				.await
+				.unwrap();
+			assert_eq!(forward, all, "forward over {count} rows");
+
+			let mut expected = all.clone();
+			expected.reverse();
+			let reverse: Vec<_> = map
+				.rev_raw_stream_from(b"l")
+				.map_ok(owned)
+				.try_collect()
+				.await
+				.unwrap();
+			assert_eq!(reverse, expected, "reverse over {count} rows");
+
+			assert_eq!(map.count().await, count);
+			assert_eq!(map.count_prefix(b"k").await, count);
+			assert_eq!(map.count_prefix(b"k0000").await, count.min(10));
+			assert_eq!(map.raw_count_prefix(b"l").await, 0);
+		}
+
+		let map = &db["global"];
+
+		// The start is inclusive, and may be a key which does not exist.
+		for (from, first_forward, first_reverse) in
+			[(key(1500), 1500, 1500), (b"k01500x".to_vec(), 1501, 1500)]
+		{
+			let first = map.raw_stream_from(&from).next().await.unwrap().unwrap();
+			assert_eq!(first.0, key(first_forward));
+			let first = map
+				.rev_raw_stream_from(&from)
+				.next()
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(first.0, key(first_reverse));
+		}
+		assert!(map.raw_stream_from(b"l").next().await.is_none());
+		assert!(map.rev_raw_stream_from(b"a").next().await.is_none());
+
+		// Prefix scans are bounded to the prefix and support both directions.
+		let prefix: Vec<_> = map
+			.raw_stream_prefix(b"k015")
+			.map_ok(owned)
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(prefix.len(), 100);
+		assert!(prefix.iter().all(|(key, _)| key.starts_with(b"k015")));
+		assert_eq!(prefix.first().map(|(key, _)| key.as_slice()), Some(key(1500).as_slice()));
+		assert_eq!(prefix.last().map(|(key, _)| key.as_slice()), Some(key(1599).as_slice()));
+
+		let mut prefix_rev: Vec<_> = map
+			.rev_raw_stream_prefix(b"k015")
+			.map_ok(owned)
+			.try_collect()
+			.await
+			.unwrap();
+		prefix_rev.reverse();
+		assert_eq!(prefix_rev, prefix);
+		assert!(map.raw_stream_prefix(b"missing").next().await.is_none());
+		assert!(map.rev_raw_stream_prefix(b"missing").next().await.is_none());
+
+		let bounded: Vec<_> = map
+			.raw_stream_prefix_from(b"k015", &key(1540))
+			.map_ok(owned)
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(bounded.len(), 60);
+		assert_eq!(bounded[0].0, key(1540));
+
+		let mut reverse_bounded: Vec<_> = map
+			.rev_raw_stream_prefix_from(b"k015", &key(1540))
+			.map_ok(owned)
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(reverse_bounded.len(), 41);
+		assert_eq!(reverse_bounded[0].0, key(1540));
+		reverse_bounded.reverse();
+		assert_eq!(reverse_bounded[0].0, key(1500));
+		assert_eq!(reverse_bounded[40].0, key(1540));
+
+		// A row removed during the iteration does not hide the one after it.
+		let mut rows = Box::pin(map.raw_stream_from(b"k"));
+		for n in 0..8 {
+			assert_eq!(rows.next().await.unwrap().unwrap().0, key(n));
+		}
+		map.remove(&key(7));
+		assert_eq!(rows.next().await.unwrap().unwrap().0, key(8));
+	});
+}
+
+#[cfg(target_os = "linux")]
+fn resident_bytes() -> usize {
+	let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+	status
+		.lines()
+		.find_map(|line| line.strip_prefix("VmRSS:"))
+		.and_then(|kb| kb.split_whitespace().next())
+		.and_then(|kb| kb.parse::<usize>().ok())
+		.and_then(|kb| kb.checked_mul(1024))
+		.expect("VmRSS in /proc/self/status")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn repeated_range_streams_do_not_accumulate_memory() {
+	use futures::StreamExt;
+
+	smol::block_on(async {
+		let _serial = DB_TEST_MUTEX.lock().await;
+		let (_guard, db) = open_test_database("range_memory").await;
+		let map = &db["global"];
+		let rows = 20_000_usize;
+		let key = |n: usize| {
+			let mut key = Vec::with_capacity(16);
+			key.extend_from_slice(b"room0001");
+			key.extend_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+			key
+		};
+		let mut batch = crate::Batch::new();
+		for n in 0..rows {
+			map.batch_put(&mut batch, &key(n), &n.to_be_bytes());
+		}
+		map.apply_batch(batch);
+
+		let first = key(0);
+		let last = key(rows - 1);
+		let before = resident_bytes();
+		for _ in 0..100 {
+			let mut forward = Box::pin(map.raw_stream_from(&first));
+			assert_eq!(forward.next().await.unwrap().unwrap().0, first);
+			drop(forward);
+
+			let mut reverse = Box::pin(map.rev_raw_stream_from(&last));
+			assert_eq!(reverse.next().await.unwrap().unwrap().0, last);
+			drop(reverse);
+		}
+		let after = resident_bytes();
+		let growth = after.saturating_sub(before);
+		assert!(growth < 64 * 1024 * 1024, "repeated range starts grew RSS by {growth} bytes");
+	});
+}
+
+#[test]
+fn chunked_rows_stop_early_and_report_errors() {
+	use crate::map::rows_in_chunks;
+
+	let row = |n: u8| (vec![n], vec![n]);
+	let fetched = std::cell::Cell::new(0_usize);
+	let fetch = |from: Option<&[u8]>, limit: usize| {
+		let start = from.map_or(0, |from| from[0]);
+		let rows: Vec<_> = (start..=u8::MAX).take(limit).map(row).collect();
+		fetched.set(fetched.get().saturating_add(rows.len()));
+		Ok(rows)
+	};
+
+	// Nothing is read before it is needed, and little for a single row.
+	let mut rows = rows_in_chunks(Some(vec![0]), fetch);
+	assert_eq!(fetched.get(), 0);
+	assert_eq!(rows.next().unwrap().unwrap(), row(0));
+	assert!(fetched.get() <= 8, "read {} rows for one", fetched.get());
+
+	// A failed later read is an error, not the end of the rows.
+	let mut calls = 0_usize;
+	let mut rows = rows_in_chunks(Some(vec![0]), |from, limit| {
+		calls = calls.saturating_add(1);
+		if calls > 1 {
+			return Err(conduwuit::err!(Database("injected")));
+		}
+		fetch(from, limit)
+	});
+	assert!(rows.by_ref().take(8).all(|row| row.is_ok()));
+	rows.next().unwrap().unwrap_err();
+	assert!(rows.next().is_none());
+
+	// An empty range yields no rows and does not read past it.
+	let mut empty = rows_in_chunks(Some(vec![0]), |_, _| Ok(Vec::new()));
+	assert!(empty.next().is_none());
+}
+
+/// Values which are not decoded by the database come out as they were stored, also
+/// if they are empty or have separators in them.
+#[test]
+fn owned_bytes_are_the_rest_of_the_record() {
+	for bytes in [&b""[..], b"{}", b"\xFF", b"a\xFFb\xFF\xFFc", b"\x00\xFF"] {
+		assert_eq!(de::from_slice::<Vec<u8>>(bytes).unwrap(), bytes);
+	}
+
+	let (user_id, rest) =
+		de::from_slice::<(OwnedUserId, Vec<u8>)>(b"@user:example.com\xFFa\xFFb").unwrap();
+	assert_eq!(user_id, "@user:example.com");
+	assert_eq!(rest, b"a\xFFb");
+}

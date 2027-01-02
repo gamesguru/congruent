@@ -140,34 +140,43 @@ fn import_legacy_short_ids(
 		}
 	}
 
-	let state_map = db
-		.deprecated("shortstatekey_statekey")
-		.expect("legacy reverse state-key map is registered")
+	// Like for state keys below, an event may have further short IDs, which only
+	// the reverse rows know.
+	let mut aliases = 0_usize;
+	let reverse_event_map = db
+		.deprecated("shorteventid_eventid")
+		.expect("legacy reverse event map is registered")
 		.clone();
-	for (batch, rows) in state_map.raw_entries()?.chunks(IMPORT_BATCH).enumerate() {
+	for (batch, rows) in reverse_event_map
+		.raw_entries()?
+		.chunks(IMPORT_BATCH)
+		.enumerate()
+	{
 		let mut mappings = Vec::with_capacity(rows.len());
-		for (short_bytes, value_bytes) in rows {
+		for (short, event_id) in rows {
 			let short = u64::from_be_bytes(
-				short_bytes
+				short
 					.as_slice()
 					.try_into()
-					.map_err(|_| err!(Database("Malformed legacy state-key short ID")))?,
+					.map_err(|_| err!(Database("Malformed legacy event short ID")))?,
 			);
-			let (event_type, state_key): (StateEventType, StateKey) =
-				database::keyval::deserialize_val(value_bytes)?;
-			mappings.push((event_type.to_string(), state_key.to_string(), short));
+			mappings.push((event_id.as_slice(), short));
 		}
-		shortids
-			.import_state_key_mappings(&mappings)
+		let found = shortids
+			.import_reverse_event_mappings(&mappings)
 			.map_err(|error| {
-				err!(Database("Failed to import legacy state-key short IDs: {error}"))
+				err!(Database("Failed to import legacy reverse event short IDs: {error}"))
 			})?;
+		aliases = aliases.saturating_add(found);
 		if batch
 			.saturating_add(1)
 			.is_multiple_of(RECLAIM_CHECK_BATCHES)
 		{
 			reclaim.check(shortids, false)?;
 		}
+	}
+	if aliases > 0 {
+		info!(aliases, "Imported additional legacy short IDs of events");
 	}
 
 	// The legacy writer stored the forward row (`type 0xFF state_key -> short`)
@@ -208,6 +217,43 @@ fn import_legacy_short_ids(
 		{
 			reclaim.check(shortids, false)?;
 		}
+	}
+
+	// The forward rows come first, because they decide which short ID is in use
+	// for a state key which has more than one.
+	let mut aliases = 0_usize;
+	let state_map = db
+		.deprecated("shortstatekey_statekey")
+		.expect("legacy reverse state-key map is registered")
+		.clone();
+	for (batch, rows) in state_map.raw_entries()?.chunks(IMPORT_BATCH).enumerate() {
+		let mut mappings = Vec::with_capacity(rows.len());
+		for (short_bytes, value_bytes) in rows {
+			let short = u64::from_be_bytes(
+				short_bytes
+					.as_slice()
+					.try_into()
+					.map_err(|_| err!(Database("Malformed legacy state-key short ID")))?,
+			);
+			let (event_type, state_key): (StateEventType, StateKey) =
+				database::keyval::deserialize_val(value_bytes)?;
+			mappings.push((event_type.to_string(), state_key.to_string(), short));
+		}
+		let found = shortids
+			.import_reverse_state_key_mappings(&mappings)
+			.map_err(|error| {
+				err!(Database("Failed to import legacy state-key short IDs: {error}"))
+			})?;
+		aliases = aliases.saturating_add(found);
+		if batch
+			.saturating_add(1)
+			.is_multiple_of(RECLAIM_CHECK_BATCHES)
+		{
+			reclaim.check(shortids, false)?;
+		}
+	}
+	if aliases > 0 {
+		info!(aliases, "Imported additional legacy short IDs of state keys");
 	}
 
 	// Do not leave a nearly full segment behind when the last batch did not
@@ -350,6 +396,8 @@ impl Service {
 			.raw_aput::<BUFSIZE, _, _>(room_id, short);
 	}
 
+	/// Only for the short ID in use for the event. A reverse lookup may be of
+	/// another one, see `import_reverse_event_mappings`.
 	fn cache_event(&self, event_id: &EventId, short: ShortEventId) {
 		self.eventid_shorteventid_cache
 			.insert(event_id.to_owned(), short);
@@ -357,6 +405,19 @@ impl Service {
 			.insert(short, event_id.to_owned());
 	}
 
+	fn cache_event_reverse<Id>(&self, event_id: &Id, short: ShortEventId)
+	where
+		Id: ToOwned,
+		<Id as ToOwned>::Owned: Borrow<EventId>,
+	{
+		let owned = event_id.to_owned();
+		let event_id: &EventId = owned.borrow();
+		self.shorteventid_eventid_cache
+			.insert(short, event_id.to_owned());
+	}
+
+	/// Only for the short ID in use for the state key. A reverse lookup may be of
+	/// another one, see `import_reverse_state_key_mappings`.
 	fn cache_state_key(&self, key: (StateEventType, StateKey), short: ShortStateKey) {
 		self.statekey_shortstatekey_cache.insert(key.clone(), short);
 		self.shortstatekey_statekey_cache.insert(short, key);
@@ -556,10 +617,31 @@ where
 		.ok_or_else(|| not_found("event id for short"))?;
 	let res = Self::parse_event_id::<Id>(shorteventid, &bytes)?;
 
-	let owned = res.to_owned();
-	let event_id: &EventId = owned.borrow();
-	self.cache_event(event_id, shorteventid);
+	self.cache_event_reverse(&res, shorteventid);
 	Ok(res)
+}
+
+/// Resolve an event ID known only by its numeric legacy short ID, or `None`
+/// when no mapping exists. Storage failures propagate.
+#[implement(Service)]
+pub(crate) fn get_eventid_from_short_if_present(
+	&self,
+	shorteventid: ShortEventId,
+) -> Result<Option<OwnedEventId>> {
+	if let Some(cached) = self.shorteventid_eventid_cache.get(&shorteventid) {
+		return Ok(Some(cached));
+	}
+
+	let Some(bytes) = self
+		.shortids
+		.get_event_id(shorteventid)
+		.map_err(|e| short_error("event id lookup", e))?
+	else {
+		return Ok(None);
+	};
+	let res = Self::parse_event_id::<OwnedEventId>(shorteventid, &bytes)?;
+	self.cache_event_reverse(&res, shorteventid);
+	Ok(Some(res))
 }
 
 #[implement(Service)]
@@ -593,9 +675,7 @@ where
 						.map_err(|e| short_error("event id lookup", e))?
 						.ok_or_else(|| not_found("event id for short"))?;
 					let val = Self::parse_event_id::<Id>(short, &bytes)?;
-					let owned = val.to_owned();
-					let event_id: &EventId = owned.borrow();
-					self.cache_event(event_id, short);
+					self.cache_event_reverse(&val, short);
 					Ok(val)
 				})
 				.collect();
@@ -632,8 +712,33 @@ pub fn get_statekey_from_short_blocking(
 			))
 		})?;
 	let res = (StateEventType::from(event_type.as_str()), StateKey::from(state_key));
-	self.cache_state_key(res.clone(), shortstatekey);
+	self.shortstatekey_statekey_cache
+		.insert(shortstatekey, res.clone());
 	Ok(res)
+}
+
+/// Resolve a state key known only by its numeric legacy short ID, or `None`
+/// when no mapping exists. Storage failures propagate.
+#[implement(Service)]
+pub(crate) fn get_statekey_from_short_if_present(
+	&self,
+	shortstatekey: ShortStateKey,
+) -> Result<Option<(StateEventType, StateKey)>> {
+	if let Some(cached) = self.shortstatekey_statekey_cache.get(&shortstatekey) {
+		return Ok(Some(cached));
+	}
+
+	let Some((event_type, state_key)) = self
+		.shortids
+		.get_state_key_from_short(shortstatekey)
+		.map_err(|e| short_error("state key lookup", e))?
+	else {
+		return Ok(None);
+	};
+	let res = (StateEventType::from(event_type.as_str()), StateKey::from(state_key));
+	self.shortstatekey_statekey_cache
+		.insert(shortstatekey, res.clone());
+	Ok(Some(res))
 }
 
 #[implement(Service)]
@@ -665,7 +770,7 @@ where
 						})?;
 					let res =
 						(StateEventType::from(event_type.as_str()), StateKey::from(state_key));
-					self.cache_state_key(res.clone(), short);
+					self.shortstatekey_statekey_cache.insert(short, res.clone());
 					Ok(res)
 				})
 				.collect();
@@ -714,6 +819,30 @@ pub async fn get_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
 		.map_err(|e| short_error("room migration", e))?;
 	self.mirror_room_shortid(room_id, short);
 	Ok(short)
+}
+
+/// Resolve a room short ID without allocating, migrating, or writing its
+/// legacy compatibility mirror.
+#[implement(Service)]
+pub async fn get_shortroomid_read_only(&self, room_id: &RoomId) -> Result<ShortRoomId> {
+	if let Some(short) = self
+		.shortids
+		.get_room(room_id.as_bytes())
+		.map_err(|e| short_error("room lookup", e))?
+	{
+		return Ok(short);
+	}
+	let legacy = self
+		.db
+		.legacy_roomid_shortroomid
+		.get(room_id)
+		.await
+		.ok()
+		.and_then(|v| v.deserialized().ok());
+	match legacy {
+		| Some(short) if short != 0 => Ok(short),
+		| _ => Err(not_found("short room id")),
+	}
 }
 
 /// Resolve or allocate a room short ID and update its legacy mirror.
@@ -862,6 +991,89 @@ pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> 
 	Ok(version)
 }
 
+/// Resolve the room version without persisting fallback values into mtxdb or
+/// the legacy map. Only the in-memory cache may be populated.
+#[implement(Service)]
+pub async fn get_room_version_read_only(&self, room_id: &RoomId) -> Result<RoomVersionId> {
+	if let Some(version) = self.roomid_roomversion_cache.get(&room_id.to_owned()) {
+		return Ok(version);
+	}
+
+	if let Some(version) =
+		conduwuit_mtxdb::room_metadata::get_room_version(&self.db.mtxdb, room_id.as_bytes())
+			.map_err(|error| err!(Database("mtxdb room-version lookup failed: {error}")))?
+			.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	if let Some(version) = conduwuit_mtxdb::room_metadata::room_version_from_collection(
+		&self.db.mtxdb,
+		room_id.as_bytes(),
+	)
+	.map_err(|error| err!(Database("mtxdb room-version metadata lookup failed: {error}")))?
+	.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	let version: RoomVersionId = self
+		.db
+		.roomid_roomversion
+		.get(room_id)
+		.await
+		.deserialized()?;
+	self.roomid_roomversion_cache
+		.insert(room_id.to_owned(), version.clone());
+	Ok(version)
+}
+
+/// Synchronously resolve the room version from cache or mtxdb, falling back to
+/// imported collection metadata and then the legacy map. Fallback values are
+/// not persisted into mtxdb or the legacy map; only the in-memory cache may be
+/// populated.
+#[implement(Service)]
+pub fn get_room_version_blocking_read_only(&self, room_id: &RoomId) -> Result<RoomVersionId> {
+	if let Some(version) = self.roomid_roomversion_cache.get(&room_id.to_owned()) {
+		return Ok(version);
+	}
+
+	if let Some(version) =
+		conduwuit_mtxdb::room_metadata::get_room_version(&self.db.mtxdb, room_id.as_bytes())
+			.map_err(|error| err!(Database("mtxdb room-version lookup failed: {error}")))?
+			.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	if let Some(version) = conduwuit_mtxdb::room_metadata::room_version_from_collection(
+		&self.db.mtxdb,
+		room_id.as_bytes(),
+	)
+	.map_err(|error| err!(Database("mtxdb room-version metadata lookup failed: {error}")))?
+	.and_then(|version| RoomVersionId::from_str(&version).ok())
+	{
+		self.roomid_roomversion_cache
+			.insert(room_id.to_owned(), version.clone());
+		return Ok(version);
+	}
+
+	let version: RoomVersionId = self
+		.db
+		.roomid_roomversion
+		.get_blocking(room_id)
+		.deserialized()?;
+	self.roomid_roomversion_cache
+		.insert(room_id.to_owned(), version.clone());
+	Ok(version)
+}
+
 /// Synchronously resolve the room version from cache or mtxdb, falling back to
 /// imported collection metadata and then the legacy map. Fallback values are
 /// persisted in mtxdb and cached.
@@ -951,14 +1163,32 @@ mod tests {
 		fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); }
 	}
 
-	async fn setup_test_service()
-	-> (TempDbGuard, Arc<globals::Service>, Arc<Service>, Arc<crate::service::Map>) {
+	struct TestEnv {
+		guard: TempDbGuard,
+		server: Arc<Server>,
+		db: Arc<Database>,
+		mtxdb: Arc<conduwuit_mtxdb::store::MtxdbStore>,
+		service_map: Arc<crate::service::Map>,
+		globals: Arc<globals::Service>,
+	}
+
+	impl TestEnv {
+		fn build_short(&self) -> Result<Arc<Service>> {
+			Service::build(crate::Args {
+				db: &self.db,
+				mtxdb: &self.mtxdb,
+				server: &self.server,
+				service: &self.service_map,
+			})
+		}
+	}
+
+	async fn setup_test_env() -> TestEnv {
 		static TEST_DB_COUNTER: std::sync::atomic::AtomicU64 =
 			std::sync::atomic::AtomicU64::new(0);
 		let count = TEST_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let db_path = std::env::temp_dir().join(format!("conduwuit_test_db_{count}"));
 		let _ = std::fs::remove_dir_all(&db_path); // ensure it's clean
-
 		let guard = TempDbGuard { path: db_path.clone() };
 
 		let config_raw = conduwuit::config::RawConfig::from_toml(&format!(
@@ -984,7 +1214,7 @@ mod tests {
 		);
 		let service_map = Arc::new(conduwuit::SyncRwLock::new(BTreeMap::new()));
 
-		let globals_service = globals::Service::build(crate::Args {
+		let globals = globals::Service::build(crate::Args {
 			db: &db,
 			mtxdb: &mtxdb,
 			server: &server,
@@ -992,22 +1222,28 @@ mod tests {
 		})
 		.expect("failed to build globals service");
 
-		let globals_service_dyn: Arc<dyn crate::Service> = globals_service.clone();
-		let globals_any_dyn: Arc<dyn std::any::Any + Send + Sync> = globals_service.clone();
+		let globals_dyn: Arc<dyn crate::Service> = globals.clone();
+		let globals_any: Arc<dyn std::any::Any + Send + Sync> = globals.clone();
 		service_map.write().insert(
 			"globals".to_owned(),
-			(Arc::downgrade(&globals_service_dyn), Arc::downgrade(&globals_any_dyn)),
+			(Arc::downgrade(&globals_dyn), Arc::downgrade(&globals_any)),
 		);
 
-		let short_service = Service::build(crate::Args {
-			db: &db,
-			mtxdb: &mtxdb,
-			server: &server,
-			service: &service_map,
-		})
-		.expect("failed to build short service");
+		TestEnv {
+			guard,
+			server,
+			db,
+			mtxdb,
+			service_map,
+			globals,
+		}
+	}
 
-		(guard, globals_service, short_service, service_map)
+	async fn setup_test_service()
+	-> (TempDbGuard, Arc<globals::Service>, Arc<Service>, Arc<crate::service::Map>) {
+		let env = setup_test_env().await;
+		let short_service = env.build_short().expect("failed to build short service");
+		(env.guard, env.globals, short_service, env.service_map)
 	}
 
 	#[conduwuit_macros::async_test]
@@ -1088,6 +1324,237 @@ mod tests {
 		let (ret_type, ret_key) = service.get_statekey_from_short(short_key1).await.unwrap();
 		assert_eq!(ret_type, event_type);
 		assert_eq!(ret_key.as_str(), state_key);
+	}
+
+	fn put_legacy_state_key(
+		forward: &Map,
+		reverse: &Map,
+		short: u64,
+		event_type: &str,
+		state_key: &str,
+		write_reverse: bool,
+	) {
+		let encoded = database::serialize_val((
+			StateEventType::from(event_type),
+			StateKey::from(state_key),
+		))
+		.expect("serialize legacy state key");
+		if write_reverse {
+			reverse.insert(short.to_be_bytes().as_slice(), encoded.as_slice());
+		}
+		let mut key = event_type.as_bytes().to_vec();
+		key.push(0xFF);
+		key.extend_from_slice(state_key.as_bytes());
+		forward.insert(&key, short.to_be_bytes());
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn startup_import_preserves_legacy_short_ids() {
+		let _serial = crate::DB_TEST_MUTEX.lock().await;
+		let env = setup_test_env().await;
+		let legacy_a = event_id!("$legacy-a:test.conduwuit.local");
+		let legacy_b = event_id!("$legacy-b:test.conduwuit.local");
+		let events = env.db.deprecated("eventid_shorteventid").unwrap();
+		events.insert(legacy_a.as_bytes(), 10_u64.to_be_bytes());
+		events.insert(legacy_b.as_bytes(), 20_u64.to_be_bytes());
+		let reverse_events = env.db.deprecated("shorteventid_eventid").unwrap();
+		for (short, event) in [(9_u64, &legacy_a), (10, &legacy_a), (20, &legacy_b)] {
+			reverse_events.insert(short.to_be_bytes().as_slice(), event.as_bytes());
+		}
+
+		let forward = env.db.deprecated("statekey_shortstatekey").unwrap();
+		let reverse = env.db.deprecated("shortstatekey_statekey").unwrap();
+		put_legacy_state_key(forward, reverse, 15, "m.room.name", "", true);
+		put_legacy_state_key(
+			forward,
+			reverse,
+			25,
+			"m.room.member",
+			"@alice:test.conduwuit.local",
+			true,
+		);
+		// Only the forward row survives if the legacy writer stopped between
+		// writing its two directions.
+		put_legacy_state_key(forward, reverse, 30, "m.room.topic", "", false);
+		// Two allocations at the same time gave one state key two short IDs.
+		put_legacy_state_key(forward, reverse, 24, "m.room.name", "", true);
+		put_legacy_state_key(forward, reverse, 15, "m.room.name", "", true);
+
+		let service = env.build_short().expect("import legacy short ids");
+		assert!(service.shortids.legacy_import_complete().unwrap());
+		assert_eq!(service.shortids.last_allocated(), 30);
+		for map in [
+			"eventid_shorteventid",
+			"shorteventid_eventid",
+			"shortstatekey_statekey",
+			"statekey_shortstatekey",
+		] {
+			assert!(
+				env.db
+					.deprecated(map)
+					.unwrap()
+					.raw_entries()
+					.unwrap()
+					.is_empty(),
+				"{map} was not cleared"
+			);
+		}
+
+		assert_eq!(service.get_shorteventid(&legacy_a).await.unwrap(), 10);
+		assert_eq!(service.get_shorteventid(&legacy_b).await.unwrap(), 20);
+		let got_a: OwnedEventId = service.get_eventid_from_short(10).await.unwrap();
+		let got_b: OwnedEventId = service.get_eventid_from_short(20).await.unwrap();
+		assert_eq!(got_a, legacy_a);
+		// An additional ID resolves, and is not used for anything new.
+		service.eventid_shorteventid_cache.invalidate_all();
+		let resolved: OwnedEventId = service.get_eventid_from_short(9).await.unwrap();
+		assert_eq!(resolved, legacy_a);
+		assert_eq!(service.get_or_create_shorteventid(&legacy_a).await, 10);
+		assert_eq!(got_b, legacy_b);
+
+		assert_eq!(
+			service
+				.get_shortstatekey(&StateEventType::RoomName, "")
+				.await
+				.unwrap(),
+			15
+		);
+		let (kind, key) = service.get_statekey_from_short(15).await.unwrap();
+		assert_eq!(kind, StateEventType::RoomName);
+		assert_eq!(key.as_str(), "");
+		// The additional ID resolves, and is not used for anything new.
+		service.statekey_shortstatekey_cache.invalidate_all();
+		let resolved = service.get_statekey_from_short(24).await.unwrap();
+		assert_eq!(resolved, (kind, key));
+		let in_use = service
+			.get_or_create_shortstatekey(&StateEventType::RoomName, "")
+			.await;
+		assert_eq!(in_use, 15);
+		assert_eq!(
+			service
+				.get_shortstatekey(&StateEventType::RoomMember, "@alice:test.conduwuit.local",)
+				.await
+				.unwrap(),
+			25
+		);
+		let (kind, key) = service.get_statekey_from_short(25).await.unwrap();
+		assert_eq!(kind, StateEventType::RoomMember);
+		assert_eq!(key.as_str(), "@alice:test.conduwuit.local");
+		assert_eq!(
+			service
+				.get_shortstatekey(&StateEventType::RoomTopic, "")
+				.await
+				.unwrap(),
+			30
+		);
+		let (kind, key) = service.get_statekey_from_short(30).await.unwrap();
+		assert_eq!(kind, StateEventType::RoomTopic);
+		assert_eq!(key.as_str(), "");
+
+		let fresh_event = event_id!("$fresh:test.conduwuit.local");
+		let fresh_short = service.get_or_create_shorteventid(&fresh_event).await;
+		assert_eq!(fresh_short, 31);
+		let fresh_key = service
+			.get_or_create_shortstatekey(&StateEventType::RoomAvatar, "")
+			.await;
+		assert_eq!(fresh_key, 32);
+		assert_eq!(service.shortids.last_allocated(), 32);
+		assert_eq!(
+			service
+				.get_eventid_from_short::<OwnedEventId>(10)
+				.await
+				.unwrap(),
+			legacy_a
+		);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn startup_import_rejects_legacy_short_id_conflicts() {
+		let _serial = crate::DB_TEST_MUTEX.lock().await;
+		for case in [
+			"event reassigned",
+			"event short reused",
+			"duplicate legacy event short",
+			"state key reassigned",
+			"duplicate legacy state short",
+		] {
+			let env = setup_test_env().await;
+			let legacy = event_id!("$legacy:test.conduwuit.local");
+			match case {
+				| "event reassigned" => {
+					let adapter = ShortIdAdapter::new(env.mtxdb.clone()).unwrap();
+					assert_eq!(adapter.allocate_events(&[legacy.as_bytes()]).unwrap(), vec![1]);
+					env.db
+						.deprecated("eventid_shorteventid")
+						.unwrap()
+						.insert(legacy.as_bytes(), 10_u64.to_be_bytes());
+				},
+				| "event short reused" => {
+					let other = event_id!("$other:test.conduwuit.local");
+					let adapter = ShortIdAdapter::new(env.mtxdb.clone()).unwrap();
+					assert_eq!(adapter.allocate_events(&[other.as_bytes()]).unwrap(), vec![1]);
+					env.db
+						.deprecated("eventid_shorteventid")
+						.unwrap()
+						.insert(legacy.as_bytes(), 1_u64.to_be_bytes());
+				},
+				| "duplicate legacy event short" => {
+					let other = event_id!("$other:test.conduwuit.local");
+					let events = env.db.deprecated("eventid_shorteventid").unwrap();
+					events.insert(legacy.as_bytes(), 10_u64.to_be_bytes());
+					events.insert(other.as_bytes(), 10_u64.to_be_bytes());
+				},
+				| "state key reassigned" => {
+					let adapter = ShortIdAdapter::new(env.mtxdb.clone()).unwrap();
+					assert_eq!(adapter.allocate_state_key("m.room.name", "").unwrap(), 1);
+					let forward = env.db.deprecated("statekey_shortstatekey").unwrap();
+					let reverse = env.db.deprecated("shortstatekey_statekey").unwrap();
+					put_legacy_state_key(forward, reverse, 10, "m.room.name", "", true);
+				},
+				| "duplicate legacy state short" => {
+					let forward = env.db.deprecated("statekey_shortstatekey").unwrap();
+					let reverse = env.db.deprecated("shortstatekey_statekey").unwrap();
+					put_legacy_state_key(forward, reverse, 10, "m.room.name", "", false);
+					put_legacy_state_key(forward, reverse, 10, "m.room.topic", "", false);
+				},
+				| _ => unreachable!(),
+			}
+
+			let error = env
+				.build_short()
+				.err()
+				.unwrap_or_else(|| panic!("{case} was not rejected"))
+				.to_string();
+			assert!(error.contains("legacy"), "{case}: {error}");
+			let adapter = ShortIdAdapter::new(env.mtxdb.clone()).unwrap();
+			assert!(!adapter.legacy_import_complete().unwrap(), "{case}");
+			match case {
+				| "event reassigned" => {
+					assert_eq!(adapter.get_event(legacy.as_bytes()).unwrap(), Some(1));
+					assert_eq!(adapter.get_event_id(10).unwrap(), None);
+				},
+				| "event short reused" => {
+					assert_eq!(
+						adapter.get_event_id(1).unwrap().as_deref(),
+						Some(b"$other:test.conduwuit.local".as_slice())
+					);
+					assert_eq!(adapter.get_event(legacy.as_bytes()).unwrap(), None);
+				},
+				| "duplicate legacy event short" => {
+					assert_eq!(adapter.get_event(legacy.as_bytes()).unwrap(), None);
+					assert_eq!(adapter.get_event(b"$other:test.conduwuit.local").unwrap(), None);
+				},
+				| "state key reassigned" => {
+					assert_eq!(adapter.get_state_key("m.room.name", "").unwrap(), Some(1));
+					assert_eq!(adapter.get_state_key_from_short(10).unwrap(), None);
+				},
+				| "duplicate legacy state short" => {
+					assert_eq!(adapter.get_state_key("m.room.name", "").unwrap(), None);
+					assert_eq!(adapter.get_state_key("m.room.topic", "").unwrap(), None);
+				},
+				| _ => unreachable!(),
+			}
+		}
 	}
 
 	#[conduwuit_macros::async_test]

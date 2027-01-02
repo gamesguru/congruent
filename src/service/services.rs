@@ -467,7 +467,7 @@ mod tests {
 	#[conduwuit_macros::async_test]
 	async fn startup_refuses_short_ids_without_import_marker() {
 		let _serial = crate::DB_TEST_MUTEX.lock().await;
-		let _ = rustls::crypto::ring::default_provider().install_default();
+		let _ = conduwuit::tls::ring_provider().install_default();
 		let count = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
 		let db_path = std::env::temp_dir().join(format!(
 			"conduwuit_services_marker_test_{}_{}",

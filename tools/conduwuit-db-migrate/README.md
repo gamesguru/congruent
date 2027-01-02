@@ -13,17 +13,20 @@ redb records use the production table name and composite-key encoding from
 `src/database/engine/redb.rs`.
 
 Export defaults to every source column family except `default`, the mtxdb-owned
-event/DAG/signing-key families, and derived or obsolete maps. This includes the
-legacy short-ID maps: mtxdb import builds its own short-ID index and state HAMTs
-from event identities and event records, rather than importing the legacy
-`shortstatehash_statediff` history or `roomid_shortstatehash` room selection.
-The server's v23 migration also rebuilds state HAMTs from the imported timeline.
-The `tokenids` search index is skipped; search scans event bodies directly and
-v28 drops the map. Copying these maps would only inflate metadata.redb. Legacy
-root-handle and HAMT-node maps are excluded because the importer and v23
-generate the new state data. The membership cache, join/invite counts, server
-lists, once-joined markers, relation index and referenced-event index are also
-excluded: v23 reconciles membership from the rebuilt state and derives DAG
+event/DAG/signing-key families, and derived or obsolete maps. The legacy current
+state tables (`roomid_shortstatehash` and `shortstatehash_statediff`) and the
+short-ID maps needed to resolve them are exported for v23: startup imports the
+short-ID mappings into mtxdb, and v23 uses the legacy current state as
+provisional current state only for rooms whose timeline history is incomplete.
+Their histories are never trusted as verified state, and v25/v26 retire the maps
+after v23. Both directions of the short-ID maps are needed, because old servers
+could allocate several IDs for one event or state key. The server's v23
+migration also rebuilds state HAMTs from the imported timeline. The `tokenids`
+search index is skipped; search scans event bodies directly and v28 drops the
+map. Legacy root-handle and HAMT-node maps are excluded because the importer and
+v23 generate the new state data. The membership cache, join/invite counts,
+server lists, once-joined markers, relation index and referenced-event index are
+also excluded: v23 reconciles membership from the rebuilt state and derives DAG
 indexes from event bodies. The `list` command shows the classification before
 export.
 
@@ -57,6 +60,42 @@ rewrites the file and can temporarily grow to roughly twice the database's size,
 so ensure about one database-size of free space is available. Do not run it
 while the server is using that database.
 
+`audit-state` opens an original RocksDB snapshot read-only (secondary instance)
+and audits its legacy per-event state associations without converting it. The
+legacy `shorteventid_shortstatehash` association is the state **before** each
+event, so the reader resolves each `shortstatehash_statediff` parent chain,
+replays authorized state from the event DAG (including state resolution at
+merges), and compares the replay's pre-event state with the stored association.
+It reports verified, mismatched, missing, unresolved, unauthorized and
+unverifiable events separately, supports `--room <room_id>`, `--rooms-file
+<path>` (one room per line, ignoring blank lines and `#` comments),
+`--samples <n>`, and can write every non-verified event to JSONL with
+`--suspects <path>`. `--jobs <n>` runs rooms with bounded parallelism while
+sharing one snapshot index, `--checkpoint <jsonl>` records completed rooms,
+and `--resume` skips them (discarding only a truncated trailing checkpoint
+line). Output and suspect order remain deterministic by short room id.
+Preloading the primary PDU column family is opt-in through `--pdu-cache-mb
+<n>` (default 0); it trades memory for sequential reads on full audits.
+`--trace-room <room_id> --trace-output <path>` writes mismatch diagnostics and
+reverse matches of mismatched legacy state digests against every replay
+pre/post-event snapshot for one room, truncating the output file and failing
+the audit on trace I/O errors. `--state-output <path>` writes one JSONL record
+per replayed room event (`state_before` and `state_after` LtHash digests,
+authorization result, type/key/depth metadata) plus a final `final_state`
+record for the resolved forward-extremity tips, for migration comparison; it
+requires a single `--room` and `--jobs 1`. Unreadable timeline rows or event
+bodies are counted as inventory errors and do not abort the scan. The report
+includes phase timings, PDU preload counters, and fork/replay counters for
+profiling.
+
+```text
+cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
+  audit-state /run/media/shane/shane4tb-ent/vps/wombatx/var/lib/conduwuit \
+  --rooms-file /tmp/wombatx-rooms.txt --jobs 4 \
+  --checkpoint /tmp/wombatx-state-progress.jsonl --resume \
+  --samples 20 --suspects /tmp/wombatx-state-suspects.jsonl
+```
+
 `export-mtxdb` writes one `room-<hex room id>.jsonl` per room plus
 `server-keys.jsonl`. It understands both the legacy `pduid_pdu` /
 `eventid_outlierpdu` layout and the newer `eventid_pdu` layout. It infers the
@@ -73,6 +112,11 @@ checks, while retaining source soft-fail verdicts. Pre-v20 boolean flags in
 `eventid_rejections`/`eventid_softfailed` code maps are exported with their
 codes when present. Legacy cached keys are exported as permanent keys; no notary
 payload is synthesized.
+
+Only `eventid_pduid` and `room_pducount_eventid` place an event in the timeline.
+A `pduid_pdu` body that neither mentions is exported without a position, and its
+source key and old position are listed in `unindexed-events.ndjson`. That file is
+a report, not an import input. If both indexes are empty the export is refused.
 
 ```text
 cargo run --manifest-path tools/conduwuit-db-migrate/Cargo.toml -- \
@@ -103,10 +147,11 @@ The exporter refuses an existing output directory and never writes to the
 RocksDB source. Do not start the new server until both the redb metadata import
 and the complete mtxdb import have succeeded.
 
-Archives made by an older build that excluded the legacy state maps cannot build
-room state: v20 sees no `roomid_shortstatehash`, falls back to empty HAMT roots,
-and leaves `roomid_roothandle` unwritten, so room-state reads fail with
-`Missing state for ...`. Re-export the metadata with a current build.
+Archives made by an older build that excluded the legacy state maps cannot
+recover rooms whose timeline history is incomplete: v23 has no
+`roomid_shortstatehash` / `shortstatehash_statediff` fallback for them and
+leaves their current state incomplete. Re-export the metadata with a current
+build so those maps and the legacy short-ID mappings are present.
 
 ## WombatX migration readiness (2026-11-30)
 

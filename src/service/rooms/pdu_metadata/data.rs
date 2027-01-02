@@ -1,19 +1,18 @@
-use std::{mem::size_of, sync::Arc};
+use std::{
+	collections::HashSet,
+	sync::{Arc, Weak},
+};
 
 use conduwuit::{
-	Result,
+	Result, SyncMutex,
 	arrayvec::ArrayVec,
 	debug, err,
 	matrix::{Event, PduCount},
-	utils::{
-		ReadyExt,
-		stream::{TryIgnore, WidebandExt},
-		string_from_bytes, u64_from_u8,
-	},
+	utils::{TryReadyExt, stream::TryIgnore, string_from_bytes, u64_from_u8},
 	warn,
 };
-use database::{Interfix, Map};
-use futures::{Stream, StreamExt};
+use database::{Batch, Interfix, Map, serialize_key};
+use futures::{Stream, StreamExt, TryStreamExt};
 use slipstream::{EventId, OwnedEventId, RoomId, UserId, api::Direction};
 
 use crate::{
@@ -26,6 +25,12 @@ use crate::{
 	},
 };
 
+/// The events rejected since [`Data::watch_rejections`] returned this.
+///
+/// Rejecting an event again for the same reason leaves its verdict as it was,
+/// so the stored verdict alone does not show that it was judged again.
+pub struct RejectionWatch(Arc<SyncMutex<HashSet<OwnedEventId>>>);
+
 pub(super) struct Data {
 	tofrom_relation: Arc<Map>,
 	referencedevents: Arc<Map>,
@@ -33,6 +38,11 @@ pub(super) struct Data {
 	msc2836_reported_children: Arc<Map>,
 	mtxdb_verdicts: conduwuit_mtxdb::verdicts::VerdictAdapter,
 	mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter,
+	rejection_watches: SyncMutex<Vec<Weak<SyncMutex<HashSet<OwnedEventId>>>>>,
+	/// Serializes rejection writes with watch registration, so a rejection
+	/// cannot start before a watch and write after it was registered without
+	/// being seen by that watch.
+	rejection_gate: SyncMutex<()>,
 	services: Services,
 }
 
@@ -61,34 +71,28 @@ impl Data {
 			mtxdb_room_flags: conduwuit_mtxdb::room_flags::RoomFlagsAdapter::new(
 				args.mtxdb.clone(),
 			),
+			rejection_watches: SyncMutex::default(),
+			rejection_gate: SyncMutex::default(),
 			services: Services {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 			},
 		}
 	}
 
-	pub(super) fn add_relation(&self, from: u64, to: u64) {
-		const BUFSIZE: usize = size_of::<u64>() * 2;
-
+	/// Returns storage errors, so that no caller loses a relation silently.
+	pub(super) fn try_add_relation(&self, from: u64, to: u64) -> Result<()> {
 		let key: &[u64] = &[to, from];
-		self.tofrom_relation.aput_raw::<BUFSIZE, _, _>(key, []);
+		self.tofrom_relation.try_put::<&[u64], [u8; 0]>(key, [])
 	}
 
-	pub(super) fn get_relations<'a>(
+	pub(super) fn get_relations_checked<'a>(
 		&'a self,
 		user_id: &'a UserId,
 		shortroomid: ShortRoomId,
 		target: ShortEventId,
 		from: PduCount,
 		dir: Direction,
-	) -> impl Stream<Item = PdusIterItem> + Send + 'a {
-		// Query from exact position then filter excludes it (saturating_inc could skip
-		// events at min/max boundaries).
-		//
-		// Relations currently only index normal timeline counts. `PduCount::min()`
-		// is a backfilled sentinel whose unsigned encoding lands far beyond any
-		// normal count, which would make forward pagination from the beginning
-		// return an empty stream.
+	) -> impl Stream<Item = Result<PdusIterItem>> + Send + 'a {
 		let from_unsigned = match (dir, from) {
 			| (Direction::Forward, PduCount::Backfilled(_)) => 0,
 			| _ => from.into_unsigned(),
@@ -97,34 +101,32 @@ impl Data {
 		current.extend(target.to_be_bytes());
 		current.extend(from_unsigned.to_be_bytes());
 		let current = current.as_slice();
-		match dir {
+		let target_bytes = target.to_be_bytes();
+		let stream = match dir {
 			| Direction::Forward => self.tofrom_relation.raw_keys_from(current).boxed(),
 			| Direction::Backward => self.tofrom_relation.rev_raw_keys_from(current).boxed(),
-		}
-		.ignore_err()
-		.ready_take_while(move |key| key.starts_with(&target.to_be_bytes()))
-		.map(|to_from| u64_from_u8(&to_from[8..16]))
-		.map(PduCount::from_unsigned)
-		.ready_filter(move |count| {
-			if from == PduCount::min() || from == PduCount::max() {
-				true
-			} else {
-				let count_unsigned = count.into_unsigned();
-				match dir {
-					| Direction::Forward => count_unsigned > from_unsigned,
-					| Direction::Backward => count_unsigned < from_unsigned,
-				}
-			}
-		})
-		.wide_filter_map(move |shorteventid| async move {
-			let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
-
-			let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await.ok()?;
-
-			pdu.as_mut_pdu().set_unsigned(Some(user_id));
-
-			Some((shorteventid, pdu))
-		})
+		};
+		stream
+			.ready_try_take_while(move |key| Ok(key.starts_with(&target_bytes)))
+			.ready_try_filter_map(move |key| {
+				let count = PduCount::from_unsigned(u64_from_u8(&key[8..16]));
+				let keep = if from == PduCount::min() || from == PduCount::max() {
+					true
+				} else {
+					let count_unsigned = count.into_unsigned();
+					match dir {
+						| Direction::Forward => count_unsigned > from_unsigned,
+						| Direction::Backward => count_unsigned < from_unsigned,
+					}
+				};
+				Ok(keep.then_some(count))
+			})
+			.and_then(move |shorteventid| async move {
+				let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
+				let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await?;
+				pdu.as_mut_pdu().set_unsigned(Some(user_id));
+				Ok((shorteventid, pdu))
+			})
 	}
 
 	#[inline]
@@ -136,6 +138,29 @@ impl Data {
 			let key = (room_id, prev);
 			self.referencedevents.put_raw(key, []);
 		}
+	}
+
+	/// Batch variant of [`Self::mark_as_referenced`]: one metadata commit per
+	/// batch instead of one per predecessor edge.
+	pub(super) fn mark_as_referenced_batch<'a, I>(
+		&self,
+		room_id: &RoomId,
+		event_ids: I,
+	) -> Result<()>
+	where
+		I: IntoIterator<Item = &'a EventId>,
+	{
+		let mut batch = Batch::new();
+		let mut any = false;
+		for prev in event_ids {
+			let key = serialize_key((room_id, prev)).expect("failed to serialize edge key");
+			self.referencedevents.batch_put(&mut batch, &key, []);
+			any = true;
+		}
+		if any {
+			self.referencedevents.try_apply_batch(batch)?;
+		}
+		Ok(())
 	}
 
 	pub(super) async fn is_event_referenced(&self, room_id: &RoomId, event_id: &EventId) -> bool {
@@ -281,8 +306,34 @@ impl Data {
 		})
 	}
 
+	pub(super) fn watch_rejections(&self) -> RejectionWatch {
+		let _gate = self.rejection_gate.lock();
+		let rejected = Arc::new(SyncMutex::default());
+		self.rejection_watches
+			.lock()
+			.push(Arc::downgrade(&rejected));
+		RejectionWatch(rejected)
+	}
+
+	/// Must come before the verdict is written. [`Self::clear_rejections`] looks
+	/// at the watch while it holds the verdict's write lock, so it either sees
+	/// the event here or commits before the new rejection is written.
+	fn note_rejections(&self, event_ids: &[&EventId]) {
+		self.rejection_watches.lock().retain(|watch| {
+			let Some(rejected) = watch.upgrade() else {
+				return false;
+			};
+			rejected
+				.lock()
+				.extend(event_ids.iter().map(|&event_id| event_id.to_owned()));
+			true
+		});
+	}
+
 	pub(super) fn mark_event_rejected(&self, event_id: &EventId, reason: &str) -> Result<()> {
 		let new_code = RejectionCode::parse(reason).unwrap_or(RejectionCode::Unknown);
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(&[event_id]);
 		self.update_verdict(event_id, |verdict| {
 			if verdict.rejection.is_some_and(|old| {
 				!RejectionCode::from_u8(old).is_retryable() && new_code.is_retryable()
@@ -307,6 +358,8 @@ impl Data {
 			.iter()
 			.map(|event_id| event_id.as_bytes())
 			.collect();
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(event_ids);
 		self.mtxdb_verdicts
 			.update_many(&ids, |_event_id, verdict| {
 				if verdict.rejection.is_some_and(|old| {
@@ -374,14 +427,14 @@ impl Data {
 	pub(super) fn verdict_flagged_batch(
 		&self,
 		event_ids: &[OwnedEventId],
-	) -> Result<std::collections::HashSet<OwnedEventId>> {
+	) -> Result<HashSet<OwnedEventId>> {
 		if event_ids.is_empty() {
-			return Ok(std::collections::HashSet::new());
+			return Ok(HashSet::new());
 		}
 
 		let verdicts = self.get_verdicts(event_ids)?;
 
-		let mut flagged = std::collections::HashSet::new();
+		let mut flagged = HashSet::new();
 		for (event_id, verdict) in event_ids.iter().zip(verdicts) {
 			if verdict.is_some_and(|value| value.rejection.is_some() || value.soft_fail.is_some())
 			{
@@ -394,6 +447,53 @@ impl Data {
 
 	pub(super) fn unmark_event_rejected(&self, event_id: &EventId) -> Result<()> {
 		self.update_verdict(event_id, |v| v.rejection = None)
+	}
+
+	pub(super) fn restore_rejection_if_absent(
+		&self,
+		event_id: &EventId,
+		code: RejectionCode,
+	) -> Result<()> {
+		let _gate = self.rejection_gate.lock();
+		self.note_rejections(&[event_id]);
+		self.update_verdict(event_id, |verdict| {
+			if verdict.rejection.is_none() {
+				verdict.rejection = Some(code.to_u8());
+			}
+		})
+	}
+
+	pub(super) fn clear_rejections(
+		&self,
+		rejections: &std::collections::HashMap<OwnedEventId, u8>,
+		watch: &RejectionWatch,
+	) -> Result<()> {
+		if rejections.is_empty() {
+			return Ok(());
+		}
+		let expected: std::collections::HashMap<&[u8], (&OwnedEventId, u8)> = rejections
+			.iter()
+			.map(|(event_id, code)| (event_id.as_bytes(), (event_id, *code)))
+			.collect();
+		let ids: Vec<&[u8]> = expected.keys().copied().collect();
+		let result = self
+			.mtxdb_verdicts
+			.update_many(&ids, |event_id, verdict| {
+				if let Some((event_id, code)) = expected.get(event_id)
+					&& verdict.rejection == Some(*code)
+					&& !watch.0.lock().contains(*event_id)
+				{
+					verdict.rejection = None;
+				}
+			})
+			.map_err(|error| err!(Database("Failed to clear mtxdb rejections: {error}")));
+		// Refresh even after a failure: earlier buckets may have committed.
+		for event_id in rejections.keys() {
+			if let Err(error) = self.refresh_room_flags(event_id) {
+				warn!(?error, %event_id, "Failed to refresh derived room flags after verdict update");
+			}
+		}
+		result
 	}
 
 	/// Removes any soft-fail or rejection markers applied to the target PDU
@@ -426,7 +526,7 @@ impl Data {
 				let child_bytes = key.rsplit(|&b| b == database::SEP).next()?;
 				let child = string_from_bytes(child_bytes).ok()?;
 				let child = EventId::parse(&child).ok()?;
-				let rel_type = string_from_bytes(rel_type).ok()?;
+				let rel_type = string_from_bytes(&rel_type).ok()?;
 				Some((child, rel_type))
 			})
 			.collect()

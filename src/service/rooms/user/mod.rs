@@ -192,7 +192,7 @@ pub async fn clear_all_thread_notification_counts(&self, user_id: &UserId, room_
 		.keys_prefix_raw(&userroom_prefix)
 		.ignore_err()
 		.ready_for_each(|key| {
-			self.db.userroomid_highlightcount.remove(key);
+			self.db.userroomid_highlightcount.remove(&key);
 		})
 		.await;
 
@@ -201,7 +201,7 @@ pub async fn clear_all_thread_notification_counts(&self, user_id: &UserId, room_
 		.keys_prefix_raw(&userroom_prefix)
 		.ignore_err()
 		.ready_for_each(|key| {
-			self.db.userroomid_notificationcount.remove(key);
+			self.db.userroomid_notificationcount.remove(&key);
 		})
 		.await;
 
@@ -210,7 +210,7 @@ pub async fn clear_all_thread_notification_counts(&self, user_id: &UserId, room_
 		.keys_prefix_raw(&roomuser_prefix)
 		.ignore_err()
 		.ready_for_each(|key| {
-			self.db.roomuserid_lastnotificationread.remove(key);
+			self.db.roomuserid_lastnotificationread.remove(&key);
 		})
 		.await;
 }
@@ -366,7 +366,7 @@ pub async fn delete_room_tokens(&self, room_id: &RoomId) -> Result<usize> {
 		.roomsynctoken_shortstatehash
 		.keys_prefix_raw(prefix)
 		.ready_try_fold(0_usize, |acc, key| {
-			self.db.roomsynctoken_shortstatehash.remove(key);
+			self.db.roomsynctoken_shortstatehash.remove(&key);
 			Ok(acc.saturating_add(1))
 		})
 		.await?;

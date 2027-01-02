@@ -299,7 +299,7 @@ impl Service {
 				{
 					self.services
 						.pdu_metadata
-						.add_relation(*count, related_count);
+						.try_add_relation(*count, related_count)?;
 					stats.repaired_relations = stats.repaired_relations.saturating_add(1);
 				}
 			}

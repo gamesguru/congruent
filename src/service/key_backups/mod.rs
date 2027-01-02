@@ -75,7 +75,7 @@ pub async fn delete_backup(&self, user_id: &UserId, version: &str) {
 		.keys_prefix_raw(&key)
 		.ignore_err()
 		.ready_for_each(|outdated_key| {
-			self.db.backupkeyid_backup.remove(outdated_key);
+			self.db.backupkeyid_backup.remove(&outdated_key);
 		})
 		.await;
 }
@@ -103,15 +103,15 @@ pub async fn update_backup<'a>(
 
 #[implement(Service)]
 pub async fn get_latest_backup_version(&self, user_id: &UserId) -> Result<String> {
-	type Key<'a> = (OwnedUserId, &'a str);
+	type Key = (OwnedUserId, String);
 
 	let last_possible_key = (user_id, u64::MAX);
 	self.db
 		.backupid_algorithm
 		.rev_keys_from(&last_possible_key)
 		.ignore_err()
-		.ready_take_while(|(user_id_, _): &Key<'_>| user_id_ == user_id)
-		.map(|(_, version): Key<'_>| version.to_owned())
+		.ready_take_while(|(user_id_, _): &Key| user_id_ == user_id)
+		.map(|(_, version): Key| version)
 		.next()
 		.await
 		.ok_or_else(|| err!(Request(NotFound("No backup versions found"))))
@@ -122,16 +122,16 @@ pub async fn get_latest_backup(
 	&self,
 	user_id: &UserId,
 ) -> Result<(String, Raw<BackupAlgorithm>)> {
-	type Key<'a> = (OwnedUserId, &'a str);
-	type KeyVal<'a> = (Key<'a>, Raw<BackupAlgorithm>);
+	type Key = (OwnedUserId, String);
+	type KeyVal = (Key, Raw<BackupAlgorithm>);
 
 	let last_possible_key = (user_id, u64::MAX);
 	self.db
 		.backupid_algorithm
 		.rev_stream_from(&last_possible_key)
 		.ignore_err()
-		.ready_take_while(|((user_id_, _), _): &KeyVal<'_>| *user_id_ == user_id)
-		.map(|((_, version), algorithm): KeyVal<'_>| (version.to_owned(), algorithm))
+		.ready_take_while(|((user_id_, _), _): &KeyVal| user_id_ == user_id)
+		.map(|((_, version), algorithm): KeyVal| (version, algorithm))
 		.next()
 		.await
 		.ok_or_else(|| err!(Request(NotFound("No backup found"))))
@@ -195,8 +195,8 @@ pub async fn get_all(
 	user_id: &UserId,
 	version: &str,
 ) -> BTreeMap<OwnedRoomId, RoomKeyBackup> {
-	type Key<'a> = (Ignore, Ignore, OwnedRoomId, &'a str);
-	type KeyVal<'a> = (Key<'a>, Raw<KeyBackupData>);
+	type Key = (Ignore, Ignore, OwnedRoomId, String);
+	type KeyVal = (Key, Raw<KeyBackupData>);
 
 	let mut rooms = BTreeMap::<OwnedRoomId, RoomKeyBackup>::new();
 	let default = || RoomKeyBackup { sessions: BTreeMap::new() };
@@ -206,12 +206,12 @@ pub async fn get_all(
 		.backupkeyid_backup
 		.stream_prefix(&prefix)
 		.ignore_err()
-		.ready_for_each(|((_, _, room_id, session_id), key_backup_data): KeyVal<'_>| {
+		.ready_for_each(|((_, _, room_id, session_id), key_backup_data): KeyVal| {
 			rooms
 				.entry(room_id)
 				.or_insert_with(default)
 				.sessions
-				.insert(session_id.into(), key_backup_data);
+				.insert(session_id, key_backup_data);
 		})
 		.await;
 
@@ -225,16 +225,14 @@ pub async fn get_room(
 	version: &str,
 	room_id: &RoomId,
 ) -> BTreeMap<String, Raw<KeyBackupData>> {
-	type KeyVal<'a> = ((Ignore, Ignore, Ignore, &'a str), Raw<KeyBackupData>);
+	type KeyVal = ((Ignore, Ignore, Ignore, String), Raw<KeyBackupData>);
 
 	let prefix = (user_id, version, room_id, Interfix);
 	self.db
 		.backupkeyid_backup
 		.stream_prefix(&prefix)
 		.ignore_err()
-		.map(|((.., session_id), key_backup_data): KeyVal<'_>| {
-			(session_id.to_owned(), key_backup_data)
-		})
+		.map(|((.., session_id), key_backup_data): KeyVal| (session_id, key_backup_data))
 		.collect()
 		.await
 }
@@ -259,7 +257,7 @@ pub async fn delete_all_keys(&self, user_id: &UserId, version: &str) {
 		.backupkeyid_backup
 		.keys_prefix_raw(&key)
 		.ignore_err()
-		.ready_for_each(|outdated_key| self.db.backupkeyid_backup.remove(outdated_key))
+		.ready_for_each(|outdated_key| self.db.backupkeyid_backup.remove(&outdated_key))
 		.await;
 }
 
@@ -271,7 +269,7 @@ pub async fn delete_room_keys(&self, user_id: &UserId, version: &str, room_id: &
 		.keys_prefix_raw(&key)
 		.ignore_err()
 		.ready_for_each(|outdated_key| {
-			self.db.backupkeyid_backup.remove(outdated_key);
+			self.db.backupkeyid_backup.remove(&outdated_key);
 		})
 		.await;
 }
@@ -290,7 +288,7 @@ pub async fn delete_room_key(
 		.keys_prefix_raw(&key)
 		.ignore_err()
 		.ready_for_each(|outdated_key| {
-			self.db.backupkeyid_backup.remove(outdated_key);
+			self.db.backupkeyid_backup.remove(&outdated_key);
 		})
 		.await;
 }

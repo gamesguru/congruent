@@ -82,7 +82,7 @@ pub fn servers_invite_via<'a>(
 		.roomid_inviteviaservers
 		.stream_raw_prefix(room_id)
 		.ignore_err()
-		.filter_map(|(_, servers): (&[u8], &[u8])| {
+		.filter_map(|(_, servers): (Vec<u8>, Vec<u8>)| {
 			let server = servers
 				.split(|&b| b == 0xFF)
 				.next_back()

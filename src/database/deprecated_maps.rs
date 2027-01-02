@@ -17,10 +17,12 @@ const MAP_NAMES: &[&str] = &[
 	"eventid_softfailed",
 	"eventid_status",
 	"roomid_shortroomid",
+	"roomid_shortstatehash",
 	"shorteventid_authchain",
 	"shorteventid_eventid",
 	"server_signingkeys",
 	"shorteventid_shortauthevents",
+	"shortstatehash_statediff",
 	"shortstatekey_statekey",
 	"statekey_shortstatekey",
 ];

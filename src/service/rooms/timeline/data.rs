@@ -7,7 +7,7 @@ use std::{
 };
 
 use conduwuit::{
-	Err, Event, PduCount, PduEvent, Result, at, err,
+	Err, Error, Event, PduCount, PduEvent, Result, at, err,
 	matrix::pdu::{TimelineKey, TopoToken},
 	result::NotFound,
 	utils::{
@@ -54,6 +54,70 @@ struct Services {
 
 pub type PdusIterItem = (PduCount, PduEvent);
 pub type TopoIterItem = (TopoToken, PduEvent);
+
+/// Diagnostics for a timeline index read. Any error or malformed row means the
+/// audit inventory is incomplete and must not be treated as clean.
+#[derive(Debug, Default, Clone)]
+pub(super) struct TimelineReadDiagnostics {
+	pub index_errors: usize,
+	pub malformed_entries: usize,
+	pub samples: Vec<String>,
+	pub unreadable_events: Vec<OwnedEventId>,
+}
+
+impl TimelineReadDiagnostics {
+	const MAX_SAMPLES: usize = 20;
+
+	fn record_sample(&mut self, sample: String) {
+		if self.samples.len() < Self::MAX_SAMPLES {
+			self.samples.push(sample);
+		}
+	}
+
+	pub(super) fn record_index_error(&mut self, error: &str) {
+		self.index_errors = self.index_errors.saturating_add(1);
+		self.record_sample(format!("index: {error}"));
+	}
+
+	pub(super) fn record_malformed(&mut self, error: &str) {
+		self.malformed_entries = self.malformed_entries.saturating_add(1);
+		self.record_sample(format!("malformed: {error}"));
+	}
+
+	/// Count an event whose body could not be used, and log it. Samples are
+	/// capped, so the log is the complete list of affected events.
+	pub(super) fn record_event_body_error(&mut self, event_id: &EventId, error: &EventBodyError) {
+		warn!(%event_id, "timeline read: {error}");
+		self.unreadable_events.push(event_id.to_owned());
+		let message = format!("{error} for {event_id}");
+		match error {
+			| EventBodyError::Malformed(_) => self.record_malformed(&message),
+			| EventBodyError::Missing | EventBodyError::Storage(_) =>
+				self.record_index_error(&message),
+		}
+	}
+}
+
+/// Why an event in the timeline has no usable body.
+#[derive(Debug)]
+pub(super) enum EventBodyError {
+	/// The store was read and holds no body for the event.
+	Missing,
+	/// A body is stored but is not a valid event.
+	Malformed(Error),
+	/// The store could not be read, so whether a body exists is unknown.
+	Storage(Arc<conduwuit_mtxdb::StorageError>),
+}
+
+impl std::fmt::Display for EventBodyError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			| Self::Missing => f.write_str("event body missing from mtxdb"),
+			| Self::Malformed(error) => write!(f, "event body malformed ({error})"),
+			| Self::Storage(error) => write!(f, "event body read failed ({error})"),
+		}
+	}
+}
 
 fn legacy_forward_item_is_after_cursor(
 	item: TopoToken,
@@ -103,9 +167,9 @@ impl Data {
 		let prefix = current.shortroomid();
 		let mut last_count = self
 			.room_pducount_eventid
-			.rev_raw_stream_from(&current)
+			.rev_raw_stream_prefix_from(&prefix, &current)
 			.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-			.map_ok(|(key, _)| RawPduId::from(key).pdu_count())
+			.map_ok(|(key, _)| RawPduId::from(key.as_slice()).pdu_count())
 			.try_next()
 			.await?
 			.unwrap_or(PduCount::min());
@@ -222,6 +286,33 @@ impl Data {
 		Ok((pdu, json))
 	}
 
+	/// Fetch a batch of event bodies from one room, returning one result per
+	/// requested ID in the requested order.
+	///
+	/// This is a single mtxdb read unless that read fails, in which case the
+	/// failure is narrowed down to the unreadable events. One bad record never
+	/// discards the rest of the batch.
+	pub(super) fn get_room_event_pdus_batch(
+		&self,
+		room_id: &RoomId,
+		event_ids: &[OwnedEventId],
+	) -> Vec<Result<PduEvent, EventBodyError>> {
+		let ids: Vec<&[u8]> = event_ids.iter().map(OwnedEventId::as_bytes).collect();
+		self.mtxdb_events
+			.get_events_isolated(room_id.as_bytes(), &ids)
+			.into_iter()
+			.zip(event_ids)
+			.map(|(body, event_id)| {
+				let body = body
+					.map_err(EventBodyError::Storage)?
+					.ok_or(EventBodyError::Missing)?;
+				with_event_id(event_id.as_bytes(), body)
+					.and_then(|bytes| database::from_json_slice(&bytes))
+					.map_err(EventBodyError::Malformed)
+			})
+			.collect()
+	}
+
 	/// Directly get raw PDU bytes from the authoritative mtxdb event store.
 	pub(super) fn get_pdu_and_raw_bytes(
 		&self,
@@ -273,6 +364,13 @@ impl Data {
 		prevs
 	}
 
+	/// Reads prev_events from PDU JSON without writing any short-ID or
+	/// predecessor cache entries.
+	fn fallback_prev_events_checked(&self, event_id: &EventId) -> Result<HashSet<OwnedEventId>> {
+		let (pdu, _) = self.get_from_eventid_pdu(event_id)?;
+		Ok(pdu.prev_events().map(ToOwned::to_owned).collect())
+	}
+
 	/// Reads prev_events from PDU JSON and lazily populates the
 	/// `shortprevevents` cache so future lookups avoid full JSON
 	/// deserialization.
@@ -303,6 +401,27 @@ impl Data {
 		prevs
 	}
 
+	async fn fallback_prev_events_for_reader(
+		&self,
+		event_id: &EventId,
+		read_only: bool,
+		diagnostics: &mut TimelineReadDiagnostics,
+	) -> HashSet<OwnedEventId> {
+		if read_only {
+			match self.fallback_prev_events_checked(event_id) {
+				| Ok(prevs) => prevs,
+				| Err(e) => {
+					diagnostics.record_index_error(&format!(
+						"predecessor PDU unreadable for {event_id}: {e}"
+					));
+					HashSet::new()
+				},
+			}
+		} else {
+			self.fallback_and_cache_prev_events(event_id).await
+		}
+	}
+
 	/// Lightweight collection of all timeline entries for a room, suitable
 	/// for reorder-timeline. Returns:
 	///  - `entries`: event_id → (PduCount, origin_server_ts)
@@ -311,7 +430,7 @@ impl Data {
 	///
 	/// This avoids deserializing full PDU JSON by reading only the
 	/// small bincode `EventMetadata` and packed `shorteventid_shortprevevents`
-	/// tables — orders of magnitude cheaper for large rooms.
+	/// tables — orders of magnitude cheaper than large rooms.
 	pub(super) async fn collect_reorder_entries(
 		&self,
 		room_id: &RoomId,
@@ -320,12 +439,52 @@ impl Data {
 		HashMap<OwnedEventId, HashSet<OwnedEventId>>,
 		HashMap<OwnedEventId, rooms::timeline::EventMetadata>,
 	)> {
-		let shortroomid = self.services.short.get_or_create_shortroomid(room_id).await;
-		let seek_backfill =
-			Self::pdu_count_to_id(shortroomid, PduCount::min(), Direction::Forward);
-		let seek_normal =
-			Self::pdu_count_to_id(shortroomid, PduCount::Normal(0), Direction::Forward);
-		let prefix = seek_backfill.shortroomid();
+		let (entries, graph, metadata_cache, _diagnostics) =
+			self.collect_reorder_entries_inner(room_id, false).await?;
+		Ok((entries, graph, metadata_cache))
+	}
+
+	/// Read-only variant of [`Self::collect_reorder_entries`]. It never
+	/// allocates short IDs, writes legacy mirrors, or populates predecessor
+	/// cache entries. Index read failures and malformed rows are returned as
+	/// diagnostics instead of silently truncating the inventory.
+	pub(super) async fn collect_reorder_entries_read_only(
+		&self,
+		room_id: &RoomId,
+	) -> Result<(
+		HashMap<OwnedEventId, (PduCount, u64, u64)>,
+		HashMap<OwnedEventId, HashSet<OwnedEventId>>,
+		HashMap<OwnedEventId, rooms::timeline::EventMetadata>,
+		TimelineReadDiagnostics,
+	)> {
+		self.collect_reorder_entries_inner(room_id, true).await
+	}
+
+	async fn collect_reorder_entries_inner(
+		&self,
+		room_id: &RoomId,
+		read_only: bool,
+	) -> Result<(
+		HashMap<OwnedEventId, (PduCount, u64, u64)>,
+		HashMap<OwnedEventId, HashSet<OwnedEventId>>,
+		HashMap<OwnedEventId, rooms::timeline::EventMetadata>,
+		TimelineReadDiagnostics,
+	)> {
+		let mut diagnostics = TimelineReadDiagnostics::default();
+		let shortroomid = if read_only {
+			match self.services.short.get_shortroomid_read_only(room_id).await {
+				| Ok(short) => Some(short),
+				| Err(e) if e.is_not_found() => None,
+				| Err(e) => {
+					diagnostics.record_index_error(&format!(
+						"short room id lookup failed for {room_id}: {e}"
+					));
+					None
+				},
+			}
+		} else {
+			Some(self.services.short.get_or_create_shortroomid(room_id).await)
+		};
 
 		let mut entries: HashMap<OwnedEventId, (PduCount, u64, u64)> = HashMap::new();
 		let mut graph: HashMap<OwnedEventId, HashSet<OwnedEventId>> = HashMap::new();
@@ -336,58 +495,182 @@ impl Data {
 		// No JSON deserialization — just raw key/value from room_pducount_eventid.
 		let mut all_event_ids: Vec<(PduCount, OwnedEventId)> = Vec::new();
 
-		// Iterate backfill range
-		let backfill_stream = self.room_pducount_eventid.raw_stream_from(&seek_backfill);
-		pin_mut!(backfill_stream);
-		while let Some(Ok((key, val))) = backfill_stream.next().await {
-			if !key.starts_with(&prefix) {
-				break;
+		if let Some(shortroomid) = shortroomid {
+			let seek_backfill =
+				Self::pdu_count_to_id(shortroomid, PduCount::min(), Direction::Forward);
+			let seek_normal =
+				Self::pdu_count_to_id(shortroomid, PduCount::Normal(0), Direction::Forward);
+			let prefix = seek_backfill.shortroomid();
+
+			// Iterate backfill range
+			let backfill_stream = self
+				.room_pducount_eventid
+				.raw_stream_prefix_from(&prefix, &seek_backfill);
+			pin_mut!(backfill_stream);
+			loop {
+				match backfill_stream.next().await {
+					| None => break,
+					| Some(Err(e)) => {
+						diagnostics.record_index_error(&format!(
+							"backfill timeline index read failed for {room_id}: {e}"
+						));
+						break;
+					},
+					| Some(Ok((key, val))) => {
+						if !key.starts_with(&prefix) {
+							break;
+						}
+						if key.len() != 16 {
+							diagnostics.record_malformed(&format!(
+								"backfill timeline key has invalid length {}",
+								key.len()
+							));
+							continue;
+						}
+						let pdu_id = RawPduId::from(key.as_slice());
+						let count = pdu_id.pdu_count();
+						if matches!(count, PduCount::Normal(_)) {
+							break; // crossed into normal range
+						}
+						if let Ok(s) = std::str::from_utf8(&val) {
+							if let Ok(event_id) = OwnedEventId::parse(s) {
+								all_event_ids.push((count, event_id));
+							} else {
+								diagnostics.record_malformed(
+									"backfill timeline row has an invalid event ID",
+								);
+							}
+						} else {
+							diagnostics.record_malformed(
+								"backfill timeline row has invalid UTF-8 event ID",
+							);
+						}
+					},
+				}
 			}
-			let pdu_id = RawPduId::from(key);
-			let count = pdu_id.pdu_count();
-			if matches!(count, PduCount::Normal(_)) {
-				break; // crossed into normal range
-			}
-			if let Ok(s) = std::str::from_utf8(val) {
-				if let Ok(event_id) = OwnedEventId::parse(s) {
-					all_event_ids.push((count, event_id));
+
+			// Iterate normal range
+			let normal_stream = self
+				.room_pducount_eventid
+				.raw_stream_prefix_from(&prefix, &seek_normal);
+			pin_mut!(normal_stream);
+			loop {
+				match normal_stream.next().await {
+					| None => break,
+					| Some(Err(e)) => {
+						diagnostics.record_index_error(&format!(
+							"normal timeline index read failed for {room_id}: {e}"
+						));
+						break;
+					},
+					| Some(Ok((key, val))) => {
+						if !key.starts_with(&prefix) {
+							break;
+						}
+						if key.len() != 16 {
+							diagnostics.record_malformed(&format!(
+								"normal timeline key has invalid length {}",
+								key.len()
+							));
+							continue;
+						}
+						let pdu_id = RawPduId::from(key.as_slice());
+						let count = pdu_id.pdu_count();
+						if let Ok(s) = std::str::from_utf8(&val) {
+							if let Ok(event_id) = OwnedEventId::parse(s) {
+								all_event_ids.push((count, event_id));
+							} else {
+								diagnostics.record_malformed(
+									"normal timeline row has an invalid event ID",
+								);
+							}
+						} else {
+							diagnostics.record_malformed(
+								"normal timeline row has invalid UTF-8 event ID",
+							);
+						}
+						if all_event_ids.len().is_multiple_of(10000) {
+							smol::future::yield_now().await;
+						}
+					},
 				}
 			}
 		}
 
-		// Iterate normal range
-		let normal_stream = self.room_pducount_eventid.raw_stream_from(&seek_normal);
-		pin_mut!(normal_stream);
-		while let Some(Ok((key, val))) = normal_stream.next().await {
-			if !key.starts_with(&prefix) {
-				break;
-			}
-			let pdu_id = RawPduId::from(key);
-			let count = pdu_id.pdu_count();
-			if let Ok(s) = std::str::from_utf8(val) {
-				if let Ok(event_id) = OwnedEventId::parse(s) {
-					all_event_ids.push((count, event_id));
-				}
-			}
-			if all_event_ids.len().is_multiple_of(10000) {
-				smol::future::yield_now().await;
+		if read_only && !all_event_ids.is_empty() {
+			match self.mtxdb_timeline.latest_entry(room_id.as_bytes()) {
+				| Ok(Some(entry)) => match self.mtxdb_events.locate_event_by_node(&entry.node_id)
+				{
+					| Ok(Some((event_id_bytes, _))) => {
+						let event_id = std::str::from_utf8(&event_id_bytes)
+							.ok()
+							.and_then(|event_id| OwnedEventId::parse(event_id).ok());
+						if !event_id.is_some_and(|event_id| {
+							all_event_ids
+								.iter()
+								.any(|(_, legacy_id)| *legacy_id == event_id)
+						}) {
+							diagnostics.record_index_error(&format!(
+								"mtxdb timeline tip for {room_id} is missing from the legacy \
+								 timeline 								 index"
+							));
+						}
+					},
+					| Ok(None) => diagnostics.record_index_error(&format!(
+						"mtxdb timeline tip {} references an unknown event node",
+						entry.stream_ordering
+					)),
+					| Err(e) => diagnostics.record_index_error(&format!(
+						"mtxdb timeline tip lookup failed for {room_id}: {e}"
+					)),
+				},
+				| Ok(None) => {},
+				| Err(e) => diagnostics.record_index_error(&format!(
+					"mtxdb timeline tip scan failed for {room_id}: {e}"
+				)),
 			}
 		}
 
 		if all_event_ids.is_empty() {
-			if let Ok(entries) = self.mtxdb_timeline.all_room_entries(room_id.as_bytes()) {
-				for entry in entries {
-					let count = PduCount::from_signed(entry.stream_ordering);
-					if let Ok(Some((event_id_bytes, _))) =
-						self.mtxdb_events.locate_event_by_node(&entry.node_id)
-					{
-						if let Ok(event_id_str) = std::str::from_utf8(&event_id_bytes) {
-							if let Ok(event_id) = OwnedEventId::parse(event_id_str) {
-								all_event_ids.push((count, event_id));
-							}
+			match self.mtxdb_timeline.all_room_entries(room_id.as_bytes()) {
+				| Ok(entries) =>
+					for entry in entries {
+						let count = PduCount::from_signed(entry.stream_ordering);
+						match self.mtxdb_events.locate_event_by_node(&entry.node_id) {
+							| Ok(Some((event_id_bytes, _))) => {
+								if let Ok(event_id_str) = std::str::from_utf8(&event_id_bytes) {
+									if let Ok(event_id) = OwnedEventId::parse(event_id_str) {
+										all_event_ids.push((count, event_id));
+									} else {
+										diagnostics.record_malformed(
+											"mtxdb timeline entry has an invalid event ID",
+										);
+									}
+								} else {
+									diagnostics.record_malformed(
+										"mtxdb timeline entry has invalid UTF-8 event ID",
+									);
+								}
+							},
+							| Ok(None) => {
+								diagnostics.record_malformed(&format!(
+									"mtxdb timeline entry {} references an unknown event node",
+									entry.stream_ordering
+								));
+							},
+							| Err(e) => {
+								diagnostics.record_index_error(&format!(
+									"mtxdb event locator lookup failed for {}: {e}",
+									entry.stream_ordering
+								));
+							},
 						}
-					}
-				}
+					},
+				| Err(e) => {
+					diagnostics.record_index_error(&format!(
+						"mtxdb timeline scan failed for {room_id}: {e}"
+					));
+				},
 			}
 		}
 
@@ -395,11 +678,17 @@ impl Data {
 		// resolve prev_events from the shortprevevents table.
 		for (count, event_id) in &all_event_ids {
 			// Read metadata
-			let meta_opt = if let Ok(bytes) = self.eventid_metadata.get(event_id.as_bytes()).await
-			{
-				rooms::timeline::EventMetadata::from_bincode(&bytes).ok()
-			} else {
-				None
+			let meta_opt = match self.eventid_metadata.get(event_id.as_bytes()).await {
+				| Ok(bytes) => match rooms::timeline::EventMetadata::from_bincode(&bytes) {
+					| Ok(meta) => Some(meta),
+					| Err(e) => {
+						diagnostics.record_malformed(&format!(
+							"event metadata for {event_id} could not be decoded: {e}"
+						));
+						None
+					},
+				},
+				| Err(_) => None,
 			};
 
 			let (ts, depth) = if let Some(ref m) = meta_opt {
@@ -407,6 +696,9 @@ impl Data {
 			} else if let Ok((pdu, _)) = self.get_from_eventid_pdu(event_id) {
 				(pdu.origin_server_ts().get(), pdu.depth())
 			} else {
+				diagnostics.record_index_error(&format!(
+					"PDU body unreadable while collecting timeline metadata for {event_id}"
+				));
 				(0, 0)
 			};
 
@@ -419,28 +711,56 @@ impl Data {
 			// Resolve prev_events via shorteventid → shortprevevents → eventid
 			let prev_events: HashSet<OwnedEventId> =
 				if let Ok(short_eid) = self.services.short.get_shorteventid(event_id).await {
-					if let Ok(short_prevs) = self.get_shortprevevents(short_eid).await {
-						if !short_prevs.is_empty() {
+					match self.get_shortprevevents(short_eid).await {
+						| Ok(short_prevs) if !short_prevs.is_empty() => {
 							let mut prevs = HashSet::with_capacity(short_prevs.len());
+							let mut complete = true;
 							for short_prev in short_prevs {
-								if let Ok(prev_id) = self
+								match self
 									.services
 									.short
 									.get_eventid_from_short::<OwnedEventId>(short_prev)
 									.await
 								{
-									prevs.insert(prev_id);
+									| Ok(prev_id) => {
+										prevs.insert(prev_id);
+									},
+									| Err(e) => {
+										complete = false;
+										diagnostics.record_malformed(&format!(
+											"predecessor short ID for {event_id} could not be \
+											 resolved: {e}"
+										));
+									},
 								}
 							}
-							prevs
-						} else {
-							self.fallback_and_cache_prev_events(event_id).await
-						}
-					} else {
-						self.fallback_and_cache_prev_events(event_id).await
+							if complete {
+								prevs
+							} else if read_only {
+								match self.fallback_prev_events_checked(event_id) {
+									| Ok(fallback) => fallback,
+									| Err(e) => {
+										diagnostics.record_index_error(&format!(
+											"predecessor PDU unreadable for {event_id}: {e}"
+										));
+										prevs
+									},
+								}
+							} else {
+								self.fallback_and_cache_prev_events(event_id).await
+							}
+						},
+						| Ok(_) | Err(_) =>
+							self.fallback_prev_events_for_reader(
+								event_id,
+								read_only,
+								&mut diagnostics,
+							)
+							.await,
 					}
 				} else {
-					self.fallback_and_cache_prev_events(event_id).await
+					self.fallback_prev_events_for_reader(event_id, read_only, &mut diagnostics)
+						.await
 				};
 
 			graph.insert(event_id.clone(), prev_events);
@@ -454,7 +774,7 @@ impl Data {
 			}
 		}
 
-		Ok((entries, graph, metadata_cache))
+		Ok((entries, graph, metadata_cache, diagnostics))
 	}
 
 	pub(super) async fn fix_pdu_event_ids(&self) -> Result<usize> {
@@ -465,9 +785,9 @@ impl Data {
 		pin_mut!(iter);
 
 		while let Some((event_id_bytes, pdu_id_bytes)) = iter.try_next().await? {
-			if let Ok(event_id_str) = std::str::from_utf8(event_id_bytes) {
+			if let Ok(event_id_str) = std::str::from_utf8(&event_id_bytes) {
 				if let Ok(event_id) = OwnedEventId::parse(event_id_str) {
-					let _pdu_id: RawPduId = pdu_id_bytes.into();
+					let _pdu_id = RawPduId::from(pdu_id_bytes.as_slice());
 					if let Ok(mut json) = self.get_pdu_json(&event_id) {
 						if !json.contains_key("event_id") {
 							json.insert(
@@ -512,7 +832,7 @@ impl Data {
 		let keys = self
 			.roomid_topologicalorder_pducount
 			.raw_stream_prefix(&prefix)
-			.map_ok(|(key, _)| key.to_vec())
+			.map_ok(|(key, _)| key)
 			.try_collect::<Vec<_>>()
 			.await?;
 
@@ -959,9 +1279,9 @@ impl Data {
 		let pdu_ids = self
 			.room_pducount_eventid
 			.rev_keys_raw_from(&before_pdu)
-			.ready_try_take_while(move |pdu_bytes: &&[u8]| Ok(pdu_bytes.starts_with(&prefix)))
-			.ready_and_then(|pdu_bytes: &[u8]| {
-				let pdu_id = RawPduId::from(pdu_bytes);
+			.ready_try_take_while(move |pdu_bytes: &Vec<u8>| Ok(pdu_bytes.starts_with(&prefix)))
+			.ready_and_then(|pdu_bytes: Vec<u8>| {
+				let pdu_id = RawPduId::from(pdu_bytes.as_slice());
 				Ok(pdu_id.pdu_count())
 			});
 
@@ -980,9 +1300,9 @@ impl Data {
 		let pdu_ids = self
 			.room_pducount_eventid
 			.keys_raw_from(&after_pdu)
-			.ready_try_take_while(move |pdu_bytes: &&[u8]| Ok(pdu_bytes.starts_with(&prefix)))
-			.ready_and_then(|pdu_bytes: &[u8]| {
-				let pdu_id = RawPduId::from(pdu_bytes);
+			.ready_try_take_while(move |pdu_bytes: &Vec<u8>| Ok(pdu_bytes.starts_with(&prefix)))
+			.ready_and_then(|pdu_bytes: Vec<u8>| {
+				let pdu_id = RawPduId::from(pdu_bytes.as_slice());
 				Ok(pdu_id.pdu_count())
 			});
 
@@ -1105,28 +1425,14 @@ impl Data {
 			.mtxdb_events
 			.get_events(room_id.as_bytes(), &event_id_bytes)
 			.map_err(|error| err!(Database("mtxdb auth-context lookup failed: {error}")))?;
-		let verdicts = if event_id_bytes.is_empty() {
-			Vec::new()
-		} else {
-			self.mtxdb_verdicts
-				.get_many(&event_id_bytes)
-				.map_err(|error| {
-					err!(Database("mtxdb auth-context verdict lookup failed: {error}"))
-				})?
-		};
 
 		let mut auth_context = Vec::with_capacity(event_ids.len());
-		for (event_id, (bytes, verdict)) in event_ids.iter().zip(pdus.into_iter().zip(verdicts)) {
+		for (event_id, bytes) in event_ids.iter().zip(pdus) {
 			let Some(bytes) = bytes else {
-				continue;
+				return Err(err!(Database(
+					"mtxdb auth-context event {event_id} is missing from room {room_id}"
+				)));
 			};
-			// A body can be pre-persisted before its auth check (fetched state
-			// batches) and only marked with a retryable "pending" rejection.
-			// Such an event has no validated auth verdict yet, and a permanently
-			// rejected event must never be trusted as auth context either.
-			if verdict.is_some_and(|verdict| verdict.rejection.is_some()) {
-				continue;
-			}
 			let bytes = with_event_id(event_id.as_bytes(), bytes)?;
 			let pdu: PduEvent = database::from_json_slice(&bytes).map_err(|error| {
 				err!(Database("failed to decode mtxdb auth-context event {event_id}: {error}"))
@@ -1834,12 +2140,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					// Clone raw bytes to owned before async resolve to avoid
-					// RocksDB cursor invalidation through try_buffered
-					.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
-					.and_then(move |(key, val)| async move { self.resolve_pdu((&key, &val)) })
+					.and_then(move |item| async move { self.resolve_pdu(item) })
 			})
 			.inspect_err(|e| conduwuit::warn!("pdus_rev count_to_id failed: {e}"))
 			.try_flatten_stream()
@@ -1866,12 +2169,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.raw_stream_from(&current)
+					.raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					// Clone raw bytes to owned before async resolve to avoid
-					// RocksDB cursor invalidation through try_buffered
-					.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
-					.and_then(move |(key, val)| async move { self.resolve_pdu((&key, &val)) })
+					.and_then(move |item| async move { self.resolve_pdu(item) })
 			})
 			.try_flatten_stream()
 	}
@@ -2013,9 +2313,9 @@ mod boundary_tests {
 impl Data {
 	/// Resolve a (pdu_id, event_id_bytes) pair from `room_pducount_eventid`
 	/// into a full `PdusIterItem` by looking up the PDU JSON in mtxdb.
-	fn resolve_pdu(&self, (pdu_id, event_id_bytes): KeyVal<'_>) -> Result<PdusIterItem> {
-		let json_bytes = self.get_event_json_bytes(event_id_bytes)?;
-		Self::parse_json_slice(None, (pdu_id, &json_bytes))
+	fn resolve_pdu(&self, (pdu_id, event_id_bytes): KeyVal<'static>) -> Result<PdusIterItem> {
+		let json_bytes = self.get_event_json_bytes(&event_id_bytes)?;
+		Self::parse_json_slice(None, (&pdu_id, &json_bytes))
 	}
 
 	/// Resolve a batch of `pdu_id`s via the two-hop path:
@@ -2112,11 +2412,13 @@ impl Data {
 				self.legacy_seek_topo_key(room_id, until.pdu_count, &current, Direction::Backward)
 					.await?
 			} else {
-				// Resume concrete topo tokens from the top of the room's topo index, then
-				// trim by the exact token boundary below. Seeking directly from
-				// `(until.depth, until.count)` misses older events which are inserted later
-				// (e.g. backfill gap-fillers) but sort *before* the stale token.
-				Self::topo_pducount_key(&current, u64::MAX)
+				// The token key is the exact boundary for this page. A reverse range from it
+				// includes every key <= the boundary, including older events inserted later
+				// (e.g. backfill gap-fillers) that sort before the token. Starting at the top
+				// of the room and filtering down would reread all newer events for every page.
+				token_topo_key
+					.clone()
+					.expect("non-legacy token has a topo boundary key")
 			};
 
 			conduwuit::debug!(
@@ -2135,9 +2437,10 @@ impl Data {
 
 			let raw_stream = self
 				.roomid_topologicalorder_pducount
-				.rev_raw_stream_from(&topo_key)
+				.rev_raw_stream_prefix_from(&prefix, &topo_key)
 				.ready_try_filter_map(move |(key, val)| match &token_topo_key {
-					| Some(token_topo_key) if key > token_topo_key.as_slice() => Ok(None),
+					| Some(token_topo_key) if key.as_slice() > token_topo_key.as_slice() =>
+						Ok(None),
 					| _ => Ok(Some((key, val))),
 				});
 			Ok(self
@@ -2226,7 +2529,7 @@ impl Data {
 
 			let raw_stream = self
 				.roomid_topologicalorder_pducount
-				.raw_stream_from(&topo_key);
+				.raw_stream_prefix_from(&prefix, &topo_key);
 			Ok(self
 				.parse_topo_stream(raw_stream, prefix)
 				.ready_try_filter_map(move |item| match count_floor {
@@ -2245,9 +2548,9 @@ impl Data {
 
 	fn parse_json_slice(
 		room_id: Option<&RoomId>,
-		(pdu_id, pdu): KeyVal<'_>,
+		(pdu_id, pdu): (&[u8], &[u8]),
 	) -> Result<PdusIterItem> {
-		let pdu_id: RawPduId = pdu_id.into();
+		let pdu_id = RawPduId::from(pdu_id);
 		let pdu = match database::from_json_slice::<PduEvent>(pdu) {
 			| Ok(p) => p,
 			| Err(e) => {
@@ -2352,11 +2655,11 @@ impl Data {
 		let prefix = token_pdu_id.shortroomid();
 		let mut stream = Box::pin(
 			self.room_pducount_eventid
-				.rev_raw_stream_from(token_pdu_id)
+				.rev_raw_stream_prefix_from(&prefix, token_pdu_id)
 				.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 		);
 		let (k, _) = stream.next().await?.ok()?;
-		let pdu_id = RawPduId::from(k);
+		let pdu_id = RawPduId::from(k.as_slice());
 		self.pdu_id_to_depth(&pdu_id).await.ok()
 	}
 
@@ -2385,23 +2688,23 @@ impl Data {
 					let nearest_pdu_id = if dir == Direction::Forward {
 						let mut stream = Box::pin(
 							self.room_pducount_eventid
-								.raw_stream_from(&token_pdu_id)
+								.raw_stream_prefix_from(&prefix, &token_pdu_id)
 								.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 						);
 						stream
 							.next()
 							.await
-							.map(|res| res.map(|(k, _)| RawPduId::from(k)))
+							.map(|res| res.map(|(k, _)| RawPduId::from(k.as_slice())))
 					} else {
 						let mut stream = Box::pin(
 							self.room_pducount_eventid
-								.rev_raw_stream_from(&token_pdu_id)
+								.rev_raw_stream_prefix_from(&prefix, &token_pdu_id)
 								.ready_try_take_while(|(k, _)| Ok(k.starts_with(&prefix))),
 						);
 						stream
 							.next()
 							.await
-							.map(|res| res.map(|(k, _)| RawPduId::from(k)))
+							.map(|res| res.map(|(k, _)| RawPduId::from(k.as_slice())))
 					};
 
 					if let Some(Ok(nearest_pdu_id)) = nearest_pdu_id {
@@ -2440,9 +2743,6 @@ impl Data {
 	) -> impl Stream<Item = Result<TopoIterItem>> + Send + 'a {
 		stream
 			.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-			// Clone raw bytes to owned before async resolve to avoid
-			// RocksDB cursor invalidation through try_buffered
-			.map_ok(|(key, val)| (key.to_vec(), val.to_vec()))
 			.try_filter_map(move |(topo_key, event_id_bytes)| async move {
 				let mut timeline_bytes = [0_u8; 16];
 				timeline_bytes.copy_from_slice(&topo_key[8..24]);
@@ -2517,7 +2817,7 @@ impl Data {
 					"parse_topo_stream: yielding"
 				);
 
-				Ok(Some((TopoToken { depth, pdu_count }, pdu)))
+				Ok(Some((TopoToken::new(depth, pdu_count), pdu)))
 			})
 	}
 
@@ -2533,10 +2833,9 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
-					.map_ok(|(_key, val)| val.to_vec())
-					.and_then(move |val| async move {
+					.and_then(move |(_key, val)| async move {
 						let s = std::str::from_utf8(&val)
 							.map_err(|e| err!(Database("Invalid UTF-8 in event ID: {e:?}")))?;
 						OwnedEventId::parse(s)
@@ -2558,10 +2857,10 @@ impl Data {
 			.map_ok(move |current| {
 				let prefix = current.shortroomid();
 				self.room_pducount_eventid
-					.rev_raw_stream_from(&current)
+					.rev_raw_stream_prefix_from(&prefix, &current)
 					.ready_try_take_while(move |(key, _)| Ok(key.starts_with(&prefix)))
 					.and_then(move |(_key, val)| async move {
-						let s = std::str::from_utf8(val)
+						let s = std::str::from_utf8(&val)
 							.map_err(|e| err!(Database("Invalid event id utf8: {e:?}")))?;
 						let event_id = OwnedEventId::parse(s)
 							.map_err(|e| err!(Database("Invalid event id: {e}")))?;
@@ -2734,7 +3033,7 @@ impl Data {
 			};
 
 			let key = pack_timestamp_key(short.to_be_bytes(), seek_ts, count);
-			Ok::<_, conduwuit::Error>((short, key.to_vec()))
+			Ok::<_, Error>((short, key.to_vec()))
 		};
 
 		// Main stream
@@ -2749,12 +3048,13 @@ impl Data {
 
 				// Get stream w/ matching DB keys, in requested direction
 				let stream = match dir {
-					| Direction::Forward => map.raw_stream_from(&key).boxed(),
-					| Direction::Backward => map.rev_raw_stream_from(&key).boxed(),
+					| Direction::Forward => map.raw_stream_prefix_from(&prefix, &key).boxed(),
+					| Direction::Backward =>
+						map.rev_raw_stream_prefix_from(&prefix, &key).boxed(),
 				};
 
 				stream
-					.ready_try_take_while(move |&(k, _)| Ok(k.starts_with(&prefix)))
+					.ready_try_take_while(move |(k, _)| Ok(k.starts_with(&prefix)))
 					// Extract PDU count via key lookup (shortroomid, timestamp, count)
 					.ready_filter_map(|res| {
 						let (k, _) = match res {
@@ -2805,7 +3105,7 @@ impl Data {
 	}
 }
 
-fn pack_timestamp_key(shortroomid: [u8; 8], ts: u64, count: PduCount) -> [u8; 25] {
+pub(crate) fn pack_timestamp_key(shortroomid: [u8; 8], ts: u64, count: PduCount) -> [u8; 25] {
 	let mut key = [0_u8; 25];
 	key[0..8].copy_from_slice(&shortroomid);
 	key[8..16].copy_from_slice(&ts.to_be_bytes());
@@ -2853,6 +3153,7 @@ mod tests {
 	use conduwuit_core::matrix::pdu::{
 		Count as PduCount, Id as PduId, RawId as RawPduId, TopoToken,
 	};
+	use futures::{TryStreamExt, pin_mut};
 	use rezzy::{HashMap, LeanEvent, verify_pagination};
 	use slipstream::api::Direction;
 
@@ -2862,7 +3163,7 @@ mod tests {
 	fn legacy_forward_cursor_includes_newer_backfilled_depths_only() {
 		let floor = PduCount::Normal(46);
 		let anchor_depth = Some(7);
-		let token = |depth, pdu_count| TopoToken { depth, pdu_count };
+		let token = |depth, pdu_count| TopoToken::new(depth, pdu_count);
 
 		assert!(legacy_forward_item_is_after_cursor(
 			token(8, PduCount::Backfilled(-53)),
@@ -3652,5 +3953,156 @@ mod tests {
 		}
 
 		Ok(())
+	}
+
+	fn pagination_test_pdu(
+		room_id: &slipstream::RoomId,
+		event_id: &slipstream::EventId,
+		depth: u64,
+	) -> conduwuit::PduEvent {
+		let mut json = slipstream::CanonicalJsonObject::new();
+		json.insert(
+			"room_id".to_owned(),
+			slipstream::CanonicalJsonValue::String(room_id.as_str().to_owned()),
+		);
+		json.insert(
+			"sender".to_owned(),
+			slipstream::CanonicalJsonValue::String("@alice:test.conduwuit.local".to_owned()),
+		);
+		json.insert(
+			"type".to_owned(),
+			slipstream::CanonicalJsonValue::String("m.room.message".to_owned()),
+		);
+		json.insert(
+			"content".to_owned(),
+			slipstream::CanonicalJsonValue::Object(std::collections::BTreeMap::new()),
+		);
+		json.insert(
+			"origin_server_ts".to_owned(),
+			slipstream::CanonicalJsonValue::Number(depth.into()),
+		);
+		json.insert("depth".to_owned(), slipstream::CanonicalJsonValue::Number(depth.into()));
+		json.insert("prev_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		json.insert("auth_events".to_owned(), slipstream::CanonicalJsonValue::Array(Vec::new()));
+		let mut hashes = slipstream::CanonicalJsonObject::new();
+		hashes.insert(
+			"sha256".to_owned(),
+			slipstream::CanonicalJsonValue::String("dummy".to_owned()),
+		);
+		json.insert("hashes".to_owned(), slipstream::CanonicalJsonValue::Object(hashes));
+
+		conduwuit::PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap()
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn backward_pagination_seek_includes_late_gap_filler() {
+		use conduwuit::Event as _;
+
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let room_id = slipstream::OwnedRoomId::parse("!pagination:test.conduwuit.local").unwrap();
+		services
+			.rooms
+			.short
+			.set_room_version(&room_id, &slipstream::RoomVersionId::V1)
+			.expect("set room version");
+
+		let mut tokens = HashMap::new();
+		for (event_id, depth) in [
+			("$page_m0:test.conduwuit.local", 4_u64),
+			("$page_m1:test.conduwuit.local", 5),
+			("$page_m2:test.conduwuit.local", 7),
+			("$page_m3:test.conduwuit.local", 8),
+		] {
+			let event_id = slipstream::EventId::parse(event_id).unwrap();
+			let pdu = pagination_test_pdu(&room_id, &event_id, depth);
+			let value = pdu.to_canonical_object();
+			let pdu_id = services
+				.rooms
+				.timeline
+				.force_insert_pdu(&room_id, &event_id, &pdu, &value, true)
+				.await
+				.expect("insert pagination event");
+			tokens.insert(event_id.to_string(), (depth, pdu_id.pdu_count()));
+		}
+
+		let (depth, pdu_count) = tokens["$page_m2:test.conduwuit.local"];
+		let token = TopoToken::new(depth, pdu_count);
+
+		// Arrives after the token was minted, but is older in topo order.
+		let missing_id =
+			slipstream::EventId::parse("$page_missing:test.conduwuit.local").unwrap();
+		let missing_pdu = pagination_test_pdu(&room_id, &missing_id, 6);
+		let missing_value = missing_pdu.to_canonical_object();
+		services
+			.rooms
+			.timeline
+			.force_insert_pdu(&room_id, &missing_id, &missing_pdu, &missing_value, true)
+			.await
+			.expect("insert gap filler");
+
+		let stream = services.rooms.timeline.topo_pdus_rev(&room_id, Some(token));
+		pin_mut!(stream);
+		let ids: Vec<String> = stream
+			.map_ok(|(_, pdu)| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(ids, [
+			"$page_m2:test.conduwuit.local",
+			"$page_missing:test.conduwuit.local",
+			"$page_m1:test.conduwuit.local",
+			"$page_m0:test.conduwuit.local",
+		]);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn depth_zero_backward_token_does_not_restart_at_newest() {
+		use conduwuit::Event as _;
+
+		let (_guard, _server, services) =
+			crate::rooms::state::tests::setup_test_services_with("").await;
+		let room_id = slipstream::OwnedRoomId::parse("!depth0:test.conduwuit.local").unwrap();
+		services
+			.rooms
+			.short
+			.set_room_version(&room_id, &slipstream::RoomVersionId::V1)
+			.expect("set room version");
+
+		let mut tokens = HashMap::new();
+		for (event_id, depth) in [
+			("$depth8:test.conduwuit.local", 8_u64),
+			("$depth7:test.conduwuit.local", 7),
+			("$depth0:test.conduwuit.local", 0),
+		] {
+			let event_id = slipstream::EventId::parse(event_id).unwrap();
+			let pdu = pagination_test_pdu(&room_id, &event_id, depth);
+			let value = pdu.to_canonical_object();
+			let pdu_id = services
+				.rooms
+				.timeline
+				.force_insert_pdu(&room_id, &event_id, &pdu, &value, true)
+				.await
+				.expect("insert pagination event");
+			tokens.insert(event_id.to_string(), (depth, pdu_id.pdu_count()));
+		}
+
+		let (depth, pdu_count) = tokens["$depth0:test.conduwuit.local"];
+		let token = TopoToken::new(depth, pdu_count);
+		let rendered = token.to_string();
+		let parsed: TopoToken = rendered.parse().expect("parse rendered depth-zero token");
+		assert!(!parsed.is_legacy(), "a real depth-zero token is not a legacy count token");
+
+		let stream = services
+			.rooms
+			.timeline
+			.topo_pdus_rev(&room_id, Some(parsed));
+		pin_mut!(stream);
+		let ids: Vec<String> = stream
+			.map_ok(|(_, pdu)| pdu.event_id().to_string())
+			.try_collect()
+			.await
+			.unwrap();
+		assert_eq!(ids, ["$depth0:test.conduwuit.local"]);
 	}
 }

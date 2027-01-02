@@ -114,11 +114,8 @@ pub(crate) async fn get_message_events_route(
 		.map(str::parse)
 		.transpose()?
 		.unwrap_or_else(|| match body.dir {
-			| Direction::Forward => TopoToken { depth: 0, pdu_count: PduCount::min() },
-			| Direction::Backward => TopoToken {
-				depth: u64::MAX,
-				pdu_count: PduCount::max(),
-			},
+			| Direction::Forward => TopoToken::min(),
+			| Direction::Backward => TopoToken::max(),
 		});
 	let from = if matches!(body.dir, Direction::Backward) {
 		normalize_backward_from_token(&services, room_id, from).await?
@@ -352,6 +349,12 @@ async fn normalize_backward_from_token(
 	room_id: &RoomId,
 	from: TopoToken,
 ) -> Result<TopoToken> {
+	// An earlier page ended here. Whatever the newest event is by now, going on from
+	// there would give the client the same history again.
+	if from.is_exact() {
+		return Ok(from);
+	}
+
 	let last_timeline_count = services.rooms.timeline.last_timeline_count(room_id).await?;
 	if from.pdu_count <= last_timeline_count {
 		return Ok(from);
@@ -372,10 +375,7 @@ async fn normalize_backward_from_token(
 	// needed by `backfill_if_required` and lazy-loading below), but clamp
 	// `depth` to u64::MAX so the boundary sorts after every real event's key
 	// and excludes nothing.
-	let normalized = TopoToken {
-		depth: u64::MAX,
-		pdu_count: latest.pdu_count,
-	};
+	let normalized = TopoToken::new(u64::MAX, latest.pdu_count);
 
 	info!(
 		target: "pagination_debug",
@@ -568,4 +568,154 @@ pub(crate) async fn is_ignored_invite(
 		.users
 		.invite_filter_level(&sender_user, recipient_user)
 		.await == FilterLevel::Ignore
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{collections::BTreeSet, net::Ipv4Addr};
+
+	use conduwuit::PduEvent;
+	use slipstream::{EventId, OwnedEventId, UserId, events::room::join_rules::JoinRule};
+
+	use super::*;
+	use crate::client::test_utils::TestServices;
+
+	/// The event IDs of a page, and where the next one starts.
+	async fn page(
+		test: &TestServices,
+		user_id: &UserId,
+		room_id: &RoomId,
+		dir: Direction,
+		from: Option<String>,
+		limit: u32,
+	) -> (Vec<String>, Option<String>) {
+		let (state, _guard) = conduwuit_service::state::create(test.services.clone());
+		let request = get_message_events::v3::Request {
+			room_id: room_id.to_owned(),
+			from,
+			to: None,
+			dir,
+			limit: limit.into(),
+			filter: RoomEventFilter::default(),
+		};
+		let response = get_message_events_route(
+			State(state),
+			ClientIp(Ipv4Addr::LOCALHOST.into()),
+			TestServices::request(user_id, request),
+		)
+		.await
+		.unwrap();
+		let event_ids = response
+			.chunk
+			.iter()
+			.map(|event| event.get_field("event_id").unwrap().unwrap())
+			.collect();
+		(event_ids, response.end)
+	}
+
+	/// Places a copy of `model` in the timeline at the given depth.
+	async fn place(
+		test: &TestServices,
+		model: &EventId,
+		event_id: &str,
+		depth: u64,
+	) -> OwnedEventId {
+		let timeline = &test.services.rooms.timeline;
+		let event_id = EventId::parse(event_id).unwrap();
+		let model = timeline.get_pdu(model).unwrap();
+		let room_id = model.room_id().unwrap().to_owned();
+		let mut json = model.to_canonical_object();
+		json.insert("depth".to_owned(), slipstream::CanonicalJsonValue::Number(depth.into()));
+		json.remove("event_id");
+		let pdu = PduEvent::from_id_val(&event_id, json, Some(&room_id)).unwrap();
+		timeline
+			.force_insert_pdu(&room_id, &event_id, &pdu, &pdu.to_canonical_object(), false)
+			.await
+			.unwrap();
+		event_id
+	}
+
+	/// Every page has to go on from where the one before it ended, also if that was
+	/// at an event of depth zero, and the last one has to be reached.
+	#[conduwuit_macros::async_test]
+	async fn paging_ends_in_a_room_with_events_of_depth_zero() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let room_id = test.room(&alice, JoinRule::Invite).await;
+		let mut expected = BTreeSet::new();
+		for _ in 0..5 {
+			expected.insert(test.message(&alice, &room_id).await);
+		}
+		let model = expected.first().unwrap().clone();
+		for i in 0..7 {
+			expected.insert(place(&test, &model, &format!("$depth_zero_{i}"), 0).await);
+		}
+
+		for dir in [Direction::Backward, Direction::Forward] {
+			for limit in 1..4 {
+				let mut from = None;
+				let mut tokens = BTreeSet::new();
+				let mut seen = BTreeSet::new();
+				loop {
+					let (event_ids, end) = page(&test, &alice, &room_id, dir, from, limit).await;
+					for event_id in event_ids {
+						assert!(seen.insert(event_id.clone()), "{event_id} came twice");
+					}
+					let Some(end) = end else { break };
+					assert!(tokens.insert(end.clone()), "{end} came twice");
+					from = Some(end);
+				}
+				for event_id in &expected {
+					assert!(seen.contains(event_id.as_str()), "{event_id} never came");
+				}
+			}
+		}
+	}
+
+	/// The position in a token can be newer than anything the room has by now, for
+	/// example if events were given other positions. That does not make the client
+	/// start over.
+	#[conduwuit_macros::async_test]
+	async fn paging_goes_on_from_a_position_above_the_newest_count() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let room_id = test.room(&alice, JoinRule::Invite).await;
+		let mut event_ids = Vec::new();
+		for _ in 0..4 {
+			event_ids.push(test.message(&alice, &room_id).await);
+		}
+		let depth = test
+			.services
+			.rooms
+			.timeline
+			.get_pdu(&event_ids[1])
+			.unwrap()
+			.depth();
+
+		for token in [
+			TopoToken::new(depth, PduCount::Normal(1 << 40)),
+			TopoToken::new(0, PduCount::Normal(1 << 40)),
+		] {
+			let (seen, end) =
+				page(&test, &alice, &room_id, Direction::Backward, Some(token.to_string()), 100)
+					.await;
+			for newer in &event_ids[2..] {
+				assert!(!seen.contains(&newer.to_string()), "{token} started over");
+			}
+			assert_eq!(seen.contains(&event_ids[1].to_string()), token.depth == depth);
+			assert_ne!(end, Some(token.to_string()));
+		}
+
+		// Without a depth there is no telling where it was.
+		let (seen, _) = page(
+			&test,
+			&alice,
+			&room_id,
+			Direction::Backward,
+			Some((1_u64 << 40).to_string()),
+			100,
+		)
+		.await;
+		assert!(seen.contains(&event_ids[3].to_string()));
+	}
 }

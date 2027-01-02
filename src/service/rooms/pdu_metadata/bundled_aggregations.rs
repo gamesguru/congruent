@@ -175,6 +175,9 @@ impl super::Service {
 		user_id: &UserId,
 		pdu: &mut PduEvent,
 	) -> Result<()> {
+		// Redacting the root of a thread does not take its replies with it.
+		self.services.threads.refresh_summary(user_id, pdu).await;
+
 		if pdu.is_redacted() {
 			return Ok(());
 		}
@@ -193,7 +196,7 @@ impl super::Service {
 	/// Helper method to add bundled aggregations to a PDU's unsigned field
 	fn add_bundled_aggregations_to_unsigned(
 		pdu: &mut PduEvent,
-		aggregations_json: slipstream::json::Value,
+		mut aggregations_json: slipstream::json::Value,
 	) -> Result<()> {
 		use slipstream::json::{Object as Map, Value as JsonValue};
 
@@ -209,8 +212,8 @@ impl super::Service {
 			.as_object_mut()
 			.ok_or_else(|| err!(Database("m.relations is not an object")))?;
 
-		if let JsonValue::Object(aggregations_map) = aggregations_json {
-			relations.extend(aggregations_map);
+		if let JsonValue::Object(aggregations_map) = &mut aggregations_json {
+			relations.extend(std::mem::take(aggregations_map));
 		}
 
 		pdu.unsigned = Some(RawJson::from_value(&unsigned));

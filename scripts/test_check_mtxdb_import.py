@@ -8,7 +8,9 @@ Run with: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -112,6 +114,65 @@ class MetadataVerdictTests(unittest.TestCase):
         verdicts = {"soft_failed": set(), "rejected": set()}
         CHECK.metadata_verdict_ids(b"short", "$event", verdicts)
         self.assertEqual(verdicts, {"soft_failed": set(), "rejected": set()})
+
+
+class MetadataMirrorTests(unittest.TestCase):
+    def write_metadata(self, version: int, include_timestamp: bool) -> Path:
+        maps = [
+            "eventid_pduid",
+            "room_pducount_eventid",
+            "roomid_pduleaves",
+            "roomid_topologicalorder_pducount",
+        ]
+        if include_timestamp:
+            maps.append("roomid_timestamp_pducount")
+        rows = [
+            {"type": "header", "format": "conduwuit-metadata/v1", "maps": maps},
+            {
+                "type": "record",
+                "map": "global",
+                "key_hex": b"version".hex(),
+                "value_hex": version.to_bytes(8, "big").hex(),
+            },
+            {
+                "type": "record",
+                "map": "room_pducount_eventid",
+                "key_hex": "00" * 16,
+                "value_hex": b"$event".hex(),
+            },
+        ]
+        for name in [
+            "eventid_pduid",
+            "roomid_pduleaves",
+            "roomid_topologicalorder_pducount",
+            *(["roomid_timestamp_pducount"] if include_timestamp else []),
+        ]:
+            rows.append(
+                {
+                    "type": "record",
+                    "map": name,
+                    "key_hex": "00",
+                    "value_hex": "00",
+                }
+            )
+        rows.append({"type": "end", "records": len(rows) - 1})
+        handle = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        with handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
+        return Path(handle.name)
+
+    def test_v19_timestamp_mirror_is_reported_unavailable(self) -> None:
+        path = self.write_metadata(19, include_timestamp=False)
+        _, _, version, _, _, unavailable = CHECK.inspect_metadata(path)
+        self.assertEqual(version, "19")
+        self.assertEqual(unavailable, ["roomid_timestamp_pducount"])
+
+    def test_v20_requires_timestamp_mirror(self) -> None:
+        path = self.write_metadata(20, include_timestamp=False)
+        with self.assertRaisesRegex(CHECK.CheckError, "roomid_timestamp_pducount"):
+            CHECK.inspect_metadata(path)
 
 
 class ParsingTests(unittest.TestCase):

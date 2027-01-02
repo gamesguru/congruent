@@ -30,8 +30,10 @@ impl Pdu {
 		};
 
 		match from_str::<Value>(unsigned.get()) {
-			| Ok(Value::Object(object)) => Ok(object),
-			| Ok(_) => Err(err!(Database("Invalid unsigned in pdu event: not an object"))),
+			| Ok(mut value) => match &mut value {
+				| Value::Object(object) => Ok(std::mem::take(object)),
+				| _ => Err(err!(Database("Invalid unsigned in pdu event: not an object"))),
+			},
 			| Err(e) => Err(err!(Database("Invalid unsigned in pdu event: {e}"))),
 		}
 	}

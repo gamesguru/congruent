@@ -75,7 +75,7 @@ impl Data {
 		self.servercurrentevent_data
 			.raw_keys_prefix(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.servercurrentevent_data.remove(key))
+			.ready_for_each(|key| self.servercurrentevent_data.remove(&key))
 			.await;
 	}
 
@@ -93,13 +93,13 @@ impl Data {
 		self.servercurrentevent_data
 			.raw_keys_prefix(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.servercurrentevent_data.remove(key))
+			.ready_for_each(|key| self.servercurrentevent_data.remove(&key))
 			.await;
 
 		self.servernameevent_data
 			.raw_keys_prefix(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.servernameevent_data.remove(key))
+			.ready_for_each(|key| self.servernameevent_data.remove(&key))
 			.await;
 	}
 
@@ -111,7 +111,7 @@ impl Data {
 		self.federation_outbound_to_device
 			.raw_keys_prefix(&prefix)
 			.ignore_err()
-			.ready_for_each(|key| self.federation_outbound_to_device.remove(key))
+			.ready_for_each(|key| self.federation_outbound_to_device.remove(&key))
 			.await;
 	}
 
@@ -137,17 +137,17 @@ impl Data {
 		self.servercurrentevent_data
 			.raw_stream()
 			.ignore_err()
-			.ready_filter_map(|(key, val)| match parse_servercurrentevent(key, val) {
-				| Ok((dest, event)) => Some((key.to_vec(), event, dest)),
+			.ready_filter_map(|(key, val)| match parse_servercurrentevent(&key, &val) {
+				| Ok((dest, event)) => Some((key, event, dest)),
 				| Err(e) => {
 					// Delete the corrupted key so it doesn't spam on every scan
-					self.servercurrentevent_data.remove(key);
+					self.servercurrentevent_data.remove(&key);
 					conduwuit::warn!(
 						"Removed corrupted servercurrentevent key ({} bytes): key_hex={:02x?} \
 						 key_lossy={:?} val_len={} err={e}",
 						key.len(),
 						key,
-						String::from_utf8_lossy(key),
+						String::from_utf8_lossy(&key),
 						val.len(),
 					);
 					None
@@ -162,13 +162,13 @@ impl Data {
 	) -> impl Stream<Item = SendingItem> + Send + '_ + use<'_> {
 		let prefix = destination.get_prefix();
 		self.servercurrentevent_data
-			.raw_stream_from(&prefix)
+			.raw_stream_prefix(&prefix)
 			.ignore_err()
 			.ready_take_while(move |(key, _)| key.starts_with(&prefix))
-			.ready_filter_map(|(key, val)| match parse_servercurrentevent(key, val) {
-				| Ok((_, event)) => Some((key.to_vec(), event)),
+			.ready_filter_map(|(key, val)| match parse_servercurrentevent(&key, &val) {
+				| Ok((_, event)) => Some((key, event)),
 				| Err(e) => {
-					self.servercurrentevent_data.remove(key);
+					self.servercurrentevent_data.remove(&key);
 					conduwuit::warn!(
 						"Removed corrupted servercurrentevent key ({} bytes): key_hex={:02x?} \
 						 val_len={} err={e}",
@@ -252,13 +252,13 @@ impl Data {
 		map_name: &'static str,
 	) -> impl Stream<Item = QueueItem> + Send + 'a {
 		let prefix = destination.get_prefix();
-		map.raw_stream_from(&prefix)
+		map.raw_stream_prefix(&prefix)
 			.ignore_err()
 			.ready_take_while(move |(key, _)| key.starts_with(&prefix))
-			.ready_filter_map(move |(key, val)| match parse_servercurrentevent(key, val) {
-				| Ok((_, event)) => Some((key.to_vec(), event)),
+			.ready_filter_map(move |(key, val)| match parse_servercurrentevent(&key, &val) {
+				| Ok((_, event)) => Some((key, event)),
 				| Err(e) => {
-					map.remove(key);
+					map.remove(&key);
 					conduwuit::warn!(
 						"Removed corrupted {map_name} key ({} bytes): key_hex={:02x?} \
 						 val_len={} err={e}",
@@ -292,10 +292,10 @@ impl Data {
 	) -> impl Stream<Item = Destination> + Send + 'a {
 		map.raw_stream()
 			.ignore_err()
-			.ready_filter_map(move |(key, val)| match parse_servercurrentevent(key, val) {
+			.ready_filter_map(move |(key, val)| match parse_servercurrentevent(&key, &val) {
 				| Ok((dest, _)) => Some(dest),
 				| Err(e) => {
-					map.remove(key);
+					map.remove(&key);
 					conduwuit::warn!(
 						"Removed corrupted {map_name} key ({} bytes): key_hex={:02x?} \
 						 val_len={} err={e}",

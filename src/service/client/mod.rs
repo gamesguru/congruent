@@ -8,8 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use conduwuit::{
-	Config, Error, Result, Server, config::proxy::ProxyConfig, implement, rt::TimeoutError,
-	timeout, timeout_at, utils::IpCidr,
+	Config, Error, Result, Server, config::proxy::ProxyConfig, err, implement, rt::TimeoutError,
+	timeout, timeout_at, tls::ring_provider, utils::IpCidr,
 };
 use futures_io::{AsyncRead, AsyncWrite};
 use futures_rustls::{
@@ -801,7 +801,9 @@ fn base(
 				.map(|constraints| constraints.to_vec().into()),
 		}
 	}));
-	let mut tls = ClientConfig::builder()
+	let mut tls = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+		.with_safe_default_protocol_versions()
+		.map_err(|e| err!(Config("tls", "Failed to configure TLS: {e}")))?
 		.with_root_certificates(roots)
 		.with_no_client_auth();
 	if config.allow_invalid_tls_certificates_yes_i_know_what_the_fuck_i_am_doing_with_this_and_i_know_this_is_insecure
@@ -810,7 +812,7 @@ fn base(
 		// ring when no process default was installed so normal builds never depend on it.
 		let provider = CryptoProvider::get_default()
 			.cloned()
-			.unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+			.unwrap_or_else(|| Arc::new(ring_provider()));
 		tls.dangerous()
 			.set_certificate_verifier(Arc::new(AcceptAnyCertificate { provider }));
 	}
@@ -1368,7 +1370,9 @@ mod pool_tests {
 	}
 
 	fn test_client(pool: Pool) -> HttpClient {
-		let tls = ClientConfig::builder()
+		let tls = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+			.with_safe_default_protocol_versions()
+			.expect("ring supports default TLS protocol versions")
 			.with_root_certificates(RootCertStore::empty())
 			.with_no_client_auth();
 

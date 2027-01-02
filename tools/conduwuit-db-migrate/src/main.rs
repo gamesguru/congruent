@@ -9,6 +9,7 @@ use std::{
 use redb::{Database, TableDefinition};
 use rust_rocksdb::{DB, IteratorMode, Options};
 
+mod legacy_audit;
 mod mtxdb_export;
 
 const FORMAT: &str = "conduwuit-metadata/v1";
@@ -17,9 +18,10 @@ const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("conduwuit_met
 // These records are exported through the room and signing-key mtxdb JSONL
 // formats, or are derived from those exports. Copying them into redb would
 // leave stale legacy indexes beside the newly imported mtxdb data. The legacy
-// state history and short-ID maps are skipped for the same reason: v23
-// rebuilds the HAMT roots from the timeline, and mtxdb owns the short-ID index.
-// The root handles and HAMT node maps stay out because v23 rewrites them.
+// current-state maps and the short-ID mappings they need stay available until
+// v23 has used them to recover unverifiable rooms as provisional state; v23 and
+// mtxdb rebuild or own the modern state data, and v25/v26 retire the legacy
+// maps. The root handles and HAMT node maps stay out because v23 rewrites them.
 //
 // The legacy timeline mirrors (`eventid_pduid`, `room_pducount_eventid`,
 // `roomid_pduleaves`, `roomid_topologicalorder_pducount`,
@@ -53,32 +55,30 @@ const MTXDB_OWNED_MAPS: &[&str] = &[
 ];
 
 // Derived indexes and legacy inputs that are no longer needed. The mtxdb
-// import builds its own short-ID index from event identities, v23 rebuilds
-// state HAMTs from the timeline rather than the legacy statediff history or
-// `roomid_shortstatehash` room selection, and search scans event bodies
-// instead of the `tokenids` inverted index. `roomsynctoken_shortstatehash` is a
-// sync-token cache keyed by legacy short IDs; v24 clears it, so copying it
-// would only import stale entries.
+// import builds its own short-ID index from event identities, but startup also
+// imports the legacy short-ID maps so numeric IDs in the legacy state tables
+// still resolve during v23. The legacy room/current-state maps are kept until
+// v23 has recovered rooms whose timeline history is incomplete; v25/v26 retire
+// them afterwards. Search scans event bodies instead of the `tokenids` inverted
+// index. `roomsynctoken_shortstatehash` is a sync-token cache keyed by legacy
+// short IDs; v24 clears it, so copying it would only import stale entries.
+//
+// The reverse `shorteventid_eventid` map is exported as well: old servers could
+// allocate several short IDs for one event, and the forward map has only one.
 //
 // The room caches below are derived after v23 rebuilds state: membership,
 // counts and server lists come from the state HAMT via
 // `reconcile_membership`, while the DAG indexes and once-joined markers are
 // derived from the event bodies during the same rebuild pass.
 const SKIPPED_MAPS: &[&str] = &[
-	"eventid_shorteventid",
 	"referencedevents",
 	"roomid_invitedcount",
 	"roomid_joinedcount",
-	"roomid_shortstatehash",
 	"roomsynctoken_shortstatehash",
 	"roomserverids",
 	"roomuserid_joined",
 	"roomuseroncejoinedids",
 	"serverroomids",
-	"shorteventid_eventid",
-	"shortstatehash_statediff",
-	"shortstatekey_statekey",
-	"statekey_shortstatekey",
 	"tofrom_relation",
 	"tokenids",
 	"userroomid_joined",
@@ -95,6 +95,11 @@ fn usage() -> ! {
 	eprintln!("       conduwuit-db-migrate compact <metadata.redb>");
 	eprintln!("       conduwuit-db-migrate list <rocksdb>");
 	eprintln!("       conduwuit-db-migrate stats <rocksdb>");
+	eprintln!(
+		"       conduwuit-db-migrate audit-state <rocksdb> [--room <room_id>] [--rooms-file \
+		 <path>] [--samples <n>] [--suspects <jsonl>] [--jobs <n>] [--pdu-cache-mb <n>] \
+		 [--trace-room <room_id> --trace-output <jsonl>] [--checkpoint <jsonl> [--resume]]"
+	);
 	std::process::exit(2);
 }
 
@@ -670,6 +675,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			}
 			stats(Path::new(&rocks))
 		},
+		| Some("audit-state") => {
+			let args: Vec<String> = args.collect();
+			crate::legacy_audit::audit_cli(&args)
+		},
 		| _ => usage(),
 	}
 }
@@ -682,13 +691,20 @@ mod tests {
 	use super::{MTXDB_OWNED_MAPS, SKIPPED_MAPS, TABLE, composite_key, export, import};
 
 	#[test]
-	fn legacy_state_and_short_id_maps_are_rebuilt_or_skipped() {
-		assert!(SKIPPED_MAPS.contains(&"roomid_shortstatehash"));
-		assert!(SKIPPED_MAPS.contains(&"shortstatehash_statediff"));
+	fn legacy_state_and_short_id_maps_are_kept_for_v23_recovery() {
+		for map in [
+			"roomid_shortstatehash",
+			"shortstatehash_statediff",
+			"eventid_shorteventid",
+			"shorteventid_eventid",
+			"shortstatekey_statekey",
+			"statekey_shortstatekey",
+		] {
+			assert!(!MTXDB_OWNED_MAPS.contains(&map), "{map} is owned by mtxdb");
+			assert!(!SKIPPED_MAPS.contains(&map), "{map} is needed by v23 recovery");
+		}
 		assert!(MTXDB_OWNED_MAPS.contains(&"roomid_roothandle"));
 		assert!(MTXDB_OWNED_MAPS.contains(&"state_hamt_nodes"));
-		assert!(SKIPPED_MAPS.contains(&"eventid_shorteventid"));
-		assert!(SKIPPED_MAPS.contains(&"shortstatekey_statekey"));
 		assert!(SKIPPED_MAPS.contains(&"tokenids"));
 	}
 

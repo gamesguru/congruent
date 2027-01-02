@@ -36,6 +36,9 @@ where
 	if prev_pdu.room_id() != Some(room_id) {
 		return Err(err!(Database("prev_event is not in the same room")));
 	}
+	// A quarantined predecessor association is unusable, but it does not make a
+	// valid successor unverifiable: the root lookup below refuses the marker and
+	// this returns None so the caller can recover independently verified state.
 
 	// A rejected predecessor changes no state, so the state after it is the
 	// state before it. It keeps no snapshot of its own, so walk back through
@@ -127,6 +130,10 @@ where
 				if prev_event.room_id() != Some(room_id) {
 					return Err(err!(Database("prev_event is not in the same room")));
 				}
+				// A quarantined or unverified predecessor association is unusable,
+				// but a valid successor can still be authenticated from recovered
+				// state. The root lookup below refuses the marker and the collection
+				// returns None so the caller falls back to fetch_state().
 				Ok((prev_eventid, prev_event))
 			}
 		})
@@ -226,6 +233,20 @@ async fn state_at_incoming_fork<Pdu>(
 where
 	Pdu: Event,
 {
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(prev_event.event_id())
+	{
+		return Err(err!(Request(Forbidden("predecessor state association is quarantined"))));
+	}
+	if self
+		.services
+		.state
+		.is_state_association_unverified(prev_event.event_id())
+	{
+		return Err(err!(Request(Forbidden("predecessor state association is unverified"))));
+	}
 	let mut leaf_state: HashMap<_, _> = self
 		.services
 		.state_accessor

@@ -417,15 +417,7 @@ async fn join_room_by_id_helper_remote(
 	})
 	.expect("event is valid, we just created it");
 
-	if let Some(CanonicalJsonValue::Object(custom)) = json_body {
-		if let CanonicalJsonValue::Object(ref mut map) = content {
-			for (k, v) in custom {
-				if !["reason", "third_party_signed", "server_name"].contains(&k.as_str()) {
-					map.entry(k.clone()).or_insert_with(|| v.clone());
-				}
-			}
-		}
-	}
+	merge_custom_join_content(&mut content, json_body);
 
 	join_event_stub.insert("content".to_owned(), content);
 
@@ -1185,6 +1177,33 @@ async fn handle_missing_join_extremities(
 	Ok(())
 }
 
+/// Copies extra keys of a `/join` request body into the membership content.
+///
+/// Fields that event authorization trusts are left out: only the server may
+/// state that a join was authorised.
+fn merge_custom_join_content(
+	content: &mut CanonicalJsonValue,
+	json_body: Option<&CanonicalJsonValue>,
+) {
+	const RESERVED: [&str; 5] = [
+		"join_authorised_via_users_server",
+		"reason",
+		"server_name",
+		"third_party_invite",
+		"third_party_signed",
+	];
+
+	if let Some(CanonicalJsonValue::Object(custom)) = json_body
+		&& let CanonicalJsonValue::Object(content) = content
+	{
+		for (k, v) in custom {
+			if !RESERVED.contains(&k.as_str()) {
+				content.entry(k.clone()).or_insert_with(|| v.clone());
+			}
+		}
+	}
+}
+
 async fn join_room_by_id_helper_local(
 	services: &Services,
 	sender_user: &UserId,
@@ -1336,15 +1355,7 @@ async fn join_room_by_id_helper_local(
 	};
 
 	let mut content = codec::to_value(&content);
-	if let Some(CanonicalJsonValue::Object(custom)) = json_body {
-		if let slipstream::json::Value::Object(ref mut map) = content {
-			for (k, v) in custom {
-				if !["reason", "third_party_signed", "server_name"].contains(&k.as_str()) {
-					map.entry(k.clone()).or_insert_with(|| v.clone());
-				}
-			}
-		}
-	}
+	merge_custom_join_content(&mut content, json_body);
 
 	let builder = PduBuilder {
 		event_type: StateEventType::RoomMember.into(),
@@ -1749,5 +1760,68 @@ mod tests {
 		let depr_servers = deprioritize(servers.clone(), &[]);
 		assert_eq!(depr_servers, servers);
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod custom_content_tests {
+	use conduwuit::Event;
+	use slipstream::events::room::join_rules::JoinRule;
+
+	use super::*;
+	use crate::client::test_utils::TestServices;
+
+	async fn join(
+		test: &TestServices,
+		user: &UserId,
+		room_id: &RoomId,
+		body: String,
+	) -> Result<join_room_by_id::v3::Response> {
+		let body: CanonicalJsonValue = codec::from_str(&body).unwrap();
+		join_room_by_id_helper(&test.services, user, room_id, None, &[], &None, Some(&body)).await
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn join_body_cannot_authorise_a_restricted_join() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let mallory = test.user("mallory").await;
+		let room_id = test.restricted_room(&alice).await;
+
+		join(
+			&test,
+			&mallory,
+			&room_id,
+			format!(r#"{{"join_authorised_via_users_server":"{alice}"}}"#),
+		)
+		.await
+		.expect_err("mallory is not in the allowed room");
+		assert!(!test.is_joined(&mallory, &room_id).await);
+	}
+
+	#[conduwuit_macros::async_test]
+	async fn join_body_keeps_custom_keys() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let bob = test.user("bob").await;
+		let room_id = test.room(&alice, JoinRule::Public).await;
+
+		join(&test, &bob, &room_id, r#"{"org.example.custom":"kept"}"#.to_owned())
+			.await
+			.expect("the room is public");
+
+		let member = test
+			.services
+			.rooms
+			.state_accessor
+			.room_state_get(&room_id, &StateEventType::RoomMember, bob.as_str())
+			.await
+			.unwrap();
+		assert!(
+			member
+				.content()
+				.get()
+				.contains(r#""org.example.custom":"kept""#)
+		);
 	}
 }

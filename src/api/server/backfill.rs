@@ -16,6 +16,8 @@ use crate::{Ruma, router::extract::State};
 const LIMIT_MAX: usize = 150;
 /// no spec defined number but we can handle a lot of these
 const LIMIT_DEFAULT: usize = 50;
+/// How far to look for events that the server may see
+const SCAN_MAX: usize = 1500;
 
 /// # `GET /_matrix/federation/v1/backfill/<room_id>`
 ///
@@ -73,6 +75,7 @@ pub(crate) async fn get_backfill_route(
 				.rooms
 				.timeline
 				.pdus_rev(&body.room_id, std::ops::Bound::Included(from))
+				.take(SCAN_MAX)
 				.try_filter_map(move |(_, pdu)| {
 					let origin = origin.clone();
 					async move {

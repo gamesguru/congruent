@@ -484,6 +484,61 @@ impl ShortIdAdapter {
 		Ok(())
 	}
 
+	/// Import reverse `(event_id, short_id)` rows, after the forward rows. An ID
+	/// other than the one in the forward row still resolves to its event, but is
+	/// never handed out again. See [`Self::import_reverse_state_key_mappings`].
+	pub fn import_reverse_event_mappings(
+		&self,
+		mappings: &[(&[u8], u64)],
+	) -> Result<usize, StorageError> {
+		let mut regular = Vec::with_capacity(mappings.len());
+		let mut aliases = Vec::new();
+		let mut chosen: HashMap<&[u8], u64> = HashMap::new();
+		for &(event_id, short) in mappings {
+			let in_use = match chosen.get(event_id) {
+				| Some(in_use) => *in_use,
+				| None => self.get_event(event_id)?.unwrap_or(short),
+			};
+			chosen.insert(event_id, in_use);
+			if in_use == short {
+				regular.push((event_id, short));
+			} else {
+				aliases.push((event_id, short));
+			}
+		}
+		self.import_event_mappings(&regular)?;
+		if aliases.is_empty() {
+			return Ok(0);
+		}
+
+		let mut counter = self.counter.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut next = *counter;
+		let tx = self.store.begin_transaction();
+		let mut seen: HashMap<u64, &[u8]> = HashMap::new();
+		for &(event_id, short) in &aliases {
+			if short == 0 {
+				return Err(StorageError::Corrupt("short event id zero is invalid".to_owned()));
+			}
+			if seen
+				.insert(short, event_id)
+				.is_some_and(|other| other != event_id)
+				|| self
+					.get_event_id(short)?
+					.is_some_and(|stored| stored != event_id)
+			{
+				return Err(StorageError::Corrupt(
+					"legacy event short ID is already assigned".to_owned(),
+				));
+			}
+			Self::put(&tx, Map::EventReverse, reverse_node(b"short-eid-rev", short), event_id)?;
+			next = next.max(short);
+		}
+		Self::put_counter(&tx, next)?;
+		tx.commit()?;
+		*counter = next;
+		Ok(aliases.len())
+	}
+
 	/// Get or allocate the short id of `(event_type, state_key)`.
 	pub fn allocate_state_key(
 		&self,
@@ -590,6 +645,75 @@ impl ShortIdAdapter {
 		Ok(())
 	}
 
+	/// Import reverse `(event_type, state_key, short_id)` rows, after the forward
+	/// rows. Legacy servers could allocate two short IDs for one state key at the
+	/// same time, and then used both. The forward row names the one in use; any
+	/// other still resolves to its state key, but is never handed out again.
+	///
+	/// Returns the number of such additional IDs. An ID which stands for two
+	/// different state keys is a conflict like in
+	/// [`Self::import_state_key_mappings`].
+	pub fn import_reverse_state_key_mappings(
+		&self,
+		mappings: &[(String, String, u64)],
+	) -> Result<usize, StorageError> {
+		let mut regular: Vec<(String, String, u64)> = Vec::with_capacity(mappings.len());
+		let mut aliases = Vec::new();
+		let mut chosen: HashMap<(&str, &str), u64> = HashMap::new();
+		for mapping in mappings {
+			let (event_type, state_key, short) = mapping;
+			let key = (event_type.as_str(), state_key.as_str());
+			let in_use = match chosen.get(&key) {
+				| Some(in_use) => *in_use,
+				| None => self.get_state_key(event_type, state_key)?.unwrap_or(*short),
+			};
+			chosen.insert(key, in_use);
+			if in_use == *short {
+				regular.push(mapping.clone());
+			} else {
+				aliases.push(mapping);
+			}
+		}
+		self.import_state_key_mappings(&regular)?;
+		if aliases.is_empty() {
+			return Ok(0);
+		}
+
+		let mut counter = self.counter.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut next = *counter;
+		let tx = self.store.begin_transaction();
+		let mut seen: HashMap<u64, (&str, &str)> = HashMap::new();
+		for (event_type, state_key, short) in &aliases {
+			if *short == 0 {
+				return Err(StorageError::Corrupt("short state key zero is invalid".to_owned()));
+			}
+			let key = (event_type.as_str(), state_key.as_str());
+			let stored = self.get_state_key_from_short(*short)?;
+			if seen.insert(*short, key).is_some_and(|other| other != key)
+				|| stored
+					.as_ref()
+					.is_some_and(|(kind, name)| (kind.as_str(), name.as_str()) != key)
+			{
+				return Err(StorageError::Corrupt(
+					"legacy state-key short ID is already assigned".to_owned(),
+				));
+			}
+			let encoded = encode_state_key_v1(event_type, state_key)
+				.map_err(|error| StorageError::Corrupt(error.to_owned()))?;
+			Self::put(
+				&tx,
+				Map::StateKeyReverse,
+				reverse_node(b"short-sk-rev", *short),
+				&encoded,
+			)?;
+			next = next.max(*short);
+		}
+		Self::put_counter(&tx, next)?;
+		tx.commit()?;
+		*counter = next;
+		Ok(aliases.len())
+	}
+
 	fn put(
 		tx: &MtxdbTransaction<'_>,
 		map: Map,
@@ -673,6 +797,65 @@ mod tests {
 		// Events and state keys draw from one counter, so no id is reused.
 		let event = adapter.allocate_events(&[b"$a:example.com"]).unwrap()[0];
 		assert!(event > member);
+		fs::remove_dir_all(&path).unwrap();
+	}
+
+	#[test]
+	fn a_second_legacy_short_id_of_a_state_key_stays_readable() {
+		let path = test_path("state-key-aliases");
+		let _ = fs::remove_dir_all(&path);
+		let adapter = ShortIdAdapter::new(Arc::new(MtxdbStore::open(&path).unwrap())).unwrap();
+		let member = |user: &str, short| ("m.room.member".to_owned(), user.to_owned(), short);
+		adapter
+			.import_state_key_mappings(&[member("@a:x", 12), member("@b:x", 13)])
+			.unwrap();
+		// The same again, as after an interrupted import.
+		for _ in 0..2 {
+			let rows = [member("@a:x", 10), member("@a:x", 12), member("@b:x", 13)];
+			assert_eq!(adapter.import_reverse_state_key_mappings(&rows).unwrap(), 1);
+			for short in [10, 12] {
+				let key = adapter.get_state_key_from_short(short).unwrap().unwrap();
+				assert_eq!(key.1, "@a:x");
+			}
+			assert_eq!(adapter.get_state_key("m.room.member", "@a:x").unwrap(), Some(12));
+			assert_eq!(adapter.allocate_state_key("m.room.member", "@a:x").unwrap(), 12);
+			assert_eq!(adapter.last_allocated(), 13);
+		}
+		// An ID must not stand for two state keys.
+		for rows in [
+			vec![member("@a:x", 13)],
+			vec![member("@a:x", 20), member("@b:x", 20)],
+			vec![member("@c:x", 12)],
+			vec![member("@a:x", 0)],
+		] {
+			assert!(adapter.import_reverse_state_key_mappings(&rows).is_err(), "{rows:?}");
+		}
+		assert_eq!(adapter.get_state_key_from_short(20).unwrap(), None);
+		fs::remove_dir_all(&path).unwrap();
+	}
+
+	#[test]
+	fn a_second_legacy_short_id_of_an_event_stays_readable() {
+		let path = test_path("event-aliases");
+		let _ = fs::remove_dir_all(&path);
+		let adapter = ShortIdAdapter::new(Arc::new(MtxdbStore::open(&path).unwrap())).unwrap();
+		let (a, b): (&[u8], &[u8]) = (b"$a:x", b"$b:x");
+		adapter.import_event_mappings(&[(a, 12), (b, 13)]).unwrap();
+		// The same again, as after an interrupted import.
+		for _ in 0..2 {
+			let rows = [(a, 10), (a, 11), (a, 12), (b, 13)];
+			assert_eq!(adapter.import_reverse_event_mappings(&rows).unwrap(), 2);
+			for short in [10, 11, 12] {
+				assert_eq!(adapter.get_event_id(short).unwrap().as_deref(), Some(a));
+			}
+			assert_eq!(adapter.allocate_events(&[a]).unwrap(), vec![12]);
+			assert_eq!(adapter.last_allocated(), 13);
+		}
+		// An ID must not stand for two events.
+		for rows in [vec![(a, 13)], vec![(a, 20), (b, 20)], vec![(a, 0)]] {
+			assert!(adapter.import_reverse_event_mappings(&rows).is_err(), "{rows:?}");
+		}
+		assert_eq!(adapter.get_event_id(20).unwrap(), None);
 		fs::remove_dir_all(&path).unwrap();
 	}
 

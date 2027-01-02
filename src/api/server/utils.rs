@@ -35,25 +35,14 @@ pub(super) async fn check(&self) -> Result {
 		.acl_check(self.origin, self.room_id)
 		.await?;
 
-	let world_readable = self
-		.services
-		.rooms
-		.state_accessor
-		.is_world_readable(self.room_id)
-		.await;
-
-	if world_readable {
-		return Ok(());
-	}
-
-	let server_is_participant = self
-		.services
-		.rooms
+	// Anyone may ask about a room which is world-readable now, but that does not go
+	// for events from when it was not.
+	let rooms = &self.services.rooms;
+	if !rooms
 		.state_cache
 		.server_is_participant(self.origin, self.room_id)
-		.await;
-
-	if !server_is_participant {
+		.await && !rooms.state_accessor.is_world_readable(self.room_id).await
+	{
 		return Err!(Request(Forbidden(warn!(
 			%self.origin,
 			%self.room_id,

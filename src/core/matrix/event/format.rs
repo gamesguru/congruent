@@ -15,6 +15,20 @@ fn raw_json<T>(raw: &Raw<T>) -> slipstream::json::Value {
 	slipstream::codec::from_str(raw.get()).expect("event raw JSON must be valid")
 }
 
+/// The `unsigned` of a state event, without the summary of a thread it may be
+/// the root of.
+///
+/// State events do not get bundled aggregations. What is stored is a copy of the
+/// latest reply, which whoever may read the state might not be allowed to see.
+fn state_unsigned<E: Event>(event: &E) -> Option<slipstream::json::Value> {
+	let mut unsigned = raw_json(event.unsigned()?);
+	if let slipstream::json::Value::Object(unsigned) = &mut unsigned {
+		unsigned.remove("m.relations");
+	}
+
+	Some(unsigned)
+}
+
 pub struct Owned<E: Event>(pub(super) E);
 
 pub struct Ref<'a, E: Event>(pub(super) &'a E);
@@ -132,8 +146,8 @@ impl<'a, E: Event> From<Ref<'a, E>> for Raw<AnyStateEvent> {
 			"type": event.kind().to_string(),
 		});
 
-		if let Some(unsigned) = event.unsigned() {
-			json["unsigned"] = raw_json(unsigned);
+		if let Some(unsigned) = state_unsigned(event) {
+			json["unsigned"] = unsigned;
 		}
 
 		Self::from_json_text(&slipstream::codec::to_string(&json))
@@ -157,8 +171,8 @@ impl<'a, E: Event> From<Ref<'a, E>> for Raw<AnySyncStateEvent> {
 			"type": event.kind().to_string(),
 		});
 
-		if let Some(unsigned) = event.unsigned() {
-			json["unsigned"] = raw_json(unsigned);
+		if let Some(unsigned) = state_unsigned(event) {
+			json["unsigned"] = unsigned;
 		}
 
 		Self::from_json_text(&slipstream::codec::to_string(&json))
@@ -225,8 +239,8 @@ impl<'a, E: Event> From<Ref<'a, E>> for Raw<StateEvent<RoomMemberEventContent>> 
 			"type": event.kind().to_string(),
 		});
 
-		if let Some(unsigned) = event.unsigned() {
-			json["unsigned"] = raw_json(unsigned);
+		if let Some(unsigned) = state_unsigned(event) {
+			json["unsigned"] = unsigned;
 		}
 
 		Self::from_json_text(&slipstream::codec::to_string(&json))

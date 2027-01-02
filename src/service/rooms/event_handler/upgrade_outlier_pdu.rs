@@ -14,7 +14,7 @@ use conduwuit::{
 use futures::{StreamExt, TryStreamExt, future::ready};
 use slipstream::{CanonicalJsonValue, OwnedEventId, RoomId, ServerName, events::StateEventType};
 
-use super::{get_room_version_id, to_room_version};
+use super::{get_room_version_id, state_auth::ProvenState, to_room_version};
 use crate::rooms::{pdu_metadata::RejectionCode, timeline::RawPduId};
 
 /// Authenticates an outlier against state at the event and attempts to append
@@ -96,6 +96,18 @@ where
 			} else {
 				self.state_at_incoming_resolved(&incoming_pdu, room_id, &room_version_id)
 					.await?
+			};
+
+			let state = if state.is_none() {
+				Box::pin(self.recover_promoted_state(
+					&incoming_pdu,
+					room_id,
+					&room_version_id,
+					create_event,
+				))
+				.await?
+			} else {
+				state
 			};
 
 			// A snapshot reused from a predecessor can predate the room's full
@@ -224,8 +236,22 @@ where
 		.await?;
 
 	let (state_at_incoming_event, was_recovered) = state_at_incoming_event;
-	let state_at_incoming_event =
-		state_at_incoming_event.expect("we always set this to some above");
+	let state_at_incoming_event = state_at_incoming_event
+		.ok_or_else(|| err!("Could not resolve state at incoming event"))?;
+	let ProvenState {
+		state: state_at_incoming_event,
+		is_certain: locally_known,
+		is_current,
+	} = Box::pin(self.proven_state(
+		&incoming_pdu,
+		room_id,
+		&room_version_id,
+		create_event,
+		state_at_incoming_event,
+		was_recovered,
+		is_timeline_event,
+	))
+	.await?;
 
 	// Diagnostic: record which state the auth check below will see. The sender's
 	// membership is looked up by its canonical short key; a state map that holds
@@ -283,7 +309,7 @@ where
 	let partial_auth_events: Vec<PduEvent> = if partial_room {
 		let mut v = Vec::new();
 		for id in incoming_pdu.auth_events() {
-			if let Ok(pdu) = self.services.timeline.get_pdu(id) {
+			if let Ok(pdu) = self.services.timeline.get_pdu_in_room(room_id, id) {
 				// A rejected (including pre-persisted/pending) event has no
 				// validated auth verdict and must not be trusted as auth context.
 				if self.services.pdu_metadata.is_event_rejected(id)? {
@@ -318,7 +344,10 @@ where
 		let from_state = async {
 			let shortstatekey = self.services.short.get_shortstatekey(&k, &s).await.ok()?;
 			let event_id = state_fetch_state.get(&shortstatekey)?;
-			self.services.timeline.get_pdu(event_id).ok()
+			self.services
+				.timeline
+				.get_pdu_in_room(room_id, event_id)
+				.ok()
 		}
 		.await;
 		from_state.or_else(|| {
@@ -349,9 +378,12 @@ where
 	if !auth_check {
 		// Later events that name this one as a predecessor take the state from
 		// before it; that only works if it is known to be rejected.
-		self.services
-			.pdu_metadata
-			.mark_event_rejected(incoming_pdu.event_id(), RejectionCode::AuthCheckFailed.tag())?;
+		if locally_known {
+			self.services.pdu_metadata.mark_event_rejected(
+				incoming_pdu.event_id(),
+				RejectionCode::AuthCheckFailed.tag(),
+			)?;
+		}
 		return Err!(Request(Forbidden("Event has failed auth check with state at the event.")));
 	}
 
@@ -459,6 +491,13 @@ where
 		false
 	};
 
+	// What is on record for the predecessor does not count if it was not used above.
+	let reusable_root = if is_current {
+		None
+	} else {
+		self.reusable_predecessor_root_handle(room_id, &incoming_pdu)
+			.await?
+	};
 	let (previous_root_handle, new_room_state, mut pending_nodes) =
 		if let Some(state_key) = incoming_pdu.state_key() {
 			debug!("Event is a state-event. Deriving new room state");
@@ -479,10 +518,7 @@ where
 			// root instead of rebuilding and re-persisting an identical HAMT.
 			// Fall back to a full rebuild for fork/state-resolution inputs and for
 			// predecessors whose stored root predates their own state change.
-			let (prev_root, mut prev_nodes) = match self
-				.reusable_predecessor_root_handle(room_id, &incoming_pdu)
-				.await?
-			{
+			let (prev_root, mut prev_nodes) = match reusable_root {
 				| Some(root) => (root, Vec::new()),
 				| None =>
 					self.state_map_to_root_handle(room_id, &state_at_incoming_event)
@@ -529,10 +565,7 @@ where
 		} else if is_timeline_event {
 			// Non-state timeline events reuse the predecessor root for historical
 			// queries, but never advance the live room state.
-			let (root, root_nodes) = match self
-				.reusable_predecessor_root_handle(room_id, &incoming_pdu)
-				.await?
-			{
+			let (root, root_nodes) = match reusable_root {
 				| Some(root) => (root, Vec::new()),
 				| None =>
 					self.state_map_to_root_handle(room_id, &state_at_incoming_event)
@@ -784,7 +817,7 @@ where
 /// the caller materialize the map. Because the predecessor's root has already
 /// been persisted, this also avoids re-writing nodes on the hot path.
 #[implement(super::Service)]
-async fn reusable_predecessor_root_handle(
+pub(super) async fn reusable_predecessor_root_handle(
 	&self,
 	room_id: &RoomId,
 	incoming_pdu: &PduEvent,
@@ -803,6 +836,17 @@ async fn reusable_predecessor_root_handle(
 		| Err(e) => return Err(e),
 	};
 
+	if self
+		.services
+		.state
+		.is_state_association_quarantined(prev_event)
+		|| self
+			.services
+			.state
+			.is_state_association_unverified(prev_event)
+	{
+		return Ok(None);
+	}
 	let root = match self
 		.services
 		.state_accessor
@@ -810,7 +854,13 @@ async fn reusable_predecessor_root_handle(
 		.await
 	{
 		| Ok(root) => root,
-		| Err(e) if e.is_not_found() => return Ok(None),
+		| Err(e)
+			if e.is_not_found()
+				|| matches!(
+					e.kind(),
+					slipstream::api::client::error::ErrorKind::Forbidden { .. }
+				) =>
+			return Ok(None),
 		| Err(e) => return Err(e),
 	};
 

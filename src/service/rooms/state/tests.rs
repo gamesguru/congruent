@@ -20,11 +20,15 @@ use crate::Services;
 
 static TEST_DB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct TempDbGuard {
+pub(crate) struct TempDbGuard {
 	path: PathBuf,
 	// Declared after `path` so the lock is released only once the database
 	// directory has been removed.
 	_lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl TempDbGuard {
+	pub(crate) fn path(&self) -> &std::path::Path { &self.path }
 }
 
 impl Drop for TempDbGuard {
@@ -32,11 +36,18 @@ impl Drop for TempDbGuard {
 }
 
 async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
+	setup_test_services_with("").await
+}
+
+/// Builds services with extra TOML appended to the test config.
+pub(crate) async fn setup_test_services_with(
+	extra_config: &str,
+) -> (TempDbGuard, Arc<Server>, Arc<Services>) {
 	// The test server drives HTTP via reqwest, which requires a TLS crypto
 	// provider. `rustls` is a dev-dependency built with the `ring` feature (see
 	// Cargo.toml), so this is unconditional and independent of which provider
 	// the library's optional `ring`/`aws_lc_rs` features select for consumers.
-	let _ = rustls::crypto::ring::default_provider().install_default();
+	let _ = conduwuit::tls::ring_provider().install_default();
 	let lock = crate::DB_TEST_MUTEX.lock().await;
 	let count = TEST_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let db_path = std::env::temp_dir().join(format!("conduwuit_state_test_db_{count}"));
@@ -48,6 +59,7 @@ async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
 		r#"
         server_name = "test.conduwuit.local"
         database_path = "{}"
+        {extra_config}
         "#,
 		db_path.to_string_lossy().replace('\\', "/")
 	))
@@ -62,6 +74,31 @@ async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
 
 	let services = Services::build(server.clone()).expect("failed to build services");
 	(guard, server, services)
+}
+
+/// Reopen services against the same test database path after dropping the
+/// previous service graph, simulating a process restart.
+pub(crate) fn reopen_test_services(
+	path: &std::path::Path,
+	extra_config: &str,
+) -> (Arc<Server>, Arc<Services>) {
+	let config_raw = conduwuit::config::RawConfig::from_toml(&format!(
+		r#"
+        server_name = "test.conduwuit.local"
+        database_path = "{}"
+        {extra_config}
+        "#,
+		path.to_string_lossy().replace('\\', "/")
+	))
+	.expect("failed to parse test config");
+	let config = Config::new(&config_raw).expect("failed to parse config");
+	let runtime_handle = ();
+	let server = Arc::new(Server::new(config, Some(&runtime_handle), Log {
+		reload: LogLevelReloadHandles,
+		capture: Arc::new(capture::State),
+	}));
+	let services = Services::build(server.clone()).expect("failed to rebuild services");
+	(server, services)
 }
 
 fn create_dummy_pdu(
@@ -1606,10 +1643,11 @@ async fn test_room_export_carries_verdicts_and_redactions() {
 	let text = String::from_utf8(out).unwrap();
 	let mut events = std::collections::HashMap::new();
 	for line in text.lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		if object.get("t").and_then(|t| t.as_str()) == Some("event") {
 			events.insert(object["event_id"].as_str().unwrap().to_owned(), object);
 		}
@@ -1736,10 +1774,11 @@ async fn test_keys_export_carries_every_kind_and_payload() {
 	let mut keys = std::collections::HashMap::new();
 	let mut notary = None;
 	for line in text.lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		assert_eq!(object["t"].as_str(), Some("server_keys"));
 		assert_eq!(object["origin"].as_str(), Some("keys.example.org"));
 		match object["kind"].as_str().unwrap() {
@@ -1820,10 +1859,11 @@ async fn test_room_export_outliers_duplicates_and_end_count() {
 	let mut event_lines = Vec::new();
 	let mut end = None;
 	for line in String::from_utf8(out).unwrap().lines() {
-		let slipstream::json::Value::Object(object) = slipstream::codec::from_str(line).unwrap()
-		else {
+		let mut value: slipstream::json::Value = slipstream::codec::from_str(line).unwrap();
+		let slipstream::json::Value::Object(object) = &mut value else {
 			panic!("export line is not an object");
 		};
+		let object = std::mem::take(object);
 		match object.get("t").and_then(|t| t.as_str()) {
 			| Some("event") => event_lines.push(object),
 			| Some("end") => end = Some(object),
@@ -2768,6 +2808,73 @@ async fn imported_events_without_event_id_are_readable_and_rebuild() {
 		.expect("rebuilt room state");
 }
 
+/// Missing history neither stops the migration nor passes for a rebuilt room.
+#[conduwuit_macros::async_test]
+async fn a_migration_tells_rooms_with_missing_history_apart() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let clean = &room_id!("!clean:test.conduwuit.local");
+	let gapped = &room_id!("!gapped:test.conduwuit.local");
+	persist_imported_create(&services, clean, &event_id!("$clean-create")).await;
+	persist_imported_create(&services, gapped, &event_id!("$gapped-create")).await;
+
+	// Known to the server, but without any timeline, like a pending invite.
+	let invited = &room_id!("!invited:test.conduwuit.local");
+	services
+		.rooms
+		.short
+		.get_or_create_shortroomid(invited)
+		.await;
+
+	let tip = &event_id!("$gapped-tip:test.conduwuit.local");
+	let mut json = create_dummy_pdu(gapped, tip, "m.room.message", "").to_canonical_object();
+	json.insert(
+		"prev_events".into(),
+		slipstream::CanonicalJsonValue::Array(vec![slipstream::CanonicalJsonValue::String(
+			"$never-received:test.conduwuit.local".to_owned(),
+		)]),
+	);
+	persist_dummy_pdu(
+		&services,
+		gapped,
+		&PduEvent::from_id_val(tip, json, Some(gapped)).unwrap(),
+	)
+	.await;
+
+	for _ in 0..2 {
+		let totals = crate::migrations::rebuild_all_room_states(&services, 23)
+			.await
+			.expect("missing history must not stop the migration");
+		assert_eq!(totals, crate::migrations::RebuildTotals {
+			completed: 1,
+			incomplete: 1,
+			skipped: 1,
+			verified_events: 2,
+			unverified_events: 1,
+			..Default::default()
+		});
+	}
+
+	let state = &services.rooms.state;
+	state
+		.get_room_state_hamt(clean)
+		.await
+		.expect("rebuilt state");
+	state
+		.ensure_room_state_rebuilt(clean)
+		.await
+		.expect("usable room");
+	state
+		.ensure_room_state_rebuilt(invited)
+		.await
+		.expect("joining a room without a timeline must stay possible");
+	// No state was made up, and nothing may be built on its absence.
+	assert!(state.get_room_state_hamt(gapped).await.is_err(), "no state may be published");
+	state
+		.ensure_room_state_rebuilt(gapped)
+		.await
+		.expect_err("a room without state must stay blocked");
+}
+
 #[conduwuit_macros::async_test]
 async fn a_failed_rebuild_does_not_advance_the_database_version() {
 	use conduwuit_core::matrix::pdu::{PduCount, PduId, RawPduId};
@@ -2794,4 +2901,159 @@ async fn a_failed_rebuild_does_not_advance_the_database_version() {
 		.await
 		.expect_err("a failed rebuild must fail the migration");
 	assert_eq!(services.globals.db.database_version().await, 22);
+}
+
+#[conduwuit_macros::async_test]
+async fn redaction_cannot_reach_into_another_room() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let attacker_room = room_id!("!attacker:test.conduwuit.local").to_owned();
+	let victim_room = room_id!("!victim:test.conduwuit.local").to_owned();
+	let target = event_id!("$target:test.conduwuit.local").to_owned();
+	let same_room = event_id!("$same:test.conduwuit.local").to_owned();
+	let alice = user_id!("@alice:test.conduwuit.local");
+
+	for room_id in [&attacker_room, &victim_room] {
+		services
+			.rooms
+			.short
+			.set_room_version(room_id, &slipstream::RoomVersionId::V1)
+			.expect("room version must be persisted");
+	}
+
+	// Alice created the attacker room, which lets her redact anything in it.
+	let create = event_id!("$create:test.conduwuit.local").to_owned();
+	let create_pdu = create_dummy_pdu(&attacker_room, &create, "m.room.create", "");
+	let state_lock = services.rooms.state.mutex.lock(&attacker_room).await;
+	services
+		.rooms
+		.state
+		.set_event_state(&attacker_room, &create_pdu, &state_lock)
+		.await
+		.expect("create event must be in the room state");
+	drop(state_lock);
+	persist_dummy_pdu(&services, &attacker_room, &create_pdu).await;
+
+	let topic = |room_id: &RoomId, event_id: &EventId| {
+		let mut json =
+			create_dummy_pdu(room_id, event_id, "m.room.topic", "").to_canonical_object();
+		let mut content = CanonicalJsonObject::new();
+		content.insert(
+			"topic".into(),
+			slipstream::CanonicalJsonValue::String("still here".to_owned()),
+		);
+		json.insert("content".into(), slipstream::CanonicalJsonValue::Object(content));
+		PduEvent::from_id_val(event_id, json, Some(room_id)).unwrap()
+	};
+	persist_dummy_pdu(&services, &victim_room, &topic(&victim_room, &target)).await;
+	persist_dummy_pdu(&services, &attacker_room, &topic(&attacker_room, &same_room)).await;
+
+	for federation in [false, true] {
+		let can_redact = async |event_id: &EventId| {
+			services
+				.rooms
+				.state_accessor
+				.user_can_redact(event_id, &alice, &attacker_room, federation)
+				.await
+				.expect("a refusal must not abort the redaction event")
+		};
+		assert!(can_redact(&same_room).await, "power applies within the room");
+		assert!(!can_redact(&target).await, "power does not apply to another room");
+	}
+
+	let redaction = event_id!("$redaction:test.conduwuit.local").to_owned();
+	let reason = create_dummy_pdu(&attacker_room, &redaction, "m.room.redaction", "");
+	let before = services.rooms.timeline.get_pdu_json(&target).unwrap();
+	services
+		.rooms
+		.timeline
+		.redact_pdu(&target, &reason)
+		.await
+		.expect_err("a redaction must not apply to another room's event");
+	assert_eq!(services.rooms.timeline.get_pdu_json(&target).unwrap(), before);
+}
+
+#[conduwuit_macros::async_test]
+async fn remote_pdu_lookup_leaves_other_rooms_alone() {
+	let (_guard, _server, services) = setup_test_services().await;
+	let requested_room = room_id!("!requested:test.conduwuit.local").to_owned();
+	let actual_room = room_id!("!actual:test.conduwuit.local").to_owned();
+	let outlier = event_id!("$outlier:test.conduwuit.local").to_owned();
+
+	for room_id in [&requested_room, &actual_room] {
+		services
+			.rooms
+			.short
+			.set_room_version(room_id, &slipstream::RoomVersionId::V1)
+			.expect("room version must be persisted");
+	}
+	// Promotion associates the event with the room's state, so there must be some.
+	let create = event_id!("$create:test.conduwuit.local").to_owned();
+	let state_lock = services.rooms.state.mutex.lock(&requested_room).await;
+	services
+		.rooms
+		.state
+		.set_event_state(
+			&requested_room,
+			&create_dummy_pdu(&requested_room, &create, "m.room.create", ""),
+			&state_lock,
+		)
+		.await
+		.expect("the room must have state");
+	drop(state_lock);
+
+	let pdu = create_dummy_pdu(&actual_room, &outlier, "m.room.topic", "");
+	services
+		.rooms
+		.timeline
+		.add_pdu_outlier(&outlier, &pdu.to_canonical_object(), Some(&actual_room))
+		.await;
+
+	services
+		.rooms
+		.timeline
+		.get_remote_pdu(&requested_room, &outlier)
+		.await
+		.expect_err("the event belongs to another room");
+	assert!(
+		services.rooms.timeline.get_pdu_id(&outlier).await.is_err(),
+		"the outlier must not be promoted into the requested room's timeline"
+	);
+
+	// Nor may it get there as the predecessor of an event that does belong.
+	let child = event_id!("$child:test.conduwuit.local").to_owned();
+	let mut child_json =
+		create_dummy_pdu(&requested_room, &child, "m.room.topic", "").to_canonical_object();
+	child_json.insert(
+		"prev_events".into(),
+		slipstream::CanonicalJsonValue::Array(vec![slipstream::CanonicalJsonValue::String(
+			outlier.as_str().to_owned(),
+		)]),
+	);
+	services
+		.rooms
+		.timeline
+		.add_pdu_outlier(&child, &child_json, Some(&requested_room))
+		.await;
+	services
+		.rooms
+		.timeline
+		.get_remote_pdu(&requested_room, &child)
+		.await
+		.expect_err("nothing tells what the state before the child was");
+	assert!(
+		services.rooms.timeline.get_pdu_id(&child).await.is_err(),
+		"the child must not be part of the history without that"
+	);
+	assert!(
+		!services
+			.rooms
+			.pdu_metadata
+			.is_event_rejected(&child)
+			.unwrap(),
+		"another server may still know the state before the child"
+	);
+	assert!(
+		services.rooms.timeline.get_pdu_id(&outlier).await.is_err(),
+		"a foreign predecessor must not be promoted"
+	);
 }

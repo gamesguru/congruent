@@ -34,7 +34,7 @@ impl Drop for TempDbGuard {
 }
 
 async fn setup_test_services() -> (TempDbGuard, Arc<Server>, Arc<Services>) {
-	let _ = rustls::crypto::ring::default_provider().install_default();
+	let _ = conduwuit::tls::ring_provider().install_default();
 	let lock = crate::DB_TEST_MUTEX.lock().await;
 	let count = TEST_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let db_path = std::env::temp_dir().join(format!("conduwuit_marks_test_db_{count}"));
@@ -85,7 +85,7 @@ async fn keys_under(map: &database::Map, room_id: &RoomId) -> Vec<Vec<u8>> {
 	prefix.push(database::SEP);
 	let mut keys: Vec<Vec<u8>> = map
 		.raw_stream_prefix(&prefix)
-		.map_ok(|(key, _): (&[u8], &[u8])| key.to_vec())
+		.map_ok(|(key, _): (Vec<u8>, Vec<u8>)| key)
 		.try_collect()
 		.await
 		.expect("scan failed");

@@ -1,8 +1,7 @@
 use conduwuit::{
-	Err, Event, Pdu, PduCount, Result, err, info,
+	Err, Event, Pdu, PduCount, Result, err,
 	utils::{future::TryExtExt, stream::BroadbandExt},
 };
-use conduwuit_service::rooms::state::root_handle_fingerprint;
 use futures::{StreamExt, TryStreamExt, future::join};
 use slipstream::{
 	OwnedUserId,
@@ -18,6 +17,7 @@ use slipstream::{
 
 use crate::{
 	Ruma,
+	client::state::departed_state,
 	router::{ApiError, extract::State},
 };
 
@@ -74,6 +74,17 @@ pub(crate) async fn get_member_events_route(
 			.pdu_roothandle_after_event(pdu.event_id())
 			.await?;
 
+		// The token can point past the time when a departed user left.
+		if !is_joined
+			&& !services
+				.rooms
+				.state_accessor
+				.user_can_see_event(sender_user, room_id, pdu.event_id())
+				.await
+		{
+			return Err!(Request(Forbidden("You don't have permission to view this room.")));
+		}
+
 		// Collect into Vec<Pdu> to avoid HRTB/opaque-type conflicts with
 		// room_state_full's impl Event stream used later in this function.
 		let all_pdus: Vec<Pdu> = services
@@ -97,35 +108,15 @@ pub(crate) async fn get_member_events_route(
 	// Note: the state-at-event snapshot stores state BEFORE the event, so for
 	// the leave event the user still appears as "join". We collect the
 	// leave_pdu separately and overlay it on the snapshot results.
-	let (leave_root, leave_pdu) = if !is_joined {
-		if let Ok(Some(leave_pdu)) = services
-			.rooms
-			.state_cache
-			.left_state(sender_user, room_id)
-			.await
-		{
-			let root = services
-				.rooms
-				.state_accessor
-				.pdu_roothandle_before_event(leave_pdu.event_id())
-				.await
-				.ok();
-			info!(
-				target: "membership_debug",
-				"/members: departed user {sender_user} in {room_id}, leave_root={:?}",
-				root.as_ref().map(root_handle_fingerprint)
-			);
-			(root, Some(leave_pdu))
-		} else {
-			(None, None)
-		}
+	let departed = if is_joined {
+		None
 	} else {
-		(None, None)
+		departed_state(&services, sender_user, room_id).await?
 	};
 
-	let leave_root = match leave_root {
-		| Some(root) => root,
-		| None => services.rooms.state.get_room_state_hamt(room_id).await?,
+	let (leave_root, leave_pdu) = match departed {
+		| Some((root, leave_pdu)) => (root, Some(leave_pdu)),
+		| None => (services.rooms.state.get_room_state_hamt(room_id).await?, None),
 	};
 
 	let mut members: Vec<Pdu> = services

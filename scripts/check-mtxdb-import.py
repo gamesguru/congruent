@@ -37,7 +37,12 @@ REQUIRED_MIRRORS = {
     "room_pducount_eventid",
     "roomid_pduleaves",
     "roomid_topologicalorder_pducount",
-    "roomid_timestamp_pducount",
+}
+# Mirrors that only exist from a given source schema version onward. Older
+# snapshots cannot have them, so their absence is reported as unavailable rather
+# than aborting the checks that do not depend on them.
+VERSIONED_MIRRORS = {
+    "roomid_timestamp_pducount": 20,
 }
 GLOBAL_MARKER_PREFIXES = (b"migrate_", b"populate_", b"unify_", b"db_lt_")
 FLAG_NAMES = ("present", "timeline", "outlier", "rejected", "soft-failed")
@@ -115,7 +120,7 @@ def metadata_verdict_ids(
 
 def inspect_metadata(
     path: Path,
-) -> tuple[Counter[str], int, str, list[str], dict[str, set[str]]]:
+) -> tuple[Counter[str], int, str, list[str], dict[str, set[str]], list[str]]:
     """Validate the metadata bundle and return maps, version, markers, verdicts."""
     rows: Counter[str] = Counter()
     verdicts: dict[str, set[str]] = {"soft_failed": set(), "rejected": set()}
@@ -184,26 +189,37 @@ def inspect_metadata(
 
     if manifest is None or not ended:
         raise CheckError(f"{path}: missing header or final end record")
-    missing = REQUIRED_MIRRORS - manifest
+    if source_version == "missing":
+        raise CheckError(f"{path}: no global.version row")
+    source_number = int(source_version) if source_version.isdigit() else None
+    unavailable: list[str] = []
+    missing = set(REQUIRED_MIRRORS) - manifest
+    for name, introduced in VERSIONED_MIRRORS.items():
+        if name in manifest:
+            continue
+        if source_number is not None and source_number < introduced:
+            unavailable.append(name)
+        else:
+            missing.add(name)
     if missing:
         raise CheckError(
             f"{path}: required timeline mirrors missing from manifest: {sorted(missing)}"
         )
     if rows["room_pducount_eventid"] == 0:
         raise CheckError(f"{path}: room_pducount_eventid has no rows")
-    if source_version == "missing":
-        raise CheckError(f"{path}: no global.version row")
 
     print(f"metadata records: {record_count}; source version: {source_version}")
     print("metadata migration markers: " + (", ".join(sorted(markers)) or "none found"))
     for name in sorted(REQUIRED_MIRRORS):
         print(f"  {name}: {rows[name]} rows")
+    for name in sorted(unavailable):
+        print(f"  {name}: unavailable in source schema {source_version} (not checked)")
     if source_version == "19":
         print(
             f"source verdict flags: {len(verdicts['rejected'])} rejected, "
             f"{len(verdicts['soft_failed'])} soft-failed"
         )
-    return rows, record_count, source_version, sorted(markers), verdicts
+    return rows, record_count, source_version, sorted(markers), verdicts, unavailable
 
 
 def inspect_room_file(
@@ -487,9 +503,14 @@ def main() -> int:
     }
 
     try:
-        _, _, source_version, _, metadata_verdicts = inspect_metadata(
+        _, _, source_version, _, metadata_verdicts, unavailable_mirrors = inspect_metadata(
             export_dir / "metadata.jsonl"
         )
+        for mirror in unavailable_mirrors:
+            reviews.append(
+                f"metadata mirror {mirror} is unavailable in source schema "
+                f"{source_version}; the corresponding checks were skipped"
+            )
         room_dir = export_dir / "mtxdb"
         room_files = sorted(room_dir.glob("room-*.jsonl"))
         if not room_files:

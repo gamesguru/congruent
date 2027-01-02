@@ -19,11 +19,12 @@ pub(crate) fn with_event_id(event_id: &[u8], body: Vec<u8>) -> Result<Vec<u8>> {
 	// Always parse before trusting an embedded `event_id`. A nested field (for
 	// example `content.m.relates_to.event_id`) can quote the same ID while the
 	// top-level field is missing or names a different event.
-	let parsed = Value::parse_bytes(&body)
+	let mut parsed = Value::parse_bytes(&body)
 		.map_err(|error| err!(Database("Stored event {event_id} is not valid JSON: {error}")))?;
-	let Value::Object(object) = parsed else {
+	let Value::Object(object) = &mut parsed else {
 		return Err(err!(Database("Stored event {event_id} is not a JSON object")));
 	};
+	let object = std::mem::take(object);
 
 	if let Some(stored) = object.get("event_id") {
 		return if stored.as_str() == Some(event_id) {
@@ -53,7 +54,8 @@ mod tests {
 	fn a_missing_event_id_is_added_without_touching_nested_ones() {
 		let body = br#"{"content":{"m.relates_to":{"event_id":"$other"}},"depth":1}"#.to_vec();
 		let completed = with_event_id(b"$mine", body).unwrap();
-		let Ok(Value::Object(object)) = Value::parse_bytes(&completed) else {
+		let mut parsed = Value::parse_bytes(&completed).unwrap();
+		let Value::Object(object) = &mut parsed else {
 			panic!("completed body is not an object");
 		};
 		assert_eq!(object.get("event_id").and_then(Value::as_str), Some("$mine"));

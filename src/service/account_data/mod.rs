@@ -233,19 +233,19 @@ pub fn changes_since<'a>(
 				&& user_id == user_id_
 				&& to.is_none_or(|to| *count <= to)
 		})
-		.ready_filter(move |(_, v): &(Key, &[u8])| {
+		.ready_filter(move |(_, v): &(Key, Vec<u8>)| {
 			since.is_some() || !is_account_data_tombstone(v)
 		})
 		.map(move |(_, v)| {
 			match room_id {
 				| Some(_) => {
-					let value = Value::parse(utils::string::str_from_bytes(v)?)
+					let value = Value::parse(utils::string::str_from_bytes(&v)?)
 						.map_err(|e| err!(Database("Invalid account data: {e:?}")))?;
 					Raw::<AnyRoomAccountDataEvent>::from_json(&value)
 						.map(AnyRawAccountDataEvent::Room)
 				},
 				| None => {
-					let value = Value::parse(utils::string::str_from_bytes(v)?)
+					let value = Value::parse(utils::string::str_from_bytes(&v)?)
 						.map_err(|e| err!(Database("Invalid account data: {e:?}")))?;
 					Raw::<AnyGlobalAccountDataEvent>::from_json(&value)
 						.map(AnyRawAccountDataEvent::Global)

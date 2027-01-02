@@ -10,6 +10,8 @@ use slipstream::{
 };
 
 mod session;
+#[cfg(test)]
+mod tests;
 
 use crate::{
 	Args, Dep, config,
@@ -113,6 +115,12 @@ impl Service {
 			// If a validation session already exists for this client secret, we can either
 			// reuse it with a new token or return early because it's already valid.
 			| Some(session) => {
+				// The session vouches for the address it was created with, so its token
+				// must never be sent to a different one.
+				if session.email != recipient {
+					return Err!(Request(InvalidParam("Wrong email for session.")));
+				}
+
 				match session.validation_state {
 					| ValidationState::Validated => {
 						// If the existing session is already valid, don't send an email.

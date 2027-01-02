@@ -2,7 +2,7 @@
 //! the `mtxdb-export/v1` files accepted by `mtxdb import`.
 
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	fs::{self, OpenOptions},
 	io::{BufWriter, Write},
 	path::{Path, PathBuf},
@@ -245,6 +245,245 @@ fn hex(bytes: &[u8]) -> String {
 	output
 }
 
+/// Set by `unify_raw_pdu_id_16_byte` once the server rewrote its PDU id indexes
+/// to offset-binary counts. The schema version cannot decide this because the
+/// encoding changed without a version bump. `pduid_pdu` is never rewritten.
+///
+/// The marker does not prove that every row was converted. Early versions of the
+/// migration committed in chunks and missed index rows that had no matching
+/// `eventid_pduid` row, so either marker state can hold keys in both encodings.
+/// `decode_stream_ordering` rejects a 16-byte key read with the wrong encoding.
+const UNIFIED_PDU_ID_MARKER: &[u8] = b"unify_raw_pdu_id_16_byte";
+
+/// Counts come from one global counter, so a magnitude this large means the key
+/// was read with the wrong encoding.
+const COUNT_LIMIT: i64 = 1 << 62;
+
+/// How a 16-byte PDU id stores its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountEncoding {
+	/// Two's complement. Only normal (positive) counts use the 16-byte form;
+	/// backfilled ids are 24 bytes with a zero tag.
+	Plain,
+	/// Two's complement with the sign bit flipped, for every count.
+	OffsetBinary,
+}
+
+/// Encoding of `eventid_pduid` and `room_pducount_eventid`, selected by the
+/// migration marker rather than by the database schema version.
+fn index_count_encoding(db: &DB) -> ExportResult<CountEncoding> {
+	let Some(global) = db.cf_handle("global") else {
+		return Ok(CountEncoding::Plain);
+	};
+	Ok(if db.get_cf(global, UNIFIED_PDU_ID_MARKER)?.is_some() {
+		CountEncoding::OffsetBinary
+	} else {
+		CountEncoding::Plain
+	})
+}
+
+/// Decode the signed timeline position from a raw PDU id:
+/// `room(8) | count(8)`, or the older backfilled form
+/// `room(8) | zero(8) | count(8)`, whose count is always plain.
+fn decode_stream_ordering(
+	table: &str,
+	pdu_id: &[u8],
+	encoding: CountEncoding,
+) -> Result<i64, String> {
+	let malformed =
+		|reason: &str| format!("malformed PDU id {} in {table}: {reason}", hex(pdu_id));
+	let count_at = |start: usize| {
+		let mut bytes = [0_u8; 8];
+		bytes.copy_from_slice(&pdu_id[start..start + 8]);
+		i64::from_be_bytes(bytes)
+	};
+	let (count, valid) = match (pdu_id.len(), encoding) {
+		| (16, CountEncoding::Plain) => (count_at(8), 0..COUNT_LIMIT),
+		| (16, CountEncoding::OffsetBinary) =>
+			(count_at(8) ^ i64::MIN, 1 - COUNT_LIMIT..COUNT_LIMIT),
+		| (24, _) if count_at(8) != 0 => {
+			return Err(malformed("the backfill tag is not zero"));
+		},
+		| (24, _) => (count_at(16), 1 - COUNT_LIMIT..1),
+		| _ => return Err(malformed("expected 16 or 24 bytes")),
+	};
+	if !valid.contains(&count) {
+		return Err(malformed(&format!("count {count} is impossible for {encoding:?} keys")));
+	}
+	Ok(count)
+}
+
+/// Where a legacy index places an event: its short room id and signed count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IndexPosition {
+	short_room: [u8; 8],
+	count: i64,
+}
+
+impl IndexPosition {
+	fn decode(table: &str, pdu_id: &[u8], encoding: CountEncoding) -> Result<Self, String> {
+		let count = decode_stream_ordering(table, pdu_id, encoding)?;
+		let mut short_room = [0_u8; 8];
+		short_room.copy_from_slice(&pdu_id[..8]);
+		Ok(Self { short_room, count })
+	}
+}
+
+impl std::fmt::Display for IndexPosition {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{} in short room {}", self.count, hex(&self.short_room))
+	}
+}
+
+/// Picks one position per event from `eventid_pduid` (`locators`) and
+/// `room_pducount_eventid` (`stream_rows`).
+///
+/// An event can have several stream rows; its locator says which one is
+/// current. An event in only one index uses that index. Anything else is
+/// contradictory and returned as an error, never guessed at.
+fn resolve_index_positions(
+	locators: &HashMap<String, IndexPosition>,
+	stream_rows: &HashMap<String, Vec<IndexPosition>>,
+) -> Result<HashMap<String, IndexPosition>, String> {
+	let mut owners: HashMap<IndexPosition, &str> = HashMap::new();
+	let mut contradictions = Vec::new();
+	// Sorted, so the reported contradictions do not depend on hash order.
+	let event_ids: BTreeSet<&str> = locators
+		.keys()
+		.chain(stream_rows.keys())
+		.map(String::as_str)
+		.collect();
+	for &id in &event_ids {
+		for &position in stream_rows.get(id).into_iter().flatten() {
+			if let Some(other) = owners.insert(position, id)
+				&& other != id
+			{
+				contradictions.push(format!(
+					"room_pducount_eventid gives position {position} to both {other} and {id}"
+				));
+			}
+		}
+	}
+
+	let mut resolved = HashMap::new();
+	for &id in &event_ids {
+		let locator = locators.get(id).copied();
+		let rows = stream_rows.get(id).map_or(&[][..], Vec::as_slice);
+		let position = match (locator, rows) {
+			| (Some(locator), []) => match owners.insert(locator, id) {
+				| Some(other) if other != id => {
+					contradictions.push(format!(
+						"eventid_pduid places {id} at {locator}, which belongs to {other}"
+					));
+					continue;
+				},
+				| _ => locator,
+			},
+			| (Some(locator), rows) if rows.contains(&locator) => locator,
+			| (None, [first, rest @ ..]) if rest.iter().all(|row| row == first) => *first,
+			| (locator, rows) => {
+				let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+				contradictions.push(format!(
+					"eventid_pduid places {id} at {}, but room_pducount_eventid has it at {}",
+					locator.map_or_else(|| "no position".to_owned(), |l| l.to_string()),
+					rows.join(" and "),
+				));
+				continue;
+			},
+		};
+		resolved.insert(id.to_owned(), position);
+	}
+	refuse_contradictions(&contradictions)?;
+	Ok(resolved)
+}
+
+/// Checks that each indexed event's body belongs to the room its index entry
+/// names.
+fn check_indexed_rooms(
+	events: &BTreeMap<String, BTreeMap<String, Event>>,
+	positions: &HashMap<String, IndexPosition>,
+	short_to_room: &HashMap<[u8; 8], String>,
+) -> Result<(), String> {
+	let mut contradictions = Vec::new();
+	for event in events.values().flat_map(BTreeMap::values) {
+		if let Some(position) = positions.get(&event.id)
+			&& let Some(room) = short_to_room.get(&position.short_room)
+			&& *room != event.room
+		{
+			contradictions.push(format!(
+				"the timeline index places {} in {room}, but its body is in {}",
+				event.id, event.room
+			));
+		}
+	}
+	refuse_contradictions(&contradictions)
+}
+
+/// A `pduid_pdu` body that neither timeline index mentions.
+///
+/// Only its key suggests where it once was, and reordering a room left such
+/// keys behind, so this is kept as evidence and never used as a position.
+struct UnindexedBody {
+	event_id: String,
+	room_id: String,
+	source_key: Vec<u8>,
+	legacy_position: IndexPosition,
+}
+
+/// Reported next to the room files. The name must not end in `.jsonl`, because
+/// the whole directory is imported as `*.jsonl`.
+const UNINDEXED_REPORT: &str = "unindexed-events.ndjson";
+
+/// Writes where each unindexed body came from, and which event the index has at
+/// its old position, if any.
+fn write_unindexed_report(
+	path: &Path,
+	bodies: &[UnindexedBody],
+	index_positions: &HashMap<String, IndexPosition>,
+) -> ExportResult<()> {
+	let holders: HashMap<IndexPosition, &str> = index_positions
+		.iter()
+		.map(|(id, position)| (*position, id.as_str()))
+		.collect();
+	let mut writer = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+	for body in bodies {
+		let mut record = Object::new();
+		record.insert("event_id".into(), Value::String(body.event_id.clone()));
+		record.insert("room_id".into(), Value::String(body.room_id.clone()));
+		record.insert("source_table".into(), Value::String("pduid_pdu".into()));
+		record.insert("source_key".into(), Value::String(hex(&body.source_key)));
+		record.insert(
+			"legacy_stream_ordering".into(),
+			codec::to_value(&body.legacy_position.count),
+		);
+		if let Some(holder) = holders.get(&body.legacy_position) {
+			record.insert("position_held_by".into(), Value::String((*holder).to_owned()));
+		}
+		writer.write_all(codec::to_string(&Value::Object(record)).as_bytes())?;
+		writer.write_all(b"\n")?;
+	}
+	writer.flush()?;
+	Ok(())
+}
+
+fn refuse_contradictions(contradictions: &[String]) -> Result<(), String> {
+	const SHOWN: usize = 10;
+	if contradictions.is_empty() {
+		return Ok(());
+	}
+	let more = match contradictions.len().saturating_sub(SHOWN) {
+		| 0 => String::new(),
+		| hidden => format!("\n  ... and {hidden} more"),
+	};
+	let shown = contradictions.len().min(SHOWN);
+	Err(format!(
+		"{} contradictory timeline index entries; repair the source indexes before \
+		 exporting:\n  {}{more}",
+		contradictions.len(),
+		contradictions[..shown].join("\n  "),
+	))
+}
+
 fn event_line(out: &mut impl Write, event: &Event) -> Result<(), Box<dyn std::error::Error>> {
 	let mut record = Object::new();
 	record.insert("t".into(), Value::String("event".into()));
@@ -328,7 +567,7 @@ fn metadata_outlier_ids(db: &DB) -> ExportResult<HashSet<String>> {
 
 /// The verdict an `eventid_metadata` row carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RowVerdict {
+pub(crate) struct RowVerdict {
 	rejected: bool,
 	soft_failed: bool,
 	/// Only v20 rows record a reason code.
@@ -493,7 +732,7 @@ fn row_verdict(value: &[u8]) -> Result<RowVerdict, &'static str> {
 }
 
 /// Events whose `eventid_metadata` row marks them rejected or soft-failed.
-fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
+pub(crate) fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
 	let mut verdicts = HashMap::new();
 	for (event_id, value) in rows(db, "eventid_metadata")? {
 		let verdict = row_verdict(&value).map_err(|error| {
@@ -510,6 +749,40 @@ fn metadata_verdicts(db: &DB) -> ExportResult<HashMap<String, RowVerdict>> {
 		}
 	}
 	Ok(verdicts)
+}
+
+/// Events carrying a legacy rejection or soft-fail marker, separated by kind,
+/// from either the per-event metadata row or the older code maps.
+pub(crate) fn verdict_events(db: &DB) -> ExportResult<(HashSet<String>, HashSet<String>)> {
+	let mut rejected = HashSet::new();
+	let mut soft_failed = HashSet::new();
+	for (event_id, verdict) in metadata_verdicts(db)? {
+		if verdict.rejected {
+			rejected.insert(event_id.clone());
+		}
+		if verdict.soft_failed {
+			soft_failed.insert(event_id);
+		}
+	}
+	for (event_id, _) in rows(db, "eventid_rejections")? {
+		if let Ok(event_id) = String::from_utf8(event_id) {
+			rejected.insert(event_id);
+		}
+	}
+	for (event_id, _) in rows(db, "eventid_softfailed")? {
+		if let Ok(event_id) = String::from_utf8(event_id) {
+			soft_failed.insert(event_id);
+		}
+	}
+	Ok((rejected, soft_failed))
+}
+
+/// Events carrying a legacy rejection or soft-fail marker, from either the
+/// per-event metadata row or the older code maps.
+#[allow(dead_code)]
+pub(crate) fn flagged_events(db: &DB) -> ExportResult<HashSet<String>> {
+	let (rejected, soft_failed) = verdict_events(db)?;
+	Ok(rejected.into_iter().chain(soft_failed).collect())
 }
 
 /// `eventid_pdu` carries every body, including events the source kept only as
@@ -832,6 +1105,7 @@ pub fn export(
 	options.set_track_and_verify_wals_in_manifest(true);
 	let names = DB::list_cf(&options, rocks_path)?;
 	let db = crate::SecondaryDb::open(&options, rocks_path, &names)?;
+	let index_encoding = index_count_encoding(&db)?;
 	let inferred_server = if server_override.is_none() {
 		Some(infer_server_name(&db)?)
 	} else {
@@ -854,26 +1128,9 @@ pub fn export(
 		}
 	}
 
-	let decode_stream_ordering = |pdu_id: &[u8]| -> Option<i64> {
-		// Normal ids are shortroomid(8) + offset-binary count(8); backfilled
-		// ids insert an 8-byte zero marker and store the count as a plain
-		// two's-complement i64, so only the 16-byte form needs the offset
-		// removed.
-		let (range, offset_binary) = match pdu_id.len() {
-			| 16 => (8..16, true),
-			| 24 => (16..24, false),
-			| _ => return None,
-		};
-		let mut count_bytes = [0u8; 8];
-		count_bytes.copy_from_slice(&pdu_id[range]);
-		if offset_binary {
-			count_bytes[0] ^= 0x80;
-		}
-		Some(i64::from_be_bytes(count_bytes))
-	};
-
 	let mut event_to_room: HashMap<String, String> = HashMap::new();
-	let mut event_to_stream_order: HashMap<String, i64> = HashMap::new();
+	let mut locators: HashMap<String, IndexPosition> = HashMap::new();
+	let mut stream_rows: HashMap<String, Vec<IndexPosition>> = HashMap::new();
 	let rejection_codes = event_codes(&db, "eventid_rejections")?;
 	let soft_fail_codes = event_codes(&db, "eventid_softfailed")?;
 	let metadata_verdicts = metadata_verdicts(&db)?;
@@ -888,9 +1145,8 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			if let Some(stream_ord) = decode_stream_ordering(&pdu_id) {
-				event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
-			}
+			let position = IndexPosition::decode("eventid_pduid", &pdu_id, index_encoding)?;
+			locators.insert(event_id_str.to_owned(), position);
 		}
 	}
 	for (pdu_id, event_id) in rows(&db, "room_pducount_eventid")? {
@@ -903,11 +1159,19 @@ pub fn export(
 					event_to_room.insert(event_id_str.to_owned(), room.clone());
 				}
 			}
-			if let Some(stream_ord) = decode_stream_ordering(&pdu_id) {
-				event_to_stream_order.insert(event_id_str.to_owned(), stream_ord);
-			}
+			let position =
+				IndexPosition::decode("room_pducount_eventid", &pdu_id, index_encoding)?;
+			stream_rows
+				.entry(event_id_str.to_owned())
+				.or_default()
+				.push(position);
 		}
 	}
+	let index_positions = resolve_index_positions(&locators, &stream_rows)?;
+	let event_to_stream_order: HashMap<String, i64> = index_positions
+		.iter()
+		.map(|(id, position)| (id.clone(), position.count))
+		.collect();
 	let mut events: BTreeMap<String, BTreeMap<String, Event>> = BTreeMap::new();
 	let mut outlier_ids: HashSet<String> = HashSet::new();
 	let mut id_mismatches = 0usize;
@@ -952,16 +1216,27 @@ pub fn export(
 		add(event);
 	}
 	// Legacy layout: timeline PDUs were keyed by their packed PDU id.
+	let mut unindexed_bodies: Vec<UnindexedBody> = Vec::new();
 	for (pdu_id, raw) in rows(&db, "pduid_pdu")? {
 		// The PDU body is authoritative for its event ID. The eventid_pduid /
 		// room_pducount_eventid indexes can be stale in old databases, so never
 		// use a secondary index as the fallback identity. These rows are
 		// timeline PDUs, so pass the fallback as None.
-		let (mut event, mismatch) = parse_pdu(&raw, None, &mut event_to_room)
+		let (event, mismatch) = parse_pdu(&raw, None, &mut event_to_room)
 			.map_err(|error| format!("bad pduid_pdu row {}: {error}", hex(&pdu_id)))?;
-		timeline_ids.insert(event.id.clone());
-		if event.stream_ordering.is_none() {
-			event.stream_ordering = decode_stream_ordering(&pdu_id);
+		// The server never rewrote this legacy table, even in databases whose
+		// index tables use the newer encoding.
+		let legacy_position = IndexPosition::decode("pduid_pdu", &pdu_id, CountEncoding::Plain)?;
+		// Reordering a room moved its index rows but not these keys, so a key
+		// here can name a position that now belongs to another event. Only the
+		// indexes, which `add` applies, place an event in the timeline.
+		if !index_positions.contains_key(&event.id) {
+			unindexed_bodies.push(UnindexedBody {
+				event_id: event.id.clone(),
+				room_id: event.room.clone(),
+				source_key: pdu_id,
+				legacy_position,
+			});
 		}
 		id_mismatches += usize::from(mismatch);
 		add(event);
@@ -980,12 +1255,21 @@ pub fn export(
 		id_mismatches += usize::from(mismatch);
 		add(event);
 	}
+	if index_positions.is_empty() && !unindexed_bodies.is_empty() {
+		return Err(format!(
+			"pduid_pdu has {} events, but eventid_pduid and room_pducount_eventid are empty; \
+			 rebuild the timeline indexes before exporting",
+			unindexed_bodies.len()
+		)
+		.into());
+	}
 	if id_mismatches > 0 {
 		eprintln!(
 			"warning: {id_mismatches} PDU event IDs disagreed with their map keys; used the PDU \
 			 event ID"
 		);
 	}
+	check_indexed_rooms(&events, &index_positions, &short_to_room)?;
 	// The unified layout keeps outlier bodies in `eventid_pdu` and records their
 	// status only in `eventid_metadata.is_outlier`.
 	outlier_ids.extend(metadata_outlier_ids(&db)?);
@@ -998,15 +1282,29 @@ pub fn export(
 			 includes them"
 		);
 	}
-	let unpositioned_outliers = events
+	// Another copy of the event may have been placed through a stale index key.
+	unindexed_bodies.retain(|body| {
+		events
+			.get(&body.room_id)
+			.and_then(|by_id| by_id.get(&body.event_id))
+			.is_some_and(|event| event.stream_ordering.is_none())
+	});
+	if !unindexed_bodies.is_empty() {
+		eprintln!(
+			"warning: {} pduid_pdu bodies are in no timeline index; exported without a timeline \
+			 position and listed in {UNINDEXED_REPORT}",
+			unindexed_bodies.len()
+		);
+	}
+	let unpositioned = events
 		.values()
 		.flat_map(BTreeMap::values)
 		.filter(|event| event.stream_ordering.is_none())
 		.count();
-	if unpositioned_outliers > 0 {
+	if unpositioned > 0 {
 		eprintln!(
-			"note: {unpositioned_outliers} outlier events have no timeline position and stay \
-			 out of the timeline index"
+			"note: {unpositioned} events, including outliers, have no timeline position and \
+			 stay out of the timeline index"
 		);
 	}
 	if events.is_empty() {
@@ -1029,6 +1327,10 @@ pub fn export(
 			.as_millis()
 			.try_into()?;
 		let keys = write_keys(&db, &stage.join("server-keys.jsonl"), &observed, exported_at_ms)?;
+		if !unindexed_bodies.is_empty() {
+			let report = stage.join(UNINDEXED_REPORT);
+			write_unindexed_report(&report, &unindexed_bodies, &index_positions)?;
+		}
 		fs::rename(&stage, out_dir)?;
 		eprintln!(
 			"Exported {total} room events and {keys} signing-key records to {}",
@@ -1285,7 +1587,8 @@ mod tests {
 		};
 		let mut line = Vec::new();
 		event_line(&mut line, &event).unwrap();
-		let Value::Object(record) = Value::parse_bytes(&line).unwrap() else {
+		let mut parsed = Value::parse_bytes(&line).unwrap();
+		let Value::Object(record) = &mut parsed else {
 			panic!("event record is not an object");
 		};
 		assert_eq!(record.get("rejected").and_then(Value::as_bool), Some(true));
@@ -1332,7 +1635,8 @@ mod tests {
 		};
 		let mut line = Vec::new();
 		event_line(&mut line, &event).unwrap();
-		let Value::Object(record) = Value::parse_bytes(&line).unwrap() else {
+		let mut parsed = Value::parse_bytes(&line).unwrap();
+		let Value::Object(record) = &mut parsed else {
 			panic!("event record is not an object");
 		};
 		assert_eq!(record.get("rejected").and_then(Value::as_bool), Some(true));
@@ -1456,5 +1760,408 @@ mod tests {
 		assert_eq!(padded.len(), 44);
 		assert!(padded.ends_with('='));
 		assert_eq!(padded.trim_end_matches('=').len() * 3 / 4, 32);
+	}
+
+	fn old_normal_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(16);
+		key.extend_from_slice(&room.to_be_bytes());
+		key.extend_from_slice(&count.to_be_bytes());
+		key
+	}
+
+	fn old_backfilled_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(24);
+		key.extend_from_slice(&room.to_be_bytes());
+		key.extend_from_slice(&[0_u8; 8]);
+		key.extend_from_slice(&count.to_be_bytes());
+		key
+	}
+
+	fn canonical_count_key(room: u64, count: i64) -> Vec<u8> {
+		let mut key = Vec::with_capacity(16);
+		key.extend_from_slice(&room.to_be_bytes());
+		let mut count_bytes = count.to_be_bytes();
+		count_bytes[0] ^= 0x80;
+		key.extend_from_slice(&count_bytes);
+		key
+	}
+
+	#[test]
+	fn plain_keys_preserve_normal_and_backfilled_counts() {
+		let decode = |key: &[u8]| decode_stream_ordering("test", key, CountEncoding::Plain);
+		assert_eq!(decode(&old_normal_count_key(7, 42)).unwrap(), 42);
+		assert_eq!(decode(&old_backfilled_count_key(7, -7)).unwrap(), -7);
+	}
+
+	#[test]
+	fn unified_index_keys_use_offset_binary_decoding() {
+		let decode =
+			|key: &[u8]| decode_stream_ordering("test", key, CountEncoding::OffsetBinary);
+		assert_eq!(decode(&canonical_count_key(7, 42)).unwrap(), 42);
+		assert_eq!(decode(&canonical_count_key(7, -7)).unwrap(), -7);
+		// A backfilled row the migration left behind is still plain.
+		assert_eq!(decode(&old_backfilled_count_key(7, -42)).unwrap(), -42);
+	}
+
+	#[test]
+	fn backfilled_history_sorts_before_normal_history() {
+		for encoding in [CountEncoding::Plain, CountEncoding::OffsetBinary] {
+			let (normal, backfilled) = match encoding {
+				| CountEncoding::Plain =>
+					(old_normal_count_key(7, 42), old_backfilled_count_key(7, -7)),
+				| CountEncoding::OffsetBinary =>
+					(canonical_count_key(7, 42), canonical_count_key(7, -7)),
+			};
+			let normal_order = decode_stream_ordering("test", &normal, encoding).unwrap();
+			let backfilled_order = decode_stream_ordering("test", &backfilled, encoding).unwrap();
+			assert!(backfilled_order < normal_order, "{encoding:?}");
+		}
+	}
+
+	#[test]
+	fn malformed_pdu_ids_are_reported() {
+		let cases = [
+			(vec![0_u8; 15], CountEncoding::Plain),
+			(old_normal_count_key(7, -42), CountEncoding::Plain),
+			(canonical_count_key(7, 42), CountEncoding::Plain),
+			(canonical_count_key(7, -42), CountEncoding::Plain),
+			(old_normal_count_key(7, 42), CountEncoding::OffsetBinary),
+			(old_normal_count_key(7, -42), CountEncoding::OffsetBinary),
+			(
+				{
+					let mut key = old_backfilled_count_key(7, -42);
+					key[8] = 1;
+					key
+				},
+				CountEncoding::Plain,
+			),
+			(
+				{
+					let mut key = old_backfilled_count_key(7, -42);
+					key[8] = 1;
+					key
+				},
+				CountEncoding::OffsetBinary,
+			),
+			(old_backfilled_count_key(7, 42), CountEncoding::Plain),
+			(old_backfilled_count_key(7, 42), CountEncoding::OffsetBinary),
+		];
+		for (key, encoding) in cases {
+			let error = decode_stream_ordering("some_table", &key, encoding).unwrap_err();
+			assert!(error.contains("malformed"), "{error}");
+			assert!(error.contains("some_table"), "{error}");
+			assert!(error.contains(&hex(&key)), "{error}");
+		}
+	}
+
+	fn at(room: u8, count: i64) -> IndexPosition {
+		IndexPosition {
+			short_room: [0, 0, 0, 0, 0, 0, 0, room],
+			count,
+		}
+	}
+
+	fn resolve(
+		locators: &[(&str, IndexPosition)],
+		rows: &[(&str, &[IndexPosition])],
+	) -> Result<HashMap<String, IndexPosition>, String> {
+		resolve_index_positions(
+			&locators
+				.iter()
+				.map(|(id, position)| ((*id).to_owned(), *position))
+				.collect(),
+			&rows
+				.iter()
+				.map(|(id, positions)| ((*id).to_owned(), positions.to_vec()))
+				.collect(),
+		)
+	}
+
+	#[test]
+	fn index_positions_are_resolved_from_either_index() {
+		let resolved =
+			resolve(&[("$both", at(7, 1)), ("$locator", at(7, 2)), ("$many", at(7, -4))], &[
+				("$both", &[at(7, 1)]),
+				("$row", &[at(7, 3)]),
+				// The locator names the current row, wherever it sorts.
+				("$many", &[at(7, -5), at(7, -4), at(7, 9)]),
+				// One position can appear in both key layouts.
+				("$twice", &[at(7, -6), at(7, -6)]),
+			])
+			.unwrap();
+		assert_eq!(
+			resolved,
+			HashMap::from([
+				("$both".to_owned(), at(7, 1)),
+				("$locator".to_owned(), at(7, 2)),
+				("$row".to_owned(), at(7, 3)),
+				("$many".to_owned(), at(7, -4)),
+				("$twice".to_owned(), at(7, -6)),
+			])
+		);
+	}
+
+	#[test]
+	fn contradictory_index_positions_are_refused() {
+		// The indexes disagree on the count, then on the room.
+		for row in [at(7, 2), at(8, 1)] {
+			let error = resolve(&[("$a", at(7, 1))], &[("$a", &[row])]).unwrap_err();
+			assert!(error.contains("$a") && error.contains(&row.to_string()), "{error}");
+		}
+		// Nothing says which of two rows is current.
+		let error = resolve(&[], &[("$a", &[at(7, 1), at(7, 2)])]).unwrap_err();
+		assert!(error.contains("no position"), "{error}");
+		// The locator names a position the stream index gives to another event.
+		let error = resolve(&[("$a", at(7, 1))], &[("$b", &[at(7, 1)])]).unwrap_err();
+		assert!(error.contains("$a") && error.contains("$b"), "{error}");
+		// Two events share a position.
+		assert!(resolve(&[("$a", at(7, 1)), ("$b", at(7, 1))], &[]).is_err());
+		assert!(resolve(&[], &[("$a", &[at(7, 1)]), ("$b", &[at(7, 1)])]).is_err());
+	}
+
+	#[test]
+	fn long_contradiction_reports_are_shortened() {
+		let contradictions: Vec<String> = (0..12).map(|n| format!("problem {n};")).collect();
+		let error = refuse_contradictions(&contradictions).unwrap_err();
+		assert!(error.starts_with("12 contradictory"), "{error}");
+		assert!(error.contains("problem 9;") && !error.contains("problem 10;"), "{error}");
+		assert!(error.ends_with("and 2 more"), "{error}");
+	}
+
+	#[test]
+	fn an_index_entry_for_another_room_is_refused() {
+		let event = Event {
+			id: "$a".to_owned(),
+			room: "!body:example.org".to_owned(),
+			pdu: Value::Object(Object::new()),
+			prev: Value::Array(Vec::new()),
+			auth: Value::Array(Vec::new()),
+			stream_ordering: None,
+			depth: None,
+			outlier: false,
+			rejected: false,
+			soft_failed: false,
+			rejection_code: None,
+			soft_fail_code: None,
+		};
+		let events =
+			BTreeMap::from([(event.room.clone(), BTreeMap::from([(event.id.clone(), event)]))]);
+		let positions = HashMap::from([("$a".to_owned(), at(7, 1))]);
+		let check = |room: &str| {
+			let rooms = HashMap::from([(at(7, 1).short_room, room.to_owned())]);
+			check_indexed_rooms(&events, &positions, &rooms)
+		};
+		assert_eq!(check("!body:example.org"), Ok(()));
+		let error = check("!index:example.org").unwrap_err();
+		assert!(error.contains("!index:example.org") && error.contains("$a"), "{error}");
+	}
+
+	fn write_position_fixture(rocks: &Path, schema_version: u64, unified: bool) {
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let names = [
+			"global",
+			"eventid_pdu",
+			"eventid_pduid",
+			"pduid_pdu",
+			"room_pducount_eventid",
+			"roomid_shortroomid",
+		];
+		let db = DB::open_cf(&options, rocks, names).unwrap();
+		let cf = |name| db.cf_handle(name).unwrap();
+		db.put_cf(cf("global"), b"version", schema_version.to_be_bytes())
+			.unwrap();
+		if unified {
+			db.put_cf(cf("global"), UNIFIED_PDU_ID_MARKER, b"").unwrap();
+		}
+		let room = "!room:example.org";
+		let body = |id: &str| {
+			format!(
+				r#"{{"event_id":"{id}","room_id":"{room}","type":"m.room.message","content":{{"body":"{id}"}},"prev_events":[],"auth_events":[]}}"#
+			)
+			.into_bytes()
+		};
+		db.put_cf(cf("eventid_pdu"), b"$normal", body("$normal"))
+			.unwrap();
+		db.put_cf(cf("eventid_pdu"), b"$backfilled", body("$backfilled"))
+			.unwrap();
+		let (normal, backfilled) = if unified {
+			(canonical_count_key(7, 42), canonical_count_key(7, -7))
+		} else {
+			(old_normal_count_key(7, 42), old_backfilled_count_key(7, -7))
+		};
+		db.put_cf(cf("eventid_pduid"), b"$backfilled", &backfilled)
+			.unwrap();
+		db.put_cf(cf("room_pducount_eventid"), &normal, b"$normal")
+			.unwrap();
+		// `pduid_pdu` is never rewritten by the server migration, even in a
+		// database whose index tables use the unified encoding.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 17), body("$pduid_normal"))
+			.unwrap();
+		db.put_cf(cf("pduid_pdu"), old_backfilled_count_key(7, -5), body("$pduid_backfilled"))
+			.unwrap();
+		// No index mentions this one or the two above, and the index gives its
+		// old position to `$normal`.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 42), body("$displaced"))
+			.unwrap();
+
+		db.put_cf(cf("roomid_shortroomid"), room, 7_u64.to_be_bytes())
+			.unwrap();
+		let index_key = |count: i64| match (unified, count < 0) {
+			| (true, _) => canonical_count_key(7, count),
+			| (false, true) => old_backfilled_count_key(7, count),
+			| (false, false) => old_normal_count_key(7, count),
+		};
+		// Reordering moved `$moved` and gave its old position to `$occupant`,
+		// but left its only body under the old key.
+		db.put_cf(cf("pduid_pdu"), old_normal_count_key(7, 30), body("$moved"))
+			.unwrap();
+		// `$renumbered` still has a stale row that sorts after the current one.
+		for id in ["$occupant", "$renumbered"] {
+			db.put_cf(cf("eventid_pdu"), id, body(id)).unwrap();
+		}
+		for (id, count) in
+			[("$moved", -20), ("$occupant", 30), ("$renumbered", 50), ("$renumbered", 60)]
+		{
+			db.put_cf(cf("room_pducount_eventid"), index_key(count), id)
+				.unwrap();
+		}
+		for (id, count) in [("$moved", -20), ("$occupant", 30), ("$renumbered", 50)] {
+			db.put_cf(cf("eventid_pduid"), id, index_key(count))
+				.unwrap();
+		}
+	}
+
+	#[test]
+	fn repeated_export_is_deterministic_and_preserves_positions() {
+		for (label, schema_version, unified) in [
+			("v19-legacy", 19, false),
+			("v19-converted", 19, true),
+			("v21-unified", 21, true),
+		] {
+			let root = std::env::temp_dir()
+				.join(format!("mtxdb-export-positions-{label}-{}", std::process::id()));
+			let _ = fs::remove_dir_all(&root);
+			fs::create_dir_all(&root).unwrap();
+			let rocks = root.join("rocks");
+			write_position_fixture(&rocks, schema_version, unified);
+			let out1 = root.join("out1");
+			let out2 = root.join("out2");
+			export(&rocks, &out1, Some("example.org")).unwrap();
+			export(&rocks, &out2, Some("example.org")).unwrap();
+
+			let mut first: Vec<_> = fs::read_dir(&out1)
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect();
+			let mut second: Vec<_> = fs::read_dir(&out2)
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect();
+			first.sort();
+			second.sort();
+			assert_eq!(first, second);
+			for name in &first {
+				assert_eq!(
+					fs::read(out1.join(name)).unwrap(),
+					fs::read(out2.join(name)).unwrap(),
+					"{label} file {}",
+					name.to_string_lossy(),
+				);
+			}
+
+			let room_file = out1.join(format!("room-{}.jsonl", safe_name("!room:example.org")));
+			let mut positions = BTreeMap::new();
+			for line in fs::read_to_string(&room_file).unwrap().lines() {
+				let record = Value::parse_bytes(line.as_bytes()).unwrap();
+				if record.get("t").and_then(Value::as_str) != Some("event") {
+					continue;
+				}
+				let id = record
+					.get("event_id")
+					.and_then(Value::as_str)
+					.unwrap()
+					.to_owned();
+				let position = record.get("stream_ordering").and_then(|value| {
+					value.as_i64().or_else(|| value.as_u64().map(|n| n as i64))
+				});
+				// The original body survives, and a status the source never
+				// recorded stays absent rather than being exported as false.
+				let text = record
+					.get("pdu")
+					.and_then(|pdu| pdu.get("content"))
+					.and_then(|content| content.get("body"))
+					.and_then(Value::as_str);
+				assert_eq!(text, Some(id.as_str()), "{label}");
+				for status in ["rejected", "soft_failed", "outlier"] {
+					assert!(record.get(status).is_none(), "{label} {id} {status}");
+				}
+				positions.insert(id, position);
+			}
+			// Events that no index mentions are kept, but not in the timeline.
+			let expected = BTreeMap::from([
+				("$backfilled".to_owned(), Some(-7_i64)),
+				("$displaced".to_owned(), None),
+				("$moved".to_owned(), Some(-20)),
+				("$normal".to_owned(), Some(42)),
+				("$occupant".to_owned(), Some(30)),
+				("$pduid_backfilled".to_owned(), None),
+				("$pduid_normal".to_owned(), None),
+				("$renumbered".to_owned(), Some(50)),
+			]);
+			assert_eq!(positions, expected, "{label}");
+
+			let report = fs::read_to_string(out1.join(UNINDEXED_REPORT)).unwrap();
+			let mut reported = BTreeMap::new();
+			for line in report.lines() {
+				let record = Value::parse_bytes(line.as_bytes()).unwrap();
+				let text = |field: &str| {
+					record
+						.get(field)
+						.and_then(Value::as_str)
+						.map(ToOwned::to_owned)
+				};
+				assert_eq!(text("source_table").as_deref(), Some("pduid_pdu"), "{label}");
+				assert_eq!(text("room_id").as_deref(), Some("!room:example.org"), "{label}");
+				let values = (text("source_key").unwrap(), text("position_held_by"));
+				reported.insert(text("event_id").unwrap(), values);
+			}
+			let expected = BTreeMap::from([
+				(
+					"$displaced".to_owned(),
+					(hex(&old_normal_count_key(7, 42)), Some("$normal".to_owned())),
+				),
+				("$pduid_backfilled".to_owned(), (hex(&old_backfilled_count_key(7, -5)), None)),
+				("$pduid_normal".to_owned(), (hex(&old_normal_count_key(7, 17)), None)),
+			]);
+			assert_eq!(reported, expected, "{label}");
+			let _ = fs::remove_dir_all(&root);
+		}
+	}
+
+	#[test]
+	fn bodies_without_any_timeline_index_are_refused() {
+		let root = std::env::temp_dir()
+			.join(format!("mtxdb-export-missing-indexes-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&root);
+		fs::create_dir_all(&root).unwrap();
+		let rocks = root.join("rocks");
+		let mut options = Options::default();
+		options.create_if_missing(true);
+		options.create_missing_column_families(true);
+		let db = DB::open_cf(&options, &rocks, ["pduid_pdu"]).unwrap();
+		let body = br#"{"event_id":"$a","room_id":"!room:example.org","type":"m.room.message","content":{},"prev_events":[],"auth_events":[]}"#;
+		db.put_cf(db.cf_handle("pduid_pdu").unwrap(), old_normal_count_key(7, 1), body)
+			.unwrap();
+		drop(db);
+
+		let out = root.join("out");
+		let error = export(&rocks, &out, Some("example.org"))
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("rebuild the timeline indexes"), "{error}");
+		assert!(!out.exists());
+		let _ = fs::remove_dir_all(&root);
 	}
 }

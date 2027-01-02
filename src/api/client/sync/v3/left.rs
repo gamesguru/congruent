@@ -11,12 +11,15 @@ use conduwuit::{
 	warn,
 };
 use futures::{StreamExt, future::join};
-use service::{Services, rooms::lazy_loading::MemberSet};
+use service::{
+	Services,
+	rooms::{lazy_loading::MemberSet, state_accessor::Departure},
+};
 use slipstream::{
 	EventId, OwnedRoomId, RoomId, UserId,
 	api::client::sync::sync_events::v3::{LeftRoom, RoomAccountData, State, Timeline},
 	events::{
-		AnySyncStateEvent, StateEventType, TimelineEventType,
+		AnySyncStateEvent, TimelineEventType,
 		room::member::{MembershipState, RoomMemberEventContent},
 	},
 	sswire::Raw,
@@ -157,7 +160,7 @@ pub(super) async fn load_left_room(
 
 	// Set when only the bare membership event could be loaded. It is the one
 	// thing that must reach the client, so the state filter may not drop it.
-	let mut force_membership_event = false;
+	let force_membership_event;
 
 	let (timeline, state_events, leave_root_handle) = match leave_membership_event {
 		| Some(ref leave_membership_event) if does_not_exist => {
@@ -192,32 +195,46 @@ pub(super) async fn load_left_room(
 				);
 
 				// `pdu_roothandle_after_event` resolves the state *after* a PDU, so the
-				// leave event's own root includes `leave_membership_event`. For the
-				// membership immediately before the user left we walk back one
-				// event to the pre-leave root.
-				let leave_root_handle = services
+				// leave event's own root includes `leave_membership_event`.
+				let leave_root_handle = match services
 					.rooms
 					.state_accessor
 					.pdu_roothandle_after_event(&leave_membership_event.event_id)
-					.await?;
-
-				let before_leave_root_handle = services
-					.rooms
-					.state_accessor
-					.pdu_roothandle_before_event(&leave_membership_event.event_id)
 					.await
-					.unwrap_or_else(|_| leave_root_handle.clone());
+				{
+					| Ok(root_handle) => root_handle,
+					// It came with someone else joining the room later on.
+					| Err(e) => return Err(e),
+				};
 
-				let prev_membership_event = services
+				// If their latest membership is not what ended their stay, they were already
+				// out of the room or never got in: this is a ban after a leave, or a declined
+				// invite. What happened in the meantime is not theirs to see.
+				let Some(Departure { joined: prev_membership_event, .. }) = services
 					.rooms
 					.state_accessor
-					.state_get_in_room_hamt(
-						room_id,
-						&before_leave_root_handle,
-						&StateEventType::RoomMember,
-						leave_state_key.as_str(),
-					)
-					.await?;
+					.last_departure(syncing_user, room_id)
+					.await
+					.filter(|departure| {
+						departure.departed.event_id == leave_membership_event.event_id
+					})
+				else {
+					// Clients look for the end of an invite or a knock in the timeline. It is
+					// the only event in there, as the rest is not theirs to see.
+					let mut timeline = TimelinePdus::default();
+					if last_sync_end_count.is_none_or(|count| count < left_count) {
+						let count = services
+							.rooms
+							.timeline
+							.get_pdu_count(&leave_membership_event.event_id)
+							.await?;
+						timeline
+							.pdus
+							.push_back((count, leave_membership_event.clone()));
+					}
+
+					return Ok((timeline, vec![leave_membership_event.clone()], None));
+				};
 
 				let last_sync_end_root_handle = if last_sync_end_root_handle.is_none()
 					&& last_sync_end_count.is_some_and(|c| c >= left_count)
@@ -254,11 +271,13 @@ pub(super) async fn load_left_room(
 			}
 
 			match loaded {
-				| Ok(loaded) => loaded,
-				| Err(error)
-					if error.is_not_found()
-						&& (last_sync_end_count.is_some() || is_ban_or_kick) =>
-				{
+				| Ok(loaded) => {
+					force_membership_event = loaded.2.is_none();
+					loaded
+				},
+				| Err(error) if error.is_not_found() => {
+					// Initial requests with include_leave also keep their membership-only
+					// response when the historical root is still unavailable.
 					// The membership cache is updated before the leave event's timeline
 					// row and state root are visible (see the append path). A sync that
 					// wakes in that window must not drop the leave: next_batch advances
@@ -330,7 +349,7 @@ pub(super) async fn load_left_room(
 		Vec::new()
 	};
 
-	let TimelinePdus { pdus, limited, prev_batch } = timeline;
+	let TimelinePdus { pdus, limited, prev_batch, .. } = timeline;
 
 	// filter out ignored events from the timeline
 	let raw_timeline_pdus: Vec<PduEvent> = pdus
@@ -505,6 +524,7 @@ async fn build_left_state_and_timeline(
 		pdus: filtered_pdus,
 		prev_batch: raw_timeline.prev_batch,
 		limited: raw_timeline.limited,
+		unfiltered_events: raw_timeline.unfiltered_events,
 	};
 
 	let timeline_start_root_handle = async {
@@ -613,9 +633,102 @@ fn create_dummy_leave_event(
 
 #[cfg(test)]
 mod tests {
-	use slipstream::{events::room::member::MembershipState, user_id};
+	use slipstream::{
+		OwnedDeviceId, OwnedEventId,
+		events::room::{
+			history_visibility::HistoryVisibility, join_rules::JoinRule, member::MembershipState,
+		},
+		filter::FilterDefinition,
+		user_id,
+	};
 
-	use super::{ban_or_kick, should_sync_left_room};
+	use super::{SyncContext, ban_or_kick, load_left_room, should_sync_left_room};
+	use crate::client::test_utils::TestServices;
+
+	#[conduwuit_macros::async_test]
+	async fn nothing_from_after_the_user_left_is_synced() {
+		let test = TestServices::new();
+		let alice = test.user("alice").await;
+		let bob = test.user("bob").await;
+		let services = &*test.services;
+		let mut filter = FilterDefinition::default();
+		filter.room.include_leave = true;
+
+		for (first, end) in [
+			(MembershipState::Join, MembershipState::Leave),
+			(MembershipState::Join, MembershipState::Ban),
+			(MembershipState::Invite, MembershipState::Leave),
+			(MembershipState::Knock, MembershipState::Leave),
+		] {
+			let joins = first == MembershipState::Join;
+			let rule = if first == MembershipState::Knock {
+				JoinRule::Knock
+			} else {
+				JoinRule::Public
+			};
+			let room = test.room(&alice, rule).await;
+			let sender = if first == MembershipState::Invite { &alice } else { &bob };
+			test.membership(sender, &bob, &room, first).await;
+			let during = test.message(&alice, &room).await;
+			let left = test
+				.membership(&bob, &bob, &room, MembershipState::Leave)
+				.await;
+			let after = test.message(&alice, &room).await;
+			let state_after = test
+				.history_visibility(&alice, &room, HistoryVisibility::Shared)
+				.await;
+			let last = if end == MembershipState::Ban {
+				test.membership(&alice, &bob, &room, end.clone()).await
+			} else {
+				left.clone()
+			};
+
+			let leave_event = services
+				.rooms
+				.state_cache
+				.left_state(&bob, &room)
+				.await
+				.unwrap();
+			let (synced, _) = load_left_room(
+				services,
+				SyncContext {
+					syncing_user: &bob,
+					syncing_device: &OwnedDeviceId::parse("DEVICE").unwrap(),
+					last_sync_end_count: None,
+					current_count: services.globals.current_count().unwrap(),
+					full_state: false,
+					filter: &filter,
+					use_state_after: false,
+					redelivered_since: None,
+				},
+				room.clone(),
+				leave_event,
+			)
+			.await
+			.unwrap()
+			.expect("the room is synced");
+
+			let timeline: Vec<OwnedEventId> = synced
+				.timeline
+				.events
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect();
+			let state: Vec<OwnedEventId> = synced
+				.state
+				.events
+				.iter()
+				.map(|event| event.get_field("event_id").unwrap().unwrap())
+				.collect();
+			assert!(timeline.contains(&last), "clients look for it in the timeline");
+			assert!(!state.contains(&last), "it is not in there twice");
+			let ids = [timeline, state].concat();
+
+			assert!(ids.contains(&last), "the client must learn that bob is out");
+			assert!(!ids.contains(&after) && !ids.contains(&state_after), "{joins} {end:?}");
+			assert_eq!(ids.contains(&during), joins && end == MembershipState::Leave);
+		}
+	}
 
 	#[test]
 	fn initial_sync_reports_ban_or_kick_without_include_leave() {
